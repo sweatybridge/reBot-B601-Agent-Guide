@@ -42,6 +42,34 @@ public enum ArmModel {
         [0, 0, 0, 0, 0, 0],
     ]
 
+    /// Top-down / pitched orientations: Ry(pitchDeg), where 0 deg is flat horizontal
+    /// (`tool_axis = "current"`) and 90 deg is straight down (`tool_axis = "x+"`).
+    static func rotY(_ deg: Double) -> Mat3 {
+        let rad = deg * .pi / 180
+        let c = cos(rad), s = sin(rad)
+        return [
+            [c, 0, s],
+            [0, 1, 0],
+            [-s, 0, c],
+        ]
+    }
+
+    static let pitchedSeeds: [[Double]] = [
+        [0, 2.02, 0.52, 1.5, 0, 0],
+        [0, 2.457, 1.246, 1.315, -0.376, 0.034],
+        [0, 1.6, 0.6, 0.8, 0, 0],
+        [0, 1.8, 1.4, -0.4, 0, 0],
+        [0, 1.5, 1.5, -1.5, 0, 0],
+        [0, 1.1, 1.1, -1.5, 0, 0],
+        [0, 2.0, 2.0, -1.5, 0, 0],
+        [0, 0.8, 0.8, -1.5, 0, 0],
+        [0, 0, 0.14, 0, 0, 0],
+    ]
+
+    static let verticalApproach = 0.06
+    static let horizontalExtPitchDeg = 30.0
+    static let topDownExtPitchDeg = 60.0
+
     public struct FKResult {
         public var rotation: Mat3
         public var position: Vec3
@@ -160,10 +188,9 @@ public enum ArmModel {
         return (q, last)
     }
 
-    static func solveAt(radius: Double, flangeZ: Double, seed: [Double]) -> [Double]? {
+    static func solveAt(radius: Double, flangeZ: Double, seed: [Double], targetRotation: Mat3) -> [Double]? {
         let target: Vec3 = [radius, 0, flangeZ]
-        // Tool pointing straight down: the parked arm's orientation.
-        let attempt = inverseKinematics(targetPosition: target, targetRotation: M3.identity(), seed: seed)
+        let attempt = inverseKinematics(targetPosition: target, targetRotation: targetRotation, seed: seed)
         if !attempt.info.ok || !withinLimits(attempt.q) { return nil }
         let actual = forward(attempt.q)
         let dx = actual.position[0] - radius
@@ -173,28 +200,41 @@ public enum ArmModel {
         return attempt.q
     }
 
-    /// One radial scan at +x describes every angle; joint 1's +-2.8 rad leaves
-    /// the 40 deg wedge behind the base.
-    public static func computeReachBand(planeZ: Double, hoverM: Double, tipM: Double) -> ReachBand? {
-        let flangeZ = planeZ + hoverM + tipM
+    /// One radial scan at +x describes every angle. `pitchDeg` is the tool pitch:
+    /// 0 is flat horizontal (`tool_axis = "current"`), 90 is straight down
+    /// (`tool_axis = "x+"`). `requireVerticalStage` is only set for top-down
+    /// orientations, which use a vertical descend from `verticalApproach` above.
+    static func scanPitchBand(flangeZ: Double, pitchDeg: Double, requireVerticalStage: Bool) -> (inner: Double, outer: Double)? {
         let step = 0.01
+        let targetRot = abs(pitchDeg) < 1e-9 ? M3.identity() : rotY(pitchDeg)
+        let seeds = abs(pitchDeg) < 1e-9 ? ArmModel.seeds : pitchedSeeds
 
-        func reachable(_ radius: Double, seed: [Double]) -> [Double]? {
-            if let q = solveAt(radius: radius, flangeZ: flangeZ, seed: seed) { return q }
+        func solveOne(_ radius: Double, _ z: Double, _ seed: [Double]) -> [Double]? {
+            if let q = solveAt(radius: radius, flangeZ: z, seed: seed, targetRotation: targetRot) { return q }
             for candidate in seeds {
-                if let q = solveAt(radius: radius, flangeZ: flangeZ, seed: candidate) { return q }
+                if let q = solveAt(radius: radius, flangeZ: z, seed: candidate, targetRotation: targetRot) { return q }
             }
             return nil
         }
 
+        func reachable(_ radius: Double, _ seed: [Double]) -> [Double]? {
+            guard let q = solveOne(radius, flangeZ, seed) else { return nil }
+            if requireVerticalStage {
+                guard solveOne(radius, flangeZ + verticalApproach, q) != nil else { return nil }
+            }
+            return q
+        }
+
         var anchor: Double?
         var seed = seeds[0]
-        let anchors = [0.60, 0.50, 0.65, 0.45, 0.70, 0.40, 0.30, 0.20]
+        let anchors = pitchDeg >= 45
+            ? [0.25, 0.30, 0.20, 0.35, 0.40, 0.15, 0.45, 0.12, 0.50]
+            : [0.60, 0.50, 0.40, 0.65, 0.30, 0.70, 0.45, 0.20]
         for candidate in anchors {
-            if let q = reachable(candidate, seed: seed) {
+            if anchor != nil { break }
+            if let q = reachable(candidate, seed) {
                 anchor = candidate
                 seed = q
-                break
             }
         }
         guard let anchor else { return nil }
@@ -203,7 +243,7 @@ public enum ArmModel {
         var outerSeed = seed
         var radius = anchor + step
         while radius <= 0.90 {
-            guard let q = reachable(radius, seed: outerSeed) else { break }
+            guard let q = reachable(radius, outerSeed) else { break }
             outer = radius
             outerSeed = q
             radius += step
@@ -213,10 +253,49 @@ public enum ArmModel {
         var innerSeed = seed
         radius = anchor - step
         while radius >= 0.02 {
-            guard let q = reachable(radius, seed: innerSeed) else { break }
+            guard let q = reachable(radius, innerSeed) else { break }
             inner = radius
             innerSeed = q
             radius -= step
+        }
+        return (max(0, inner), min(outer, maxReach))
+    }
+
+    /// The arm is rotationally symmetric about base z once the wrist yaw follows
+    /// the direction it reaches in, so one radial scan at +x describes every
+    /// angle. What is *not* symmetric is joint 1's limits: +-2.8 rad leaves a
+    /// 40 deg wedge behind the base that no tool-down pose can enter.
+    ///
+    /// `flangeZ` is where the *flange* has to be: plane_z + hover_m + tip_m.
+    /// The band is the union of the nominal (flat) and the extended (30 deg)
+    /// pitch scans; an intermediate pitch is checked if the two don't touch.
+    public static func computeReachBand(planeZ: Double, hoverM: Double, tipM: Double,
+                                        toolAxis: String? = nil) -> ReachBand? {
+        let flangeZ = planeZ + hoverM + tipM
+        let topDown = toolAxis == "x+" || toolAxis == "top-down"
+        let nominalPitch = topDown ? 90.0 : 0.0
+        let extPitch = topDown ? topDownExtPitchDeg : horizontalExtPitchDeg
+
+        let nominal = scanPitchBand(flangeZ: flangeZ, pitchDeg: nominalPitch, requireVerticalStage: topDown)
+        let extended = scanPitchBand(flangeZ: flangeZ, pitchDeg: extPitch, requireVerticalStage: topDown)
+        if nominal == nil && extended == nil { return nil }
+
+        var inner = Double.infinity
+        var outer = -Double.infinity
+        if let nominal {
+            inner = min(inner, nominal.inner)
+            outer = max(outer, nominal.outer)
+        }
+        if let extended {
+            inner = min(inner, extended.inner)
+            outer = max(outer, extended.outer)
+        }
+        // Check an intermediate pitch when nominal & extended don't touch, just in case.
+        if let nominal, let extended, (extended.outer < nominal.inner - 0.01 || nominal.outer < extended.inner - 0.01) {
+            if let mid = scanPitchBand(flangeZ: flangeZ, pitchDeg: (nominalPitch + extPitch) / 2, requireVerticalStage: topDown) {
+                inner = min(inner, mid.inner)
+                outer = max(outer, mid.outer)
+            }
         }
 
         return ReachBand(

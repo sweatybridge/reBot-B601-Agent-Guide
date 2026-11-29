@@ -127,8 +127,11 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       CLONED_SOURCE_PACKAGES_DIR_PATH: ${{ github.workspace }}/examples/mobile/.spm
     steps:
+      # The gate runs before actions/checkout, so it cannot inherit the
+      # defaults' examples/mobile working directory (it does not exist yet).
       - name: Check TestFlight signing configuration
         id: gate
+        working-directory: ${{ github.workspace }}
         run: |
           if [ -n "$ASC_KEY_BASE64" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$APPLE_TEAM_ID" ]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
