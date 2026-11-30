@@ -60,5 +60,47 @@ jobs:
       # fetch.py verifies the URDF checksum and no-ops on files already present.
       - name: Fetch CAD meshes
         run: python app/cad/fetch.py
+      # The selftest's identify_cad plan->execute check builds a Bench, which
+      # requires a fitted rig (work/calib/extrinsics-fixed.json) whose
+      # calib_fingerprint matches an intrinsics file in the same directory.
+      # Those are machine-specific, gitignored files nothing else provides, so
+      # generate a synthetic fixture with the repo's own extrinsics/calib
+      # loaders (the check replaces the arm with a fake; only construction uses
+      # the rig). Same shape the real stack materializes at startup.
+      - name: Generate a synthetic rig fixture
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import numpy as np
+          import sys
+          sys.path.insert(0, "app")
+          import extrinsics
+          import calib as calib_mod
+          size = (640, 480)
+          K = np.array([[800.0, 0.0, 320.0], [0.0, 800.0, 240.0], [0.0, 0.0, 1.0]])
+          dist = np.zeros(5)
+          blob = json.dumps({"K": np.round(K, 3).tolist(),
+                             "dist": np.round(dist, 6).tolist(),
+                             "size": [size[0], size[1]]}, sort_keys=True)
+          fingerprint = hashlib.sha256(blob.encode()).hexdigest()[:12]
+          calib = {"format": "rebot-camera-calib", "version": 1,
+                   "device": "ci-fixture", "image_size": [size[0], size[1]],
+                   "K": K.tolist(), "dist": dist.tolist(), "rms": 0.0}
+          calib_dir = Path("work/calib")
+          calib_dir.mkdir(parents=True, exist_ok=True)
+          (calib_dir / "ci-fixture.json").write_text(json.dumps(calib), encoding="utf-8")
+          rig = extrinsics.Rig(T_base_cam=extrinsics.look_at((0.10, -0.40, 0.65), (0.25, 0.0, 0.15)),
+                               calib_fingerprint=fingerprint, image_size=size,
+                               plane_z=0.0, tip_offset=np.array([0.0, 0.0, 0.035]),
+                               device="ci-fixture", mount="fixed", method="base-marker",
+                               fitted="2026-11-30T00:00:00Z", iterations=1, converged=True)
+          extrinsics.save_rig(rig, calib_dir / "extrinsics-fixed.json")
+          loaded = calib_mod.load(calib_dir / "ci-fixture.json")
+          loaded_rig = extrinsics.load_rig(calib_dir / "extrinsics-fixed.json")
+          assert loaded.fingerprint == loaded_rig.calib_fingerprint
+          print("ok  synthetic rig fixture -> %s" % calib_dir)
+          PY
       - name: Run the offline selftest
         run: python tests/selftest.py
