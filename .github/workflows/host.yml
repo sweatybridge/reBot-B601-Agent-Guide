@@ -1,0 +1,58 @@
+# Offline host pipeline selftest (examples/host/tests/selftest.py).
+#
+# The full offline suite for the capture pipeline: no phone, no arm, no
+# Pinocchio, no model endpoint -- it rebuilds the intrinsics fit, the tag
+# geometry and the schema checks from synthetic images with a known camera,
+# round-trips a capture through the real aiohttp server, and runs the HTTP
+# round trip (the same suite the substrate README describes as "682 checks,
+# file mode"). It needs cv2 (opencv-contrib for cv2.aruco), numpy and aiohttp
+# from examples/host/requirements.txt.
+#
+# Held out of scope here (documented as env-dependent/manual elsewhere):
+#   - browser_check.py   (needs a Chromium; autodetects only Windows paths)
+#   - agent_eval.py      (needs the live model endpoint)
+#   - the Postgres/substrate suites (need a live database)
+
+name: host
+
+on:
+  push:
+    paths:
+      - "examples/host/**"
+      - ".github/workflows/host.yml"
+  pull_request:
+    paths:
+      - "examples/host/**"
+      - ".github/workflows/host.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: examples/host
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # The headless OpenCV wheel still links glib at import time (mirrors
+      # examples/host/Dockerfile), so the runner needs libglib2.0-0.
+      - name: Install glib (needed by headless OpenCV)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglib2.0-0
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: examples/host/requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run the offline selftest
+        run: python tests/selftest.py
