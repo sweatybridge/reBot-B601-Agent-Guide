@@ -187,9 +187,15 @@ impl ArmModel {
         self.joint_points_current()
     }
 
-    /// Simplified gravity torques using `cfg.link_inertials` (matches `rebot_ik.gravity_torques`).
+    /// Simplified gravity torques using `cfg.link_inertials` (matches `rebot_ik.gravity_torques`),
+    /// applying work-preserving per-joint direction `s` and torque scale `alpha`:
+    /// `q_model = s * q_motor`, `tau_ff = s * alpha * g(q_model)`.
     pub fn gravity(&self, q6: &[f64], cfg: &Config) -> [f64; 6] {
-        self.set_arm_joints(q6);
+        let mut q_model = [0.0; 6];
+        for j in 0..6 {
+            q_model[j] = f64::from(cfg.joint_direction[j]) * q6[j];
+        }
+        self.set_arm_joints(&q_model);
         let mut coms: Vec<(f64, V3)> = Vec::with_capacity(cfg.link_inertials.len());
         for (lname, mass, com) in &cfg.link_inertials {
             let node = self
@@ -211,7 +217,7 @@ impl ArmModel {
                 let force = V3::new(0.0, 0.0, -mass * cfg.gravity);
                 total += z_j.dot(&(p_com - p_j).cross(&force));
             }
-            tau[j] = -total;
+            tau[j] = f64::from(cfg.joint_direction[j]) * cfg.tau_scale[j] * (-total);
         }
         tau
     }

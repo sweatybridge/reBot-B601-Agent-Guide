@@ -203,7 +203,7 @@ uv pip install --python .rebot-venv\Scripts\python.exe motorbridge
 pip install --force-reinstall --no-cache-dir motorbridge
 ```
 
-> 不锁定版本号，使用最新稳定版。安装完成后验证：
+> 不锁定版本号，使用最新稳定版。硬件运行时请保持 `MOTORBRIDGE_LIB` 未设置（该环境变量仅用于无硬件 ABI 测试时切换虚拟驱动）。另外注意：原版 `motorbridge` 返回的是缓存反馈，不带帧序号和接收时间戳——若反馈中断而下发仍成功，纯依赖原版 `motorbridge` 的高频闭环无法检测陈旧读数；使用原生 SocketCAN 的 `rebot-edge` 已直接记录逐电机接收序号和时间戳。安装完成后验证：
 
 ```bash
 motorbridge-cli --help
@@ -307,9 +307,10 @@ Windows 使用 PCAN-USB **不需要配置 can0 接口**。
 
 ### Linux — damiao（USB 串口）
 
-1. 确认串口设备存在：
+1. 确认串口设备存在（建议优先使用 `/dev/serial/by-id/...` 代替 `/dev/ttyACM0`，避免重插或重启后设备号变化）：
 
 ```bash
+ls -l /dev/serial/by-id/
 ls -l /dev/ttyACM0
 ```
 

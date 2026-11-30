@@ -32,7 +32,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -94,6 +94,35 @@ const COMM_ACTIVE_REPORT: u32 = 24;
 
 const PARAM_MODE: u16 = 0x7005; // run_mode, int8: 0 = MIT
 const PARAM_MECHANICAL_POSITION: u16 = 0x7019; // float32, rad
+const PARAM_CAN_TIMEOUT: u16 = 0x7028; // canTimeout, uint32, 20000 ticks = 1 s (0 = off)
+const CAN_TIMEOUT_TICKS_PER_MS: u32 = 20;
+const DEFAULT_CAN_WATCHDOG_MS: u32 = 500;
+const MAX_CAN_WATCHDOG_MS: u32 = 10_000;
+const DEFAULT_HOST_WATCHDOG_MS: u32 = 500;
+const MAX_HOST_WATCHDOG_MS: u32 = 10_000;
+const DEFAULT_FEEDBACK_TIMEOUT_S: f64 = 0.5;
+const MAX_FEEDBACK_TIMEOUT_S: f64 = 10.0;
+const DEFAULT_TX_PACE_US: u64 = 120;
+const MAX_TX_PACE_US: u64 = 2_000;
+
+// URDF joint effort (Nm) and velocity (rad/s) limits from ReBot_Arm_RS.urdf
+// (j1..j3: effort 36 Nm / vel 50 rad/s; j4..j6: effort 14 Nm / vel 40 rad/s;
+// j7 gripper RS-00: effort 17 Nm / vel 50 rad/s).
+fn urdf_effort_limit(motor_id: u8) -> f64 {
+    match motor_id {
+        1..=3 => 36.0,
+        4..=6 => 14.0,
+        _ => 17.0,
+    }
+}
+
+fn urdf_velocity_limit(motor_id: u8) -> f64 {
+    match motor_id {
+        1..=3 => 50.0,
+        4..=6 => 40.0,
+        _ => 50.0,
+    }
+}
 
 // Linux SocketCAN (avoid depending on libc definitions that musl may lack).
 const AF_CAN: libc::c_int = 29;
@@ -479,6 +508,56 @@ fn check_against_limits(raw: &TrajectoryFile, ids: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse any feedforward torque or velocity that exceeds the tighter of the
+/// URDF joint limit and the configured motor model's MIT range — instead of
+/// letting `mit_frame()` silently clip it on the wire.
+fn check_against_models(trajectory: &Trajectory, models: &[Model]) -> Result<()> {
+    debug_assert_eq!(trajectory.ids.len(), models.len());
+    for (index, waypoint) in trajectory.raw.waypoints.iter().enumerate() {
+        if let Some(tau) = &waypoint.tau {
+            for (joint, value) in tau.iter().enumerate() {
+                let id = trajectory.ids[joint];
+                let limit = urdf_effort_limit(id).min(models[joint].torque);
+                if value.abs() > limit + 1e-6 {
+                    bail!(
+                        "{}: joint {} at waypoint {} commands feedforward torque {:+.3} Nm, \
+                         above the {:.1} Nm limit (URDF {:.1} Nm / {} {:.1} Nm)",
+                        trajectory.path.display(),
+                        id,
+                        index,
+                        value,
+                        limit,
+                        urdf_effort_limit(id),
+                        models[joint].name,
+                        models[joint].torque
+                    );
+                }
+            }
+        }
+        if let Some(v) = &waypoint.v {
+            for (joint, value) in v.iter().enumerate() {
+                let id = trajectory.ids[joint];
+                let limit = urdf_velocity_limit(id).min(models[joint].velocity);
+                if value.abs() > limit + 1e-6 {
+                    bail!(
+                        "{}: joint {} at waypoint {} commands velocity {:+.3} rad/s, \
+                         above the {:.1} rad/s limit (URDF {:.1} rad/s / {} {:.1} rad/s)",
+                        trajectory.path.display(),
+                        id,
+                        index,
+                        value,
+                        limit,
+                        urdf_velocity_limit(id),
+                        models[joint].name,
+                        models[joint].velocity
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------------------------- //
 // Motor models and MIT frames
 // --------------------------------------------------------------------------- //
@@ -523,6 +602,7 @@ fn parse_model_spec(spec: &str, default: &str, ids: &[u8]) -> Result<Vec<Model>>
         return Ok(models);
     }
 
+    let mut seen: BTreeSet<u8> = BTreeSet::new();
     for part in spec.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -537,6 +617,9 @@ fn parse_model_spec(spec: &str, default: &str, ids: &[u8]) -> Result<Vec<Model>>
             .trim()
             .parse()
             .map_err(|_| Error::new(format!("--model-spec: cannot parse ID in '{part}'")))?;
+        if !seen.insert(motor_id) {
+            bail!("--model-spec: duplicate motor ID {motor_id}");
+        }
         let Some(index) = ids.iter().position(|id| *id == motor_id) else {
             bail!(
                 "--model-spec: motor IDs are {} (got {motor_id})",
@@ -613,6 +696,32 @@ struct State {
     velocity: f64,
     torque: f64,
     temperature: f64,
+    /// RobStride Type-2 CAN ID bits 22..23: 0 = Reset/Disabled, 1 = Calibration, 2 = Motor/Run.
+    mode: u8,
+    /// RobStride Type-2 CAN ID bits 16..21: non-zero when a hardware fault is active.
+    fault_bits: u8,
+}
+
+fn format_fault_bits(bits: u8) -> String {
+    const NAMES: [(u8, &str); 6] = [
+        (1 << 0, "undervoltage"),
+        (1 << 1, "overcurrent"),
+        (1 << 2, "overtemperature"),
+        (1 << 3, "magnetic-encoder"),
+        (1 << 4, "stall-overload"),
+        (1 << 5, "uncalibrated"),
+    ];
+    let mut parts = Vec::new();
+    for (mask, name) in NAMES {
+        if bits & mask != 0 {
+            parts.push(name);
+        }
+    }
+    if parts.is_empty() {
+        format!("{bits:#04x}")
+    } else {
+        format!("{} ({bits:#04x})", parts.join(","))
+    }
 }
 
 fn decode_status(model: Model, data: &[u8]) -> Result<State> {
@@ -629,7 +738,16 @@ fn decode_status(model: Model, data: &[u8]) -> Result<State> {
         velocity: (f64::from(velocity_u16) / 0x7FFF as f64 - 1.0) * model.velocity,
         torque: (f64::from(torque_u16) / 0x7FFF as f64 - 1.0) * model.torque,
         temperature: f64::from(temperature_i16) * 0.1,
+        mode: 0,
+        fault_bits: 0,
     })
+}
+
+fn decode_status_frame(model: Model, frame: Frame) -> Result<State> {
+    let mut state = decode_status(model, &frame.data[..frame.len])?;
+    state.mode = frame.status_mode();
+    state.fault_bits = frame.status_fault_bits();
+    Ok(state)
 }
 
 fn ext_id(communication_type: u32, extra_data: u16, device_id: u8) -> u32 {
@@ -680,6 +798,14 @@ impl Frame {
 
     fn status_device(&self) -> u8 {
         ((self.id >> 8) & 0xFF) as u8
+    }
+
+    fn status_fault_bits(&self) -> u8 {
+        ((self.id >> 16) & 0x3F) as u8
+    }
+
+    fn status_mode(&self) -> u8 {
+        ((self.id >> 22) & 0x03) as u8
     }
 
     fn target(&self) -> u8 {
@@ -930,6 +1056,53 @@ impl CanBus {
         }
     }
 
+    fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32> {
+        let mut payload = [0u8; 8];
+        payload[0..2].copy_from_slice(&index.to_le_bytes());
+        self.send(ext_id(COMM_READ_PARAMETER, HOST_ID as u16, id), &payload)?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("no reply to the {index:#06x} read from motor {id}");
+            }
+            let Some(frame) = self.recv(remaining.min(Duration::from_millis(10)))? else {
+                continue;
+            };
+            if frame.comm() == COMM_FAULT_REPORT {
+                bail!(
+                    "motor id {} reported a fault frame: {}",
+                    frame.status_device(),
+                    hex(&frame.data)
+                );
+            }
+            if frame.comm() != COMM_READ_PARAMETER || !frame.is_from(id) {
+                continue;
+            }
+            if frame.len < 8 {
+                continue;
+            }
+            let reply_index = u16::from_le_bytes([frame.data[0], frame.data[1]]);
+            if reply_index != index {
+                continue;
+            }
+            return Ok(u32::from_le_bytes([
+                frame.data[4],
+                frame.data[5],
+                frame.data[6],
+                frame.data[7],
+            ]));
+        }
+    }
+
+    fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+        let mut payload = [0u8; 8];
+        payload[0..2].copy_from_slice(&index.to_le_bytes());
+        payload[4..8].copy_from_slice(&value.to_le_bytes());
+        self.send(ext_id(COMM_WRITE_PARAMETER, HOST_ID as u16, id), &payload)
+    }
+
     /// Latest status frame for one motor, matched by device ID. No request is
     /// sent: this is the reply to the operation frame that was just written.
     fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
@@ -952,7 +1125,7 @@ impl CanBus {
             if frame.comm() != COMM_OPERATION_STATUS || frame.status_device() != id {
                 continue;
             }
-            return decode_status(model, &frame.data[..frame.len]).map(Some);
+            return decode_status_frame(model, frame).map(Some);
         }
     }
 
@@ -991,7 +1164,14 @@ impl CanBus {
                 continue;
             };
             if found[index].is_none() {
-                found[index] = Some(decode_status(models[index], &frame.data[..frame.len])?);
+                let state = decode_status_frame(models[index], frame)?;
+                if state.fault_bits != 0 {
+                    bail!(
+                        "motor id {device} reported status fault bits: {}",
+                        format_fault_bits(state.fault_bits)
+                    );
+                }
+                found[index] = Some(state);
                 remaining -= 1;
             }
         }
@@ -1021,7 +1201,7 @@ impl CanBus {
         tolerate_faults: bool,
     ) -> Result<Vec<Option<State>>> {
         let mut found: Vec<Option<State>> = vec![None; ids.len()];
-        for _ in 0..128 {
+        for _ in 0..1024 {
             let Some(frame) = self.recv_nowait()? else {
                 break;
             };
@@ -1047,7 +1227,21 @@ impl CanBus {
             let Some(index) = ids.iter().position(|id| *id == device) else {
                 continue;
             };
-            found[index] = Some(decode_status(models[index], &frame.data[..frame.len])?);
+            let state = decode_status_frame(models[index], frame)?;
+            if state.fault_bits != 0 {
+                if !tolerate_faults {
+                    bail!(
+                        "motor id {device} reported status fault bits: {}",
+                        format_fault_bits(state.fault_bits)
+                    );
+                }
+                println!(
+                    "  status fault bits during the return ramp: motor id {device} {} (skipped)",
+                    format_fault_bits(state.fault_bits)
+                );
+                continue;
+            }
+            found[index] = Some(state);
         }
         Ok(found)
     }
@@ -1124,6 +1318,12 @@ impl CanBus {
             .and_then(|reader| reader.telemetry.latest())
     }
 
+    fn latest_telemetry(&self) -> Option<TelemetrySnapshot> {
+        self.reader
+            .as_ref()
+            .and_then(|reader| reader.telemetry.latest_snapshot())
+    }
+
     fn reader_fault(&self) -> Option<String> {
         self.reader
             .as_ref()
@@ -1159,24 +1359,36 @@ struct Reader {
     telemetry: Arc<Telemetry>,
 }
 
-/// Latest status frames, published by the receive thread. Locking is only ever
-/// held for an assignment or a clone, so the control tick never waits on the
-/// bus; a busy cache simply falls back to the previous sample.
+#[derive(Clone, Debug)]
+struct TelemetrySnapshot {
+    states: Vec<Option<State>>,
+    rx_seq: Vec<u64>,
+    rx_at: Vec<Option<Instant>>,
+}
+
+/// Latest status frames plus per-motor RX packet counter and receive timestamp,
+/// published by the receive thread. Locking is only ever held for an assignment
+/// or a clone, so the control tick never waits on the bus; a busy cache simply
+/// falls back to the previous sample.
 struct Telemetry {
     ids: Vec<u8>,
     models: Vec<Model>,
-    states: Mutex<Vec<Option<State>>>,
+    snapshot: Mutex<TelemetrySnapshot>,
     fault_flag: AtomicBool,
     fault: Mutex<Option<String>>,
 }
 
 impl Telemetry {
     fn new(ids: Vec<u8>, models: Vec<Model>) -> Self {
-        let states = vec![None; ids.len()];
+        let count = ids.len();
         Self {
             ids,
             models,
-            states: Mutex::new(states),
+            snapshot: Mutex::new(TelemetrySnapshot {
+                states: vec![None; count],
+                rx_seq: vec![0; count],
+                rx_at: vec![None; count],
+            }),
             fault_flag: AtomicBool::new(false),
             fault: Mutex::new(None),
         }
@@ -1199,10 +1411,19 @@ impl Telemetry {
         let Some(index) = self.ids.iter().position(|id| *id == device) else {
             return;
         };
-        match decode_status(self.models[index], &frame.data[..frame.len]) {
+        match decode_status_frame(self.models[index], frame) {
             Ok(state) => {
-                if let Ok(mut states) = self.states.lock() {
-                    states[index] = Some(state);
+                if state.fault_bits != 0 {
+                    self.set_fault(format!(
+                        "motor id {device} reported status fault bits: {}",
+                        format_fault_bits(state.fault_bits)
+                    ));
+                    return;
+                }
+                if let Ok(mut snap) = self.snapshot.lock() {
+                    snap.states[index] = Some(state);
+                    snap.rx_seq[index] = snap.rx_seq[index].saturating_add(1);
+                    snap.rx_at[index] = Some(Instant::now());
                 }
             }
             Err(error) => self.set_fault(error.to_string()),
@@ -1210,7 +1431,14 @@ impl Telemetry {
     }
 
     fn latest(&self) -> Option<Vec<Option<State>>> {
-        self.states.try_lock().ok().map(|states| states.clone())
+        self.snapshot
+            .try_lock()
+            .ok()
+            .map(|snap| snap.states.clone())
+    }
+
+    fn latest_snapshot(&self) -> Option<TelemetrySnapshot> {
+        self.snapshot.try_lock().ok().map(|snap| snap.clone())
     }
 
     fn set_fault(&self, message: String) {
@@ -1270,6 +1498,8 @@ trait Transport {
     fn send(&self, id: u32, data: &[u8]) -> Result<()>;
     fn drain(&self, budget: usize) -> Result<()>;
     fn read_position(&self, id: u8, timeout: Duration) -> Result<f64>;
+    fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32>;
+    fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()>;
     fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>>;
     fn poll_states(
         &self,
@@ -1301,6 +1531,10 @@ trait Transport {
         None
     }
 
+    fn latest_telemetry(&self) -> Option<TelemetrySnapshot> {
+        None
+    }
+
     fn reader_fault(&self) -> Option<String> {
         None
     }
@@ -1323,6 +1557,14 @@ impl Transport for CanBus {
 
     fn read_position(&self, id: u8, timeout: Duration) -> Result<f64> {
         CanBus::read_position(self, id, timeout)
+    }
+
+    fn read_u32_param(&self, id: u8, index: u16, timeout: Duration) -> Result<u32> {
+        CanBus::read_u32_param(self, id, index, timeout)
+    }
+
+    fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+        CanBus::write_u32_param(self, id, index, value)
     }
 
     fn read_status(&self, model: Model, id: u8, timeout: Duration) -> Result<Option<State>> {
@@ -1359,6 +1601,10 @@ impl Transport for CanBus {
         CanBus::latest_states(self)
     }
 
+    fn latest_telemetry(&self) -> Option<TelemetrySnapshot> {
+        CanBus::latest_telemetry(self)
+    }
+
     fn reader_fault(&self) -> Option<String> {
         CanBus::reader_fault(self)
     }
@@ -1385,8 +1631,14 @@ struct Arm<T: Transport> {
     period: Duration,
     start: Vec<f64>,
     last: Vec<f64>,
-    enabled: bool,
+    /// Exact set of motors enabled by THIS process, so cleanup and partial
+    /// bring-up failures disable only motors we own.
+    enabled_motors: BTreeSet<u8>,
     telemetry_active: bool,
+    /// Firmware CAN watchdog timeout (0x7028) in ms; 0 disables programming it.
+    can_watchdog_ms: u32,
+    /// Inter-frame spacing between consecutive motor TX writes in a tick.
+    tx_pace: Duration,
 }
 
 impl<T: Transport> Arm<T> {
@@ -1401,9 +1653,21 @@ impl<T: Transport> Arm<T> {
             period: Duration::from_secs_f64(1.0 / f64::from(hz)),
             start: vec![f64::NAN; count],
             last: vec![f64::NAN; count],
-            enabled: false,
+            enabled_motors: BTreeSet::new(),
             telemetry_active: false,
+            can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
+            tx_pace: Duration::ZERO,
         }
+    }
+
+    fn with_runtime_safety(mut self, can_watchdog_ms: u32, tx_pace_us: u64) -> Self {
+        self.can_watchdog_ms = can_watchdog_ms;
+        self.tx_pace = Duration::from_micros(tx_pace_us);
+        self
+    }
+
+    fn is_enabled(&self) -> bool {
+        !self.enabled_motors.is_empty()
     }
 
     /// Start the background receiver. From here on `command()` only sends,
@@ -1454,17 +1718,29 @@ impl<T: Transport> Arm<T> {
             .send(ext_id(COMM_DISABLE, HOST_ID as u16, id), &[0u8; 8])
     }
 
-    /// Best-effort disable of every motor, for the failure path where only some
-    /// motors were enabled. Returns the first error but still tries all of them.
-    fn disable_all(&self) -> Result<()> {
+    /// Best-effort disable of ONLY the motors enabled by this process, including
+    /// partial bring-up. Clears ownership even on bus failure and returns the
+    /// first error while still attempting every owned motor.
+    fn disable_owned(&mut self) -> Result<()> {
+        let owned: Vec<u8> = self.enabled_motors.iter().copied().collect();
+        self.enabled_motors.clear();
         let mut first_error = None;
-        for &id in &self.ids {
-            if let Err(error) = self.disable(id) {
+        for id in &owned {
+            if let Err(error) = self.disable(*id) {
                 first_error.get_or_insert(error);
             }
         }
-        if let Err(error) = self.bus.drain(64) {
-            first_error.get_or_insert(error);
+        if self.can_watchdog_ms > 0 {
+            // Clear the RAM CAN timeout on clean exit so offline reads / tools
+            // do not see a leftover watchdog timer.
+            for id in &owned {
+                let _ = self.bus.write_u32_param(*id, PARAM_CAN_TIMEOUT, 0);
+            }
+        }
+        if !owned.is_empty() {
+            if let Err(error) = self.bus.drain(64) {
+                first_error.get_or_insert(error);
+            }
         }
         match first_error {
             Some(error) => Err(error),
@@ -1473,29 +1749,68 @@ impl<T: Transport> Arm<T> {
     }
 
     fn bring_up(&mut self) -> Result<()> {
-        // Every failure path below attempts disable_all: earlier joints in the
-        // loop are already enabled, and a previous process may have left torque
-        // on. `enabled` is still false here, so shut_down() would no-op.
+        // 1. Pre-enable safety check: set MIT mode and read back every motor's
+        //    Type-2 status before enabling ANY motor. Refuse already-enabled or
+        //    faulted motors instead of hijacking them or auto-clearing faults.
         for joint in 0..self.ids.len() {
-            if let Err(error) = self.write_mode_mit(self.ids[joint]) {
-                let _ = self.disable_all();
-                return Err(error);
+            let id = self.ids[joint];
+            self.write_mode_mit(id)?;
+            let status = match self
+                .bus
+                .read_status(self.models[joint], id, Duration::from_millis(500))?
+            {
+                Some(state) => state,
+                None => bail!("no pre-enable status frame from motor {id}"),
+            };
+            if status.fault_bits != 0 {
+                bail!(
+                    "motor {id} reports an active fault before startup ({}); \
+                     inspect and clear hardware faults manually before retrying",
+                    format_fault_bits(status.fault_bits)
+                );
+            }
+            if status.mode != 0 {
+                bail!(
+                    "motor {id} is not disabled before startup (mode={}, expected 0/Reset); \
+                     stop any other controller and disable motors first",
+                    status.mode
+                );
             }
         }
-        thread::sleep(Duration::from_millis(100));
-        if let Err(error) = self.bus.drain(64) {
-            let _ = self.disable_all();
-            return Err(error);
+        self.bus.drain(64)?;
+
+        // 2. Program and read back the firmware CAN watchdog (0x7028) before
+        //    enabling torque, so a host stall or SIGKILL drops torque in firmware.
+        if self.can_watchdog_ms > 0 {
+            let ticks = self.can_watchdog_ms.saturating_mul(CAN_TIMEOUT_TICKS_PER_MS);
+            for joint in 0..self.ids.len() {
+                let id = self.ids[joint];
+                self.bus.write_u32_param(id, PARAM_CAN_TIMEOUT, ticks)?;
+                let readback = self.bus.read_u32_param(
+                    id,
+                    PARAM_CAN_TIMEOUT,
+                    Duration::from_millis(500),
+                )?;
+                if readback != ticks {
+                    bail!(
+                        "motor {id} CAN watchdog readback mismatch: wrote {ticks} ticks \
+                         ({} ms), read back {readback}",
+                        self.can_watchdog_ms
+                    );
+                }
+            }
+            self.bus.drain(64)?;
         }
 
+        // 3. Enable each motor one by one, recording ownership immediately so a
+        //    partial bring-up failure disables only the motors this process enabled.
         for joint in 0..self.ids.len() {
             let id = self.ids[joint];
             if let Err(error) = self.enable(id) {
-                // Some earlier joint may already be enabled; never leave torque
-                // on because a later frame failed.
-                let _ = self.disable_all();
+                let _ = self.disable_owned();
                 return Err(error);
             }
+            self.enabled_motors.insert(id);
             let state =
                 match self
                     .bus
@@ -1503,14 +1818,21 @@ impl<T: Transport> Arm<T> {
                 {
                     Ok(Some(state)) => state,
                     Ok(None) => {
-                        let _ = self.disable_all();
+                        let _ = self.disable_owned();
                         bail!("no status frame from motor {id} after enable");
                     }
                     Err(error) => {
-                        let _ = self.disable_all();
+                        let _ = self.disable_owned();
                         return Err(error);
                     }
                 };
+            if state.fault_bits != 0 {
+                let _ = self.disable_owned();
+                bail!(
+                    "motor {id} reported fault bits right after enable: {}",
+                    format_fault_bits(state.fault_bits)
+                );
+            }
             self.start[joint] = state.position;
             self.last[joint] = state.position;
             println!(
@@ -1518,11 +1840,18 @@ impl<T: Transport> Arm<T> {
                 id, state.position, state.velocity, state.torque, state.temperature
             );
             if let Err(error) = self.bus.drain(64) {
-                let _ = self.disable_all();
+                let _ = self.disable_owned();
                 return Err(error);
             }
         }
-        self.enabled = true;
+
+        // 4. Emit an immediate zero-velocity hold batch matching the observed
+        //    pose so there is no unguarded gap after arming the CAN watchdog.
+        let initial_hold = self.start.clone();
+        if let Err(error) = self.command(&initial_hold, None, None, false) {
+            let _ = self.disable_owned();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1533,25 +1862,78 @@ impl<T: Transport> Arm<T> {
         velocities: Option<&[f64]>,
         drain: bool,
     ) -> Result<()> {
-        debug_assert_eq!(targets.len(), self.ids.len());
+        if targets.len() != self.ids.len() {
+            bail!(
+                "command batch has {} targets for {} motors",
+                targets.len(),
+                self.ids.len()
+            );
+        }
+        if let Some(values) = torques {
+            if values.len() != self.ids.len() {
+                bail!(
+                    "command batch has {} torques for {} motors",
+                    values.len(),
+                    self.ids.len()
+                );
+            }
+        }
+        if let Some(values) = velocities {
+            if values.len() != self.ids.len() {
+                bail!(
+                    "command batch has {} velocities for {} motors",
+                    values.len(),
+                    self.ids.len()
+                );
+            }
+        }
         if self.telemetry_active {
             if let Some(fault) = self.bus.reader_fault() {
                 bail!("{fault}");
             }
         }
+
+        // Validate and pack the complete batch BEFORE transmitting frame 0 so a
+        // bad value on a later joint never produces a partial tick on the bus.
+        let mut batch: Vec<(u32, [u8; 8])> = Vec::with_capacity(self.ids.len());
         for joint in 0..self.ids.len() {
-            let torque = torques.map_or(0.0, |values| values[joint]);
+            let id = self.ids[joint];
+            let model = self.models[joint];
+            let target = targets[joint];
             let velocity = velocities.map_or(0.0, |values| values[joint]);
-            let (id, data) = mit_frame(
-                self.models[joint],
-                self.ids[joint],
-                targets[joint],
-                self.kp[joint],
-                self.kd[joint],
-                velocity,
-                torque,
-            );
-            self.bus.send(id, &data)?;
+            let torque = torques.map_or(0.0, |values| values[joint]);
+            let kp = self.kp[joint];
+            let kd = self.kd[joint];
+
+            if !target.is_finite() || target.abs() > MIT_POSITION_LIMIT + LIMIT_TOL {
+                bail!("motor {id} target {target} is non-finite or outside MIT position range");
+            }
+            let vel_limit = urdf_velocity_limit(id).min(model.velocity);
+            if !velocity.is_finite() || velocity.abs() > vel_limit + 1e-6 {
+                bail!(
+                    "motor {id} velocity {velocity} is non-finite or above {vel_limit:.1} rad/s"
+                );
+            }
+            let tau_limit = urdf_effort_limit(id).min(model.torque);
+            if !torque.is_finite() || torque.abs() > tau_limit + 1e-6 {
+                bail!(
+                    "motor {id} feedforward torque {torque} is non-finite or above {tau_limit:.1} Nm"
+                );
+            }
+            if !kp.is_finite() || kp < 0.0 || kp > model.kp {
+                bail!("motor {id} kp {kp} is outside [0, {:.1}]", model.kp);
+            }
+            if !kd.is_finite() || kd < 0.0 || kd > model.kd {
+                bail!("motor {id} kd {kd} is outside [0, {:.1}]", model.kd);
+            }
+            batch.push(mit_frame(model, id, target, kp, kd, velocity, torque));
+        }
+
+        for (joint, (frame_id, data)) in batch.into_iter().enumerate() {
+            if joint > 0 && !self.tx_pace.is_zero() {
+                thread::sleep(self.tx_pace);
+            }
+            self.bus.send(frame_id, &data)?;
             self.last[joint] = targets[joint];
         }
         // The reader owns the receive queue while it is active; draining here
@@ -1675,7 +2057,7 @@ impl<T: Transport> Arm<T> {
     }
 
     fn shut_down(&mut self, stay_enabled: bool, track: bool) -> Result<()> {
-        if !self.enabled {
+        if !self.is_enabled() {
             return Ok(());
         }
         // A fault abort leaves the reader's fault latched, and command() refuses
@@ -1712,8 +2094,7 @@ impl<T: Transport> Arm<T> {
         }
 
         println!("  disabling torque (gravity-loaded joints may sag)");
-        let disable_result = self.disable_all();
-        self.enabled = false;
+        let disable_result = self.disable_owned();
         ramp?;
         disable_result
     }
@@ -1852,6 +2233,10 @@ struct Args {
     max_follow_error: f64,
     gripper_stall: f64,
     gripper_stall_mode: GripperStallMode,
+    can_watchdog_ms: u32,
+    watchdog_ms: u32,
+    feedback_timeout: f64,
+    tx_pace_us: u64,
     allow_kp_mismatch: bool,
     log: Option<PathBuf>,
     delay: f64,
@@ -1876,6 +2261,10 @@ impl Default for Args {
             max_follow_error: 0.0,
             gripper_stall: 0.0,
             gripper_stall_mode: GripperStallMode::Latch,
+            can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
+            watchdog_ms: DEFAULT_HOST_WATCHDOG_MS,
+            feedback_timeout: DEFAULT_FEEDBACK_TIMEOUT_S,
+            tx_pace_us: DEFAULT_TX_PACE_US,
             allow_kp_mismatch: false,
             log: None,
             delay: 0.0,
@@ -1917,6 +2306,10 @@ struct ServeArgs {
     ramp: f64,
     gripper_stall: f64,
     gripper_stall_mode: GripperStallMode,
+    can_watchdog_ms: u32,
+    watchdog_ms: u32,
+    feedback_timeout: f64,
+    tx_pace_us: u64,
     stay_enabled: bool,
     track: bool,
 }
@@ -1938,6 +2331,10 @@ impl Default for ServeArgs {
             ramp: 2.0,
             gripper_stall: 0.0,
             gripper_stall_mode: GripperStallMode::Latch,
+            can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
+            watchdog_ms: DEFAULT_HOST_WATCHDOG_MS,
+            feedback_timeout: DEFAULT_FEEDBACK_TIMEOUT_S,
+            tx_pace_us: DEFAULT_TX_PACE_US,
             stay_enabled: false,
             track: false,
         }
@@ -1991,6 +2388,14 @@ OPTIONS:
     --gripper-stall-mode <M> What to do on a gripper stall: 'latch' (default:
                              clamp closing contact at measured angle and continue
                              playback; abort on opening jam) or 'abort'
+    --can-watchdog-ms <MS>   Firmware CAN timeout (0x7028) programmed & read back
+                             before enable (default: 500 ms; 0 disables)
+    --watchdog-ms <MS>       Host command-completion watchdog (default: 500 ms;
+                             0 disables)
+    --feedback-timeout <S>   Abort if any motor stops replying for this long
+                             during playback (default: 0.5 s; 0 disables)
+    --tx-pace-us <US>        Inter-frame CAN TX spacing in microseconds
+                             (default: 120 us; 0 disables, max 2000)
     --log <FILE>             Write commanded and measured angles as JSON
     --allow-kp-mismatch      Play a sag-compensated file at a different kp
     --stay-enabled           Leave torque on when the script exits
@@ -2088,6 +2493,33 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
                     &take_value(&mut iter, inline, "--gripper-stall-mode")?,
                 )?
             }
+            "--can-watchdog-ms" => {
+                args.can_watchdog_ms = parse_u32_bounded(
+                    &take_value(&mut iter, inline, "--can-watchdog-ms")?,
+                    "--can-watchdog-ms",
+                    MAX_CAN_WATCHDOG_MS,
+                )?
+            }
+            "--watchdog-ms" => {
+                args.watchdog_ms = parse_u32_bounded(
+                    &take_value(&mut iter, inline, "--watchdog-ms")?,
+                    "--watchdog-ms",
+                    MAX_HOST_WATCHDOG_MS,
+                )?
+            }
+            "--feedback-timeout" => {
+                args.feedback_timeout = parse_number(
+                    &take_value(&mut iter, inline, "--feedback-timeout")?,
+                    "--feedback-timeout",
+                )?
+            }
+            "--tx-pace-us" => {
+                args.tx_pace_us = parse_u64_bounded(
+                    &take_value(&mut iter, inline, "--tx-pace-us")?,
+                    "--tx-pace-us",
+                    MAX_TX_PACE_US,
+                )?
+            }
             "--log" => {
                 let value = take_value(&mut iter, inline, "--log")?;
                 args.log = if value.is_empty() {
@@ -2118,6 +2550,7 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
         bail!("--ramp, --speed and --delay must be finite numbers");
     }
     check_gripper_stall(args.gripper_stall)?;
+    check_feedback_timeout(args.feedback_timeout)?;
     args.trajectory = trajectory;
     Ok(Command::Run(Box::new(args)))
 }
@@ -2191,12 +2624,40 @@ fn parse_serve_args(argv: Vec<String>) -> Result<Command> {
                     &take_value(&mut iter, inline, "--gripper-stall-mode")?,
                 )?
             }
+            "--can-watchdog-ms" => {
+                serve.can_watchdog_ms = parse_u32_bounded(
+                    &take_value(&mut iter, inline, "--can-watchdog-ms")?,
+                    "--can-watchdog-ms",
+                    MAX_CAN_WATCHDOG_MS,
+                )?
+            }
+            "--watchdog-ms" => {
+                serve.watchdog_ms = parse_u32_bounded(
+                    &take_value(&mut iter, inline, "--watchdog-ms")?,
+                    "--watchdog-ms",
+                    MAX_HOST_WATCHDOG_MS,
+                )?
+            }
+            "--feedback-timeout" => {
+                serve.feedback_timeout = parse_number(
+                    &take_value(&mut iter, inline, "--feedback-timeout")?,
+                    "--feedback-timeout",
+                )?
+            }
+            "--tx-pace-us" => {
+                serve.tx_pace_us = parse_u64_bounded(
+                    &take_value(&mut iter, inline, "--tx-pace-us")?,
+                    "--tx-pace-us",
+                    MAX_TX_PACE_US,
+                )?
+            }
             "--stay-enabled" => serve.stay_enabled = true,
             "--track" => serve.track = true,
             _ => bail!("unknown serve option '{flag}' (try --help)"),
         }
     }
     check_gripper_stall(serve.gripper_stall)?;
+    check_feedback_timeout(serve.feedback_timeout)?;
 
     Ok(Command::Serve(Box::new(serve)))
 }
@@ -2223,6 +2684,39 @@ fn parse_number(text: &str, flag: &str) -> Result<f64> {
     Ok(value)
 }
 
+fn parse_u32_bounded(text: &str, flag: &str, max: u32) -> Result<u32> {
+    let value: u32 = text
+        .parse()
+        .map_err(|_| Error::new(format!("{flag}: cannot parse '{text}' as a non-negative integer")))?;
+    if value > max {
+        bail!("{flag}: {value} is above the {max} limit");
+    }
+    Ok(value)
+}
+
+fn parse_u64_bounded(text: &str, flag: &str, max: u64) -> Result<u64> {
+    let value: u64 = text
+        .parse()
+        .map_err(|_| Error::new(format!("{flag}: cannot parse '{text}' as a non-negative integer")))?;
+    if value > max {
+        bail!("{flag}: {value} is above the {max} limit");
+    }
+    Ok(value)
+}
+
+fn check_feedback_timeout(seconds: f64) -> Result<()> {
+    if seconds == 0.0 {
+        return Ok(());
+    }
+    if !seconds.is_finite() || seconds < 0.0 || seconds > MAX_FEEDBACK_TIMEOUT_S {
+        bail!(
+            "--feedback-timeout must be 0 (off) or between 0 and {MAX_FEEDBACK_TIMEOUT_S:.1} s \
+             (got {seconds})"
+        );
+    }
+    Ok(())
+}
+
 fn check_gripper_stall(seconds: f64) -> Result<()> {
     if seconds == 0.0 {
         return Ok(());
@@ -2242,7 +2736,8 @@ fn parse_gain_spec(
     ceiling: f64,
     flag: &str,
 ) -> Result<(f64, BTreeMap<u8, f64>)> {
-    let mut base = default.clamp(0.0, ceiling);
+    let mut base = default;
+    let mut base_seen = false;
     let mut overrides: BTreeMap<u8, f64> = BTreeMap::new();
 
     for part in spec.split(',') {
@@ -2259,10 +2754,26 @@ fn parse_gain_spec(
             if !(1..=7).contains(&motor_id) {
                 bail!("--{flag}: motor IDs are 1..7 (got {motor_id})");
             }
+            if overrides.contains_key(&motor_id) {
+                bail!("--{flag}: duplicate gain override for motor {motor_id}");
+            }
             let gain = parse_number(value.trim(), &format!("--{flag}"))?;
-            overrides.insert(motor_id, gain.clamp(0.0, ceiling));
+            if gain < 0.0 || gain > ceiling {
+                bail!(
+                    "--{flag}: motor {motor_id} gain {gain} is outside [0, {ceiling:.1}]"
+                );
+            }
+            overrides.insert(motor_id, gain);
         } else {
-            base = parse_number(part, &format!("--{flag}"))?.clamp(0.0, ceiling);
+            if base_seen {
+                bail!("--{flag}: duplicate base gain '{part}'");
+            }
+            let gain = parse_number(part, &format!("--{flag}"))?;
+            if gain < 0.0 || gain > ceiling {
+                bail!("--{flag}: base gain {gain} is outside [0, {ceiling:.1}]");
+            }
+            base = gain;
+            base_seen = true;
         }
     }
     Ok((base, overrides))
@@ -2464,6 +2975,8 @@ struct LogNotes {
     #[serde(skip_serializing_if = "Option::is_none")]
     tick: Option<LogTick>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    coalesced_ticks: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     follow_error_max: Option<LogFollowError>,
 }
 
@@ -2639,6 +3152,56 @@ fn track_samples(len: usize) -> BTreeSet<usize> {
         .collect()
 }
 
+/// True when waypoint `index` is a pure interior motion sample that may be
+/// dropped when the playback loop falls behind schedule, preventing back-to-back
+/// CAN burst floods on late ticks without ever skipping the first/last waypoint,
+/// `--track` samples, hold windows, or gripper actuations.
+fn can_coalesce_waypoint(
+    waypoints: &[Waypoint],
+    index: usize,
+    gripper: Option<usize>,
+    sample_at: &BTreeSet<usize>,
+) -> bool {
+    if index == 0 || index + 1 >= waypoints.len() {
+        return false;
+    }
+    if sample_at.contains(&index) {
+        return false;
+    }
+    let prev = &waypoints[index - 1].q;
+    let cur = &waypoints[index].q;
+    let next = &waypoints[index + 1].q;
+    let is_hold_edge = |a: &[f64], b: &[f64]| -> bool {
+        a.iter()
+            .zip(b.iter())
+            .take(6)
+            .all(|(x, y)| (x - y).abs() <= 1e-9)
+    };
+    if is_hold_edge(prev, cur) || is_hold_edge(cur, next) {
+        return false;
+    }
+    if let Some(g) = gripper {
+        if (cur[g] - prev[g]).abs() > 1e-6 || (next[g] - cur[g]).abs() > 1e-6 {
+            return false;
+        }
+    }
+    true
+}
+
+struct WatchdogGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn play<T: Transport>(
     arm: &mut Arm<T>,
     trajectory: &Trajectory,
@@ -2646,6 +3209,18 @@ fn play<T: Transport>(
     logged: &mut Vec<LogSample>,
     notes: &mut LogNotes,
 ) -> Result<i32> {
+    play_with_stop(arm, trajectory, args, logged, notes, &INTERRUPTED)
+}
+
+fn play_with_stop<T: Transport>(
+    arm: &mut Arm<T>,
+    trajectory: &Trajectory,
+    args: &Args,
+    logged: &mut Vec<LogSample>,
+    notes: &mut LogNotes,
+    stop: &AtomicBool,
+) -> Result<i32> {
+    let is_stopped = || stop.load(Ordering::SeqCst) || interrupted();
     let speed = args.speed.clamp(0.1, 5.0);
     let sample_at: BTreeSet<usize> = if args.track {
         track_samples(trajectory.raw.waypoints.len())
@@ -2653,7 +3228,9 @@ fn play<T: Transport>(
         BTreeSet::new()
     };
 
-    arm.bring_up()?;
+    if !arm.is_enabled() {
+        arm.bring_up()?;
+    }
     // The reader thread is only needed for active reporting. Without it the
     // playback loop uses a zero-wait drain of the queued command replies.
     if args.active_report {
@@ -2683,7 +3260,7 @@ fn play<T: Transport>(
                 true,
                 false,
             )?;
-            if interrupted() {
+            if is_stopped() {
                 println!("Interrupted - ramping home before disabling.");
                 return Ok(130);
             }
@@ -2697,7 +3274,7 @@ fn play<T: Transport>(
             let deadline = Instant::now() + Duration::from_secs_f64(args.delay);
             let mut announced: i64 = -1;
             while Instant::now() < deadline {
-                if interrupted() {
+                if is_stopped() {
                     println!("Interrupted - ramping home before disabling.");
                     return Ok(130);
                 }
@@ -2728,41 +3305,149 @@ fn play<T: Transport>(
         let mut next_follow_check = 0.5_f64;
         let mut abort_reason: Option<String> = None;
         let mut stamps: Vec<Instant> = Vec::with_capacity(trajectory.raw.waypoints.len());
+        let mut coalesced_ticks: usize = 0;
         let mut held = arm.start.clone();
         let mut held_velocity = vec![0.0_f64; arm.ids.len()];
+        let mut rx_seq = vec![0u64; arm.ids.len()];
+        let mut rx_at = vec![Instant::now(); arm.ids.len()];
+        let eff_fb_timeout_s = if args.feedback_timeout > 0.0 {
+            Some(args.feedback_timeout.max(3.0 * arm.period.as_secs_f64()))
+        } else {
+            None
+        };
         let gripper = arm.ids.iter().position(|id| *id == GRIPPER_ID);
         let mut gripper_stall_since: Option<Instant> = None;
         let mut latched_gripper: Option<f64> = None;
         let logging = args.log.is_some();
 
-        for (index, waypoint) in trajectory.raw.waypoints.iter().enumerate() {
-            if interrupted() {
+        // Host supervisory watchdog (~5 ms poll): trips if command completion
+        // stalls beyond `max(watchdog_ms, 2.5 * period)`.
+        let wd_done = Arc::new(AtomicBool::new(false));
+        let wd_tripped = Arc::new(AtomicBool::new(false));
+        let wd_last_ms = Arc::new(AtomicU64::new(0));
+        let eff_wd_ms = if args.watchdog_ms > 0 {
+            u64::from(args.watchdog_ms)
+                .max((2.5 * arm.period.as_secs_f64() * 1000.0).ceil() as u64)
+        } else {
+            0
+        };
+        let wd_handle = if eff_wd_ms > 0 {
+            let done = Arc::clone(&wd_done);
+            let tripped = Arc::clone(&wd_tripped);
+            let last_ms = Arc::clone(&wd_last_ms);
+            Some(
+                thread::Builder::new()
+                    .name("host-watchdog".into())
+                    .spawn(move || {
+                        while !done.load(Ordering::Acquire) {
+                            let now_ms = t0.elapsed().as_millis() as u64;
+                            let prev_ms = last_ms.load(Ordering::Acquire);
+                            if now_ms.saturating_sub(prev_ms) > eff_wd_ms {
+                                tripped.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    })
+                    .map_err(|error| {
+                        Error::new(format!("cannot start host watchdog thread: {error}"))
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let _wd_guard = WatchdogGuard {
+            done: Arc::clone(&wd_done),
+            handle: wd_handle,
+        };
+
+        let waypoints = &trajectory.raw.waypoints;
+        let mut index = 0usize;
+        let mut commands_sent = 0usize;
+        while index < waypoints.len() {
+            if is_stopped() {
+                break;
+            }
+            if wd_tripped.load(Ordering::SeqCst) {
+                abort_reason = Some(format!(
+                    "host command-completion watchdog tripped (>{eff_wd_ms} ms stall)"
+                ));
                 break;
             }
 
+            // Coalesce overdue interior motion ticks so a late tick never
+            // blasts back-to-back CAN frames into the MCP2515 TX buffer.
+            let now_s = t0.elapsed().as_secs_f64();
+            while can_coalesce_waypoint(waypoints, index, gripper, &sample_at)
+                && now_s > waypoints[index + 1].t / speed
+            {
+                index += 1;
+                coalesced_ticks += 1;
+            }
+
+            let waypoint = &waypoints[index];
             let mut targets = waypoint.q.clone();
             let elapsed = waypoint.t / speed;
             last_elapsed = elapsed;
             stamps.push(Instant::now());
 
-            // Keep the latest measured pose without ever waiting: the reader
-            // thread when active reporting is on, otherwise a zero-wait drain of
-            // the status replies already queued by the previous command.
+            // Keep the latest measured pose and RX freshness metadata without
+            // ever blocking the tick.
             if arm.telemetry_active {
-                if let Some(states) = arm.bus.latest_states() {
+                if let Some(snap) = arm.bus.latest_telemetry() {
+                    for joint in 0..arm.ids.len() {
+                        if let Some(state) = snap.states[joint] {
+                            held[joint] = state.position;
+                            held_velocity[joint] = state.velocity;
+                        }
+                        if snap.rx_seq[joint] > rx_seq[joint] {
+                            rx_seq[joint] = snap.rx_seq[joint];
+                            if let Some(at) = snap.rx_at[joint] {
+                                rx_at[joint] = at;
+                            }
+                        }
+                    }
+                } else if let Some(states) = arm.bus.latest_states() {
+                    let now_rx = Instant::now();
                     for (joint, state) in states.iter().enumerate() {
                         if let Some(state) = state {
                             held[joint] = state.position;
                             held_velocity[joint] = state.velocity;
+                            rx_seq[joint] = rx_seq[joint].saturating_add(1);
+                            rx_at[joint] = now_rx;
                         }
                     }
                 }
             } else {
                 let states = arm.bus.poll_available(&arm.ids, &arm.models)?;
+                let now_rx = Instant::now();
                 for (joint, state) in states.iter().enumerate() {
                     if let Some(state) = state {
                         held[joint] = state.position;
                         held_velocity[joint] = state.velocity;
+                        rx_seq[joint] = rx_seq[joint].saturating_add(1);
+                        rx_at[joint] = now_rx;
+                    }
+                }
+            }
+
+            // Per-motor feedback freshness check: catch silent RX loss even
+            // when TX writes continue succeeding.
+            if let Some(limit_s) = eff_fb_timeout_s {
+                if commands_sent > 0 {
+                    for joint in 0..arm.ids.len() {
+                        let age_s = rx_at[joint].elapsed().as_secs_f64();
+                        if age_s > limit_s {
+                            abort_reason = Some(format!(
+                                "motor {} feedback stale for {:.3} s (rx_seq={}, limit {:.3} s)",
+                                arm.ids[joint], age_s, rx_seq[joint], limit_s
+                            ));
+                            break;
+                        }
+                    }
+                    if abort_reason.is_some() {
+                        break;
                     }
                 }
             }
@@ -2852,6 +3537,8 @@ fn play<T: Transport>(
             let torques = waypoint.tau.as_deref();
             let velocities = velocities_buf.as_deref().or(waypoint.v.as_deref());
             arm.command(&targets, torques, velocities, false)?;
+            commands_sent += 1;
+            wd_last_ms.store(t0.elapsed().as_millis() as u64, Ordering::Release);
 
             if logging {
                 logged.push(LogSample {
@@ -2901,7 +3588,13 @@ fn play<T: Transport>(
                 }
             }
 
+            index += 1;
             sleep_until(t0 + Duration::from_secs_f64(elapsed));
+        }
+
+        drop(_wd_guard);
+        if coalesced_ticks > 0 {
+            notes.coalesced_ticks = Some(coalesced_ticks);
         }
 
         if let (Some(gripper), Some(latched_q)) = (gripper, latched_gripper) {
@@ -2910,7 +3603,7 @@ fn play<T: Transport>(
             arm.start[gripper] = latched_q;
         }
 
-        if interrupted() {
+        if is_stopped() {
             println!("Interrupted - ramping home before disabling.");
             return Ok(130);
         }
@@ -3456,7 +4149,27 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
             "error": "the body must be the trajectory JSON",
         }));
     }
-    if let Err(error) = parse_trajectory(Path::new("<http>"), text) {
+    let trajectory = match parse_trajectory(Path::new("<http>"), text) {
+        Ok(trajectory) => trajectory,
+        Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
+    };
+    let filtered_spec: String = state
+        .args
+        .model_spec
+        .split(',')
+        .filter(|part| {
+            part.trim()
+                .split_once(':')
+                .and_then(|(k, _)| k.trim().parse::<u8>().ok())
+                .map_or(true, |id| trajectory.ids.contains(&id))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let models = match parse_model_spec(&filtered_spec, &state.args.model, &trajectory.ids) {
+        Ok(models) => models,
+        Err(error) => return (400, serde_json::json!({ "ok": false, "error": error.0 })),
+    };
+    if let Err(error) = check_against_models(&trajectory, &models) {
         return (400, serde_json::json!({ "ok": false, "error": error.0 }));
     }
 
@@ -3530,6 +4243,10 @@ fn run_child(
         request.query.get("kd").unwrap_or(&state.args.kd_spec)
     ));
     command.arg(format!("--ramp={}", state.args.ramp));
+    command.arg(format!("--can-watchdog-ms={}", state.args.can_watchdog_ms));
+    command.arg(format!("--watchdog-ms={}", state.args.watchdog_ms));
+    command.arg(format!("--feedback-timeout={}", state.args.feedback_timeout));
+    command.arg(format!("--tx-pace-us={}", state.args.tx_pace_us));
     if state.args.gripper_stall > 0.0 {
         command.arg(format!("--gripper-stall={}", state.args.gripper_stall));
         let mode = request
@@ -3798,6 +4515,7 @@ fn run() -> Result<i32> {
 
     let trajectory = load_trajectory(&args.trajectory)?;
     let models = parse_model_spec(&args.model_spec, &args.model, &trajectory.ids)?;
+    check_against_models(&trajectory, &models)?;
 
     let (kp_base, kp_overrides) = parse_gain_spec(&args.kp_spec, 50.0, MAX_KP, "kp")?;
     let (kd_base, kd_overrides) = parse_gain_spec(&args.kd_spec, 3.0, MAX_KD, "kd")?;
@@ -3873,7 +4591,8 @@ fn run() -> Result<i32> {
         kp.clone(),
         kd.clone(),
         trajectory.hz,
-    );
+    )
+    .with_runtime_safety(args.can_watchdog_ms, args.tx_pace_us);
     let _ = read_drift(&mut arm, &trajectory)?;
 
     if !args.execute {
@@ -4031,9 +4750,14 @@ mod tests {
         let (base, _) = parse_gain_spec("", 50.0, 150.0, "kp").unwrap();
         assert_eq!(base, 50.0);
 
-        // Above the ceiling, the Rust player clamps instead of trusting the caller.
-        let (base, _) = parse_gain_spec("1e9", 50.0, 150.0, "kp").unwrap();
-        assert_eq!(base, 150.0);
+        // Invalid, negative, over-ceiling, or duplicate gains are rejected
+        // upfront rather than silently clamped or overwritten.
+        assert!(parse_gain_spec("1e9", 50.0, 150.0, "kp").is_err());
+        assert!(parse_gain_spec("-1", 50.0, 150.0, "kp").is_err());
+        assert!(parse_gain_spec("50,2:200", 50.0, 150.0, "kp").is_err());
+        assert!(parse_gain_spec("50,2:-5", 50.0, 150.0, "kp").is_err());
+        assert!(parse_gain_spec("50,2:100,2:120", 50.0, 150.0, "kp").is_err());
+        assert!(parse_gain_spec("50,60", 50.0, 150.0, "kp").is_err());
     }
 
     #[test]
@@ -4314,6 +5038,7 @@ mod tests {
             gripper_stall: Some(LogGripperStall { t: 0.1, commanded: 0.5, measured: 0.1 }),
             gripper_contacts: Vec::new(),
             tick: Some(LogTick { mean_ms: 33.3, p95_ms: 35.0, max_ms: 40.0 }),
+            coalesced_ticks: None,
             follow_error_max: Some(LogFollowError { motor: 1, rad: 0.42 }),
         };
         let path = std::env::temp_dir().join(format!("rebot-log-test-{}.json", std::process::id()));
@@ -4534,6 +5259,22 @@ mod tests {
         fault_after_enable: RefCell<Option<(u8, String)>>,
         /// Refuse torque-disable frames: a bus that cannot drop torque.
         disable_fails: RefCell<bool>,
+        /// Motors already enabled by another controller before startup (mode=2).
+        pre_enabled: RefCell<BTreeSet<u8>>,
+        /// Active Type-2 hardware fault bits before startup.
+        pre_fault_bits: RefCell<BTreeMap<u8, u8>>,
+        /// Stored u32 parameters (e.g. PARAM_CAN_TIMEOUT = 0x7028).
+        params_u32: RefCell<BTreeMap<(u8, u16), u32>>,
+        /// Override readback of PARAM_CAN_TIMEOUT for a specific motor.
+        watchdog_readback_override: RefCell<Option<(u8, u32)>>,
+        /// Record every motor ID that received COMM_DISABLE (for ownership checks).
+        disabled_ids: RefCell<Vec<u8>>,
+        /// Stop replying with status frames for `id` after `frames` MIT commands.
+        silent_after: RefCell<Option<(u8, usize)>>,
+        /// Artificial sleep per MIT send (for host watchdog / late-tick tests).
+        send_delay: RefCell<Option<Duration>>,
+        /// Timestamps of transmitted MIT frames (for TX pacing verification).
+        send_times: RefCell<Vec<Instant>>,
     }
 
     impl MockBus {
@@ -4550,6 +5291,14 @@ mod tests {
                 queued_fault: RefCell::new(None),
                 fault_after_enable: RefCell::new(None),
                 disable_fails: RefCell::new(false),
+                pre_enabled: RefCell::new(BTreeSet::new()),
+                pre_fault_bits: RefCell::new(BTreeMap::new()),
+                params_u32: RefCell::new(BTreeMap::new()),
+                watchdog_readback_override: RefCell::new(None),
+                disabled_ids: RefCell::new(Vec::new()),
+                silent_after: RefCell::new(None),
+                send_delay: RefCell::new(None),
+                send_times: RefCell::new(Vec::new()),
             }
         }
 
@@ -4569,6 +5318,7 @@ mod tests {
             self
         }
 
+        #[allow(dead_code)]
         fn queued_fault(self, message: &str) -> Self {
             *self.queued_fault.borrow_mut() = Some(message.to_string());
             self
@@ -4584,12 +5334,48 @@ mod tests {
             self
         }
 
+        fn already_enabled(self, id: u8) -> Self {
+            self.pre_enabled.borrow_mut().insert(id);
+            self.enabled.borrow_mut().insert(id);
+            self
+        }
+
+        fn with_pre_fault(self, id: u8, bits: u8) -> Self {
+            self.pre_fault_bits.borrow_mut().insert(id, bits);
+            self
+        }
+
+        fn with_watchdog_mismatch(self, id: u8, bogus: u32) -> Self {
+            *self.watchdog_readback_override.borrow_mut() = Some((id, bogus));
+            self
+        }
+
+        fn silent_after(self, id: u8, frames: usize) -> Self {
+            *self.silent_after.borrow_mut() = Some((id, frames));
+            self
+        }
+
+        fn with_send_delay(self, delay: Duration) -> Self {
+            *self.send_delay.borrow_mut() = Some(delay);
+            self
+        }
+
         fn state(&self, id: u8) -> State {
+            let mode = if self.enabled.borrow().contains(&id)
+                || self.pre_enabled.borrow().contains(&id)
+            {
+                2
+            } else {
+                0
+            };
+            let fault_bits = self.pre_fault_bits.borrow().get(&id).copied().unwrap_or(0);
             State {
                 position: *self.positions.borrow().get(&id).unwrap_or(&0.0),
                 velocity: 0.0,
                 torque: 0.0,
                 temperature: 25.0,
+                mode,
+                fault_bits,
             }
         }
     }
@@ -4610,12 +5396,17 @@ mod tests {
                     }
                 }
                 COMM_DISABLE => {
+                    self.disabled_ids.borrow_mut().push(device);
                     if *self.disable_fails.borrow() {
                         bail!("the bus refused the disable frame");
                     }
                     self.enabled.borrow_mut().remove(&device);
                 }
                 COMM_OPERATION_CONTROL if data.len() == 8 => {
+                    if let Some(delay) = *self.send_delay.borrow() {
+                        thread::sleep(delay);
+                    }
+                    self.send_times.borrow_mut().push(Instant::now());
                     let position_u16 = u16::from_be_bytes([data[0], data[1]]);
                     let velocity_u16 = u16::from_be_bytes([data[2], data[3]]);
                     let torque_u16 = ((id >> 8) & 0xFFFF) as u16;
@@ -4669,8 +5460,24 @@ mod tests {
             Ok(*self.positions.borrow().get(&id).unwrap_or(&0.0))
         }
 
+        fn read_u32_param(&self, id: u8, index: u16, _timeout: Duration) -> Result<u32> {
+            if index == PARAM_CAN_TIMEOUT {
+                if let Some((bad_id, bogus)) = *self.watchdog_readback_override.borrow() {
+                    if bad_id == id {
+                        return Ok(bogus);
+                    }
+                }
+            }
+            Ok(*self.params_u32.borrow().get(&(id, index)).unwrap_or(&0))
+        }
+
+        fn write_u32_param(&self, id: u8, index: u16, value: u32) -> Result<()> {
+            self.params_u32.borrow_mut().insert((id, index), value);
+            Ok(())
+        }
+
         fn read_status(&self, _model: Model, id: u8, _timeout: Duration) -> Result<Option<State>> {
-            Ok(self.enabled.borrow().contains(&id).then(|| self.state(id)))
+            Ok(self.positions.borrow().contains_key(&id).then(|| self.state(id)))
         }
 
         fn poll_states(
@@ -4682,7 +5489,19 @@ mod tests {
             if let Some(fault) = self.queued_fault.borrow().clone() {
                 bail!("{fault}");
             }
-            Ok(ids.iter().map(|id| Some(self.state(*id))).collect())
+            let sent = self.frames.borrow().len();
+            let silent = *self.silent_after.borrow();
+            Ok(ids
+                .iter()
+                .map(|id| {
+                    if let Some((sid, after)) = silent {
+                        if *id == sid && sent >= after {
+                            return None;
+                        }
+                    }
+                    Some(self.state(*id))
+                })
+                .collect())
         }
 
         fn poll_available_tolerant(
@@ -4723,7 +5542,7 @@ mod tests {
 
         arm.bring_up().unwrap();
 
-        assert!(arm.enabled);
+        assert!(arm.is_enabled());
         assert!((arm.start[0] - 0.25).abs() < 1e-12);
         assert!((arm.start[1] + 0.5).abs() < 1e-12);
         assert!((arm.last[0] - 0.25).abs() < 1e-12);
@@ -4732,8 +5551,8 @@ mod tests {
     #[test]
     fn bring_up_fault_disables_every_motor() {
         // A fault frame arriving mid bring-up (the bench's motor-4 case) must
-        // not leave the already-enabled joints holding torque: `enabled` is
-        // still false when bring_up fails, so shut_down() would no-op.
+        // not leave the already-enabled joints holding torque, and must disable
+        // ONLY the motors this process actually enabled (motors 1 & 2, not 3).
         let mock = MockBus::new(&[(1, 0.1), (2, 0.2), (3, 0.3)])
             .faults_after_enable(2, "motor id 2 reported a fault frame: 1040000000000000");
         let mut arm = Arm::new(
@@ -4746,10 +5565,15 @@ mod tests {
         );
 
         assert!(arm.bring_up().is_err(), "the fault frame must abort bring-up");
-        assert!(!arm.enabled);
+        assert!(!arm.is_enabled());
         assert!(
             arm.bus.enabled.borrow().is_empty(),
             "torque must be off on every motor, including the ones already enabled"
+        );
+        assert_eq!(
+            *arm.bus.disabled_ids.borrow(),
+            vec![1, 2],
+            "partial bring-up must disable only motors enabled by this process"
         );
     }
 
@@ -4772,7 +5596,7 @@ mod tests {
         let result = arm.shut_down(false, false);
 
         assert!(result.is_err(), "a failed torque-disable must not report success");
-        assert!(!arm.enabled, "the enabled flag clears even when the bus refuses");
+        assert!(!arm.is_enabled(), "the enabled flag clears even when the bus refuses");
     }
 
     #[test]
@@ -4916,6 +5740,7 @@ mod tests {
             100,
         );
         arm.bring_up().unwrap();
+        arm.bus.frames.borrow_mut().clear();
 
         arm.move_leg(&[0.2, 0.4], 1.0, "test", false, false, false).unwrap();
 
@@ -5202,7 +6027,9 @@ mod tests {
             waypoints.join(",")
         );
         let trajectory = parse_trajectory(Path::new("fault0.json"), &text).unwrap();
-        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]).faults_after(2, 1);
+        // bring_up sends 2 initial hold frames (1 per motor); trigger on frame 3
+        // (the post-bring-up command) so the fault latches right before play().
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]).faults_after(2, 3);
         let mut arm = Arm::new(
             mock,
             trajectory.ids.clone(),
@@ -5254,7 +6081,8 @@ mod tests {
         // With the reader's fault latched, command() refuses to send. The
         // shutdown ramp is the documented exception: it clears the latch,
         // returns to the start pose, and only then drops torque.
-        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]).faults_after(2, 2);
+        // bring_up sends 2 initial hold frames; trigger on frame 4 (the explicit command).
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]).faults_after(2, 4);
         let mut arm = Arm::new(
             mock,
             vec![1, 2],
@@ -5276,7 +6104,7 @@ mod tests {
 
         assert!((arm.last[0] - 0.0).abs() < 1e-3, "joint 1 ramped home");
         assert!((arm.last[1] - 0.1).abs() < 1e-3, "joint 2 ramped home");
-        assert!(!arm.enabled);
+        assert!(!arm.is_enabled());
         assert!(arm.bus.enabled.borrow().is_empty(), "torque dropped after the ramp");
     }
 
@@ -5313,7 +6141,7 @@ mod tests {
 
         assert!((arm.last[0] - 0.0).abs() < 1e-3, "joint 1 ramped home");
         assert!((arm.last[1] - 0.1).abs() < 1e-3, "joint 2 ramped home");
-        assert!(!arm.enabled);
+        assert!(!arm.is_enabled());
         assert!(arm.bus.enabled.borrow().is_empty(), "torque dropped after the ramp");
     }
 
@@ -5575,5 +6403,366 @@ mod tests {
         // A constant 1.5 s -- the old behaviour -- would be far above the cap.
         let old_peak = 0.5 * std::f64::consts::PI * 2.0 / 1.5;
         assert!(old_peak > 4.0 * RETURN_PEAK_SPEED);
+    }
+
+    // -- P0 / P1 safety, watchdogs, freshness, pacing, coalescing ---------- //
+
+    #[test]
+    fn bring_up_refuses_already_enabled_motor_without_disabling_it() {
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]).already_enabled(2);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            30,
+        );
+
+        let err = arm.bring_up().unwrap_err().to_string();
+        assert!(err.contains("not disabled before startup"), "{err}");
+        assert!(!arm.is_enabled());
+        // We never enabled any motor, so we must not touch motor 2 either.
+        assert!(arm.bus.disabled_ids.borrow().is_empty());
+        assert!(arm.bus.enabled.borrow().contains(&2));
+    }
+
+    #[test]
+    fn bring_up_refuses_pre_enable_fault_bits_without_auto_clearing() {
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]).with_pre_fault(2, 1 << 2); // overtemp
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            30,
+        );
+
+        let err = arm.bring_up().unwrap_err().to_string();
+        assert!(err.contains("active fault before startup"), "{err}");
+        assert!(err.contains("overtemperature"), "{err}");
+        assert!(!arm.is_enabled());
+        assert!(arm.bus.disabled_ids.borrow().is_empty());
+    }
+
+    #[test]
+    fn bring_up_programs_and_verifies_can_watchdog() {
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            30,
+        )
+        .with_runtime_safety(250, 0);
+
+        arm.bring_up().unwrap();
+        let expected_ticks = 250 * CAN_TIMEOUT_TICKS_PER_MS;
+        assert_eq!(
+            arm.bus.params_u32.borrow().get(&(1, PARAM_CAN_TIMEOUT)),
+            Some(&expected_ticks)
+        );
+        assert_eq!(
+            arm.bus.params_u32.borrow().get(&(2, PARAM_CAN_TIMEOUT)),
+            Some(&expected_ticks)
+        );
+        arm.shut_down(false, false).unwrap();
+        // Clean disable clears the RAM CAN watchdog back to 0.
+        assert_eq!(
+            arm.bus.params_u32.borrow().get(&(1, PARAM_CAN_TIMEOUT)),
+            Some(&0)
+        );
+
+        // A readback mismatch must refuse startup before any motor is enabled.
+        let bad = MockBus::new(&[(1, 0.0), (2, 0.1)]).with_watchdog_mismatch(2, 999);
+        let mut arm2 = Arm::new(
+            bad,
+            vec![1, 2],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            30,
+        )
+        .with_runtime_safety(250, 0);
+        let err = arm2.bring_up().unwrap_err().to_string();
+        assert!(err.contains("watchdog readback mismatch"), "{err}");
+        assert!(!arm2.is_enabled());
+        assert!(arm2.bus.enabled.borrow().is_empty());
+    }
+
+    #[test]
+    fn atomic_command_batch_sends_zero_frames_on_invalid_joint() {
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            30,
+        );
+        arm.bring_up().unwrap();
+        let before = arm.bus.frames.borrow().len();
+
+        // Joint 1 is valid, joint 2 has NaN target -> ZERO frames sent.
+        assert!(arm.command(&[0.1, f64::NAN], None, None, false).is_err());
+        assert_eq!(arm.bus.frames.borrow().len(), before);
+
+        // Joint 1 is valid, joint 2 exceeds effort limit -> ZERO frames sent.
+        assert!(arm.command(&[0.1, 0.1], Some(&[1.0, 50.0]), None, false).is_err());
+        assert_eq!(arm.bus.frames.borrow().len(), before);
+    }
+
+    #[test]
+    fn check_against_models_rejects_urdf_effort_and_velocity_overruns() {
+        // Motor 2 is RS-06 (60 Nm motor max) but URDF effort limit is 36 Nm;
+        // Motor 4 is RS-00 (17 Nm motor max) but URDF effort limit is 14 Nm.
+        let over_urdf_effort = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2, 4], "control_hz": 50,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0, 0.0], "tau": [1.0, 1.0]},
+                {"t": 0.02, "q": [0.01, 0.01], "tau": [1.0, 15.0]}
+            ]
+        }"#;
+        let traj = parse_inline(over_urdf_effort).unwrap();
+        let models = vec![model("rs-06"), model("rs-00")];
+        let err = check_against_models(&traj, &models).unwrap_err().to_string();
+        assert!(err.contains("feedforward torque"), "{err}");
+        assert!(err.contains("14.0 Nm"), "{err}");
+
+        let over_rs06_vel = r#"{
+            "format": "rebot-joint-trajectory", "ids": [2, 4], "control_hz": 100,
+            "waypoints": [
+                {"t": 0.0, "q": [0.0, 0.0], "v": [0.0, 0.0]},
+                {"t": 0.01, "q": [0.25, 0.01], "v": [25.0, 1.0]}
+            ]
+        }"#;
+        let traj_v = parse_inline(over_rs06_vel).unwrap();
+        let err_v = check_against_models(&traj_v, &models).unwrap_err().to_string();
+        assert!(err_v.contains("velocity"), "{err_v}");
+        assert!(err_v.contains("20.0 rad/s"), "{err_v}");
+    }
+
+    #[test]
+    fn parse_model_spec_rejects_duplicate_motor_ids() {
+        let ids = [1u8, 2, 3, 4];
+        let err = parse_model_spec("1:rs-06,1:rs-00", "rs-00", &ids)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate motor ID 1"), "{err}");
+    }
+
+    #[test]
+    fn playback_aborts_on_stale_rx_feedback() {
+        let mut wps = Vec::new();
+        for i in 0..30 {
+            let t = i as f64 / 50.0;
+            let q = 0.005 * i as f64;
+            wps.push(format!("{{\"t\":{t:.4},\"q\":[0.0,{q:.5}]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,2],\"control_hz\":50,\
+             \"waypoints\":[{}]}}",
+            wps.join(",")
+        );
+        let trajectory = parse_inline(&text).unwrap();
+        // Motor 2 stops sending status frames right after bring-up.
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.0)]).silent_after(2, 2);
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.feedback_timeout = 0.08;
+        args.tx_pace_us = 0;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 1);
+        let abort = notes.abort.as_ref().expect("stale feedback must record abort");
+        assert!(abort.reason.contains("motor 2 feedback stale"), "{}", abort.reason);
+    }
+
+    #[test]
+    fn playback_aborts_on_host_watchdog_stall() {
+        let mut wps = Vec::new();
+        for i in 0..10 {
+            let t = i as f64 / 50.0;
+            let q = 0.005 * i as f64;
+            wps.push(format!("{{\"t\":{t:.4},\"q\":[0.0,{q:.5}]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,2],\"control_hz\":50,\
+             \"waypoints\":[{}]}}",
+            wps.join(",")
+        );
+        let trajectory = parse_inline(&text).unwrap();
+        // Each motor send stalls 60 ms -> 120 ms per tick > 60 ms host watchdog.
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.0)]).with_send_delay(Duration::from_millis(60));
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.watchdog_ms = 60;
+        args.feedback_timeout = 0.0;
+        args.tx_pace_us = 0;
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 1);
+        let abort = notes.abort.as_ref().expect("watchdog stall must record abort");
+        assert!(abort.reason.contains("host command-completion watchdog"), "{}", abort.reason);
+    }
+
+    #[test]
+    fn playback_coalesces_late_interior_ticks_without_dropping_ends_or_holds() {
+        // 10 motion waypoints spaced 10 ms apart (100 Hz) + 3 hold waypoints at the end.
+        let mut wps = Vec::new();
+        for i in 0..10 {
+            let t = i as f64 * 0.01;
+            let q = 0.01 * i as f64;
+            wps.push(format!("{{\"t\":{t:.4},\"q\":[{q:.4}]}}"));
+        }
+        for i in 10..13 {
+            let t = i as f64 * 0.01;
+            wps.push(format!("{{\"t\":{t:.4},\"q\":[0.0900]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1],\"control_hz\":100,\
+             \"waypoints\":[{}]}}",
+            wps.join(",")
+        );
+        let trajectory = parse_inline(&text).unwrap();
+        // 35 ms per send at 100 Hz forces interior motion ticks to fall behind.
+        let mock = MockBus::new(&[(1, 0.0)]).with_send_delay(Duration::from_millis(35));
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00")],
+            vec![50.0],
+            vec![3.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.watchdog_ms = 0;
+        args.feedback_timeout = 0.0;
+        args.tx_pace_us = 0;
+        args.log = Some(PathBuf::from("coalesce.json"));
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            notes.coalesced_ticks.unwrap_or(0) > 0,
+            "late interior ticks should be coalesced"
+        );
+        // First and final waypoints and hold samples are preserved.
+        assert!((logged.first().unwrap().cmd[0] - 0.0).abs() < 1e-6);
+        assert!((logged.last().unwrap().cmd[0] - 0.09).abs() < 1e-6);
+        let hold_count = logged.iter().filter(|s| (s.cmd[0] - 0.09).abs() < 1e-6).count();
+        assert!(hold_count >= 3, "hold samples must not be dropped (got {hold_count})");
+    }
+
+    #[test]
+    fn tx_pacing_spaces_consecutive_motor_frames() {
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.0), (3, 0.0)]);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2, 3],
+            vec![model("rs-00"), model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0, 50.0],
+            vec![3.0, 3.0, 3.0],
+            30,
+        )
+        .with_runtime_safety(0, 1_000); // 1 ms pacing for unambiguous test measurement
+        arm.bring_up().unwrap();
+        arm.bus.send_times.borrow_mut().clear();
+
+        arm.command(&[0.1, 0.1, 0.1], None, None, false).unwrap();
+        let times = arm.bus.send_times.borrow();
+        assert_eq!(times.len(), 3);
+        let span = times[2].duration_since(times[0]);
+        assert!(
+            span >= Duration::from_micros(1_800),
+            "expected >= 1.8 ms across 2 pacing gaps, got {span:?}"
+        );
+    }
+
+    #[test]
+    fn signal_interrupt_exits_130_and_shuts_down_cleanly() {
+        let trajectory = parse_trajectory(
+            Path::new("mini_trajectory.json"),
+            include_str!("../testdata/mini_trajectory.json"),
+        )
+        .unwrap();
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]);
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.tx_pace_us = 0;
+        let stop = AtomicBool::new(true); // simulate SIGINT/SIGTERM received
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play_with_stop(&mut arm, &trajectory, &args, &mut logged, &mut notes, &stop)
+            .unwrap();
+        assert_eq!(code, 130);
+        assert!(logged.is_empty());
+        arm.shut_down(false, false).unwrap();
+        assert!(!arm.is_enabled());
+        assert!(arm.bus.enabled.borrow().is_empty());
+    }
+
+    #[test]
+    fn telemetry_records_rx_seq_timestamp_and_rejects_status_fault_bits() {
+        let telemetry = Telemetry::new(vec![1, 2], vec![model("rs-00"), model("rs-00")]);
+        let ok_frame = Frame {
+            id: (COMM_OPERATION_STATUS << 24) | (2 << 22) | (1 << 8) | u32::from(HOST_ID),
+            data: [0x7f, 0xff, 0x7f, 0xff, 0x7f, 0xff, 0x00, 0xfa],
+            len: 8,
+        };
+        telemetry.handle(ok_frame);
+        let snap = telemetry.latest_snapshot().unwrap();
+        assert_eq!(snap.rx_seq[0], 1);
+        assert_eq!(snap.rx_seq[1], 0);
+        assert!(snap.rx_at[0].is_some());
+        assert!(snap.rx_at[1].is_none());
+        assert_eq!(snap.states[0].unwrap().mode, 2);
+        assert!(telemetry.fault().is_none());
+
+        // Type-2 frame with overcurrent bit (bit 17 -> fault_bits bit 1) must latch fault.
+        let fault_frame = Frame {
+            id: (COMM_OPERATION_STATUS << 24) | (1 << 17) | (2 << 8) | u32::from(HOST_ID),
+            data: [0x7f, 0xff, 0x7f, 0xff, 0x7f, 0xff, 0x00, 0xfa],
+            len: 8,
+        };
+        telemetry.handle(fault_frame);
+        let fault = telemetry.fault().expect("status fault bits must latch fault");
+        assert!(fault.contains("overcurrent"), "{fault}");
     }
 }

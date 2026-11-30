@@ -203,7 +203,7 @@ uv pip install --python .rebot-venv\Scripts\python.exe motorbridge
 pip install --force-reinstall --no-cache-dir motorbridge
 ```
 
-> Do not pin to a specific version — use the latest stable release. After installation, verify:
+> Do not pin to a specific version — use the latest stable release. Leave `MOTORBRIDGE_LIB` unset for hardware runs (only set it when selecting a fake driver library for hardware-free ABI tests). Note also that stock `motorbridge` returns cached feedback without a packet counter or receive timestamp — if incoming feedback stalls while commands still succeed, a high-rate control loop using stock `motorbridge` alone cannot detect stale readings; `rebot-edge` over raw SocketCAN tracks per-motor RX sequence numbers and receive timestamps directly. After installation, verify:
 
 ```bash
 motorbridge-cli --help
@@ -307,9 +307,10 @@ Windows uses the PCAN-USB driver directly — **no can0 configuration needed**.
 
 ### Linux — damiao (USB serial)
 
-1. Confirm the serial device exists:
+1. Confirm the serial device exists (prefer `/dev/serial/by-id/...` over `/dev/ttyACM0` so the path stays stable across USB reconnects and reboots):
 
 ```bash
+ls -l /dev/serial/by-id/
 ls -l /dev/ttyACM0
 ```
 

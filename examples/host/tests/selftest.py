@@ -6391,6 +6391,143 @@ def test_via_chain(workdir: Path):
           cleaned_td)
 
 
+def test_dynamics_and_safety_gates():
+    print("\ndynamics, Jacobian finite differences, effort/velocity limits, and config gates")
+    import xml.etree.ElementTree as ET
+    sys.path.insert(0, str(APP / "cad"))
+    import fetch as cad_fetch
+
+    # 1. Analytical vs central-difference Jacobian (linear + angular blocks).
+    h = 1e-6
+    poses = [
+        np.array([0.0, 0.5, 0.8, 0.0, 0.3, 0.0]),
+        np.array([0.4, 1.2, 1.5, -0.6, 0.7, -1.1]),
+        np.array([-0.8, 2.1, 2.4, 0.9, -0.9, 1.8]),
+        np.array([1.1, 0.8, 0.4, -1.1, 1.2, 2.5]),
+        np.array([-1.5, 1.6, 1.9, 0.3, -0.4, -2.0]),
+    ]
+    worst_lin = worst_ang = 0.0
+    for q in poses:
+        j_ana = rebot_ik.jacobian(q)
+        j_num = np.zeros((6, rebot_ik.DOF))
+        for k in range(rebot_ik.DOF):
+            dq = np.zeros(rebot_ik.DOF)
+            dq[k] = h
+            tp = rebot_ik.forward(q + dq)
+            tm = rebot_ik.forward(q - dq)
+            j_num[:3, k] = (tp[:3, 3] - tm[:3, 3]) / (2.0 * h)
+            j_num[3:, k] = rebot_ik.rotation_error(tm[:3, :3], tp[:3, :3]) / (2.0 * h)
+        worst_lin = max(worst_lin, float(np.max(np.abs(j_ana[:3, :] - j_num[:3, :]))))
+        worst_ang = max(worst_ang, float(np.max(np.abs(j_ana[3:, :] - j_num[3:, :]))))
+    check("analytical Jacobian matches central-difference FK (linear)",
+          worst_lin < 1e-6, "worst %.2e" % worst_lin)
+    check("analytical Jacobian matches central-difference FK (angular)",
+          worst_ang < 1e-6, "worst %.2e" % worst_ang)
+
+    # 2. Gravity torques vs dU/dq (with and without neutral gripper fingers).
+    worst_g = worst_gf = max_finger_diff = 0.0
+    for q in poses:
+        g_ana = rebot_ik.gravity_torques(q, include_fingers=False)
+        gf_ana = rebot_ik.gravity_torques(q, include_fingers=True)
+        max_finger_diff = max(max_finger_diff, float(np.max(np.abs(gf_ana - g_ana))))
+        for k in range(rebot_ik.DOF):
+            dq = np.zeros(rebot_ik.DOF)
+            dq[k] = h
+            du = (rebot_ik.potential_energy(q + dq, include_fingers=False)
+                  - rebot_ik.potential_energy(q - dq, include_fingers=False)) / (2.0 * h)
+            duf = (rebot_ik.potential_energy(q + dq, include_fingers=True)
+                   - rebot_ik.potential_energy(q - dq, include_fingers=True)) / (2.0 * h)
+            worst_g = max(worst_g, abs(float(g_ana[k]) - du))
+            worst_gf = max(worst_gf, abs(float(gf_ana[k]) - duf))
+    check("gravity_torques matches dU/dq without fingers", worst_g < 1e-6, "worst %.2e Nm" % worst_g)
+    check("gravity_torques matches dU/dq with neutral fingers", worst_gf < 1e-6, "worst %.2e Nm" % worst_gf)
+    check("neutral finger masses produce non-zero gravity contribution",
+          0.05 < max_finger_diff < 1.5, "max delta %.3f Nm" % max_finger_diff)
+
+    # 3. Work-preserving joint_direction & tau_scale.
+    s = np.array([-1, 1, -1, 1, -1, 1], dtype=float)
+    alpha = np.array([0.8, 0.65, 1.15, 1.10, 0.9, 1.0], dtype=float)
+    q_model = poses[1]
+    q_motor = s * q_model
+    dq_model = np.array([0.1, -0.2, 0.15, -0.05, 0.08, -0.12])
+    dq_motor = s * dq_model
+    tau_m = rebot_ik.motor_gravity_torques(q_motor, tau_scale=alpha, joint_direction=s.astype(int),
+                                           include_fingers=True)
+    tau_expected = s * alpha * rebot_ik.gravity_torques(q_model, include_fingers=True)
+    work_motor = float(tau_m @ dq_motor)
+    work_model = float((alpha * rebot_ik.gravity_torques(q_model, include_fingers=True)) @ dq_model)
+    check("motor_gravity_torques applies s*alpha*g(s*q_motor) and preserves joint work",
+          np.allclose(tau_m, tau_expected, atol=1e-12) and abs(work_motor - work_model) < 1e-12,
+          "work %.6f vs %.6f" % (work_motor, work_model))
+
+    # 4. Effort & velocity URDF/motor limits in traj.validate.
+    limits = [[-3.0, 3.0]] * 6 + [[-0.1, 5.0]]
+    base_traj = traj.build(
+        [traj.waypoint(0.0, [0.0] * 7, [0.0] * 7),
+         traj.waypoint(0.01, [0.01] * 7, [0.5] * 7)],
+        100.0, limits, "effort-vel-test",
+    )
+
+    def rejects_traj(label, mutate):
+        broken = json.loads(json.dumps(base_traj))
+        mutate(broken)
+        try:
+            traj.validate(broken)
+            check(label, False)
+        except ValueError:
+            check(label, True)
+
+    rejects_traj("traj.validate rejects non-finite tau",
+                 lambda p: p["waypoints"][1]["tau"].__setitem__(1, float("nan")))
+    rejects_traj("traj.validate rejects tau above j4 URDF 14 Nm limit",
+                 lambda p: p["waypoints"][1]["tau"].__setitem__(3, 15.0))
+    rejects_traj("traj.validate rejects tau above j2 URDF 36 Nm limit",
+                 lambda p: p["waypoints"][1]["tau"].__setitem__(1, -37.0))
+    rejects_traj("traj.validate rejects v above j2 RS-06 20 rad/s limit at 100 Hz",
+                 lambda p: p["waypoints"][1]["v"].__setitem__(1, 25.0))
+
+    # 5. Strict config validation in rebot_ik.validate_config.
+    def rejects_cfg(label, mutate):
+        doc = rebot_ik.default_config()
+        mutate(doc)
+        try:
+            rebot_ik.validate_config(doc)
+            check(label, False)
+        except ValueError:
+            check(label, True)
+
+    rejects_cfg("validate_config rejects unknown top-level key",
+                lambda d: d.__setitem__("bogus_key", 1))
+    rejects_cfg("validate_config rejects unknown nested motion key",
+                lambda d: d["motion"].__setitem__("tau_sag_sacale", 0.5))
+    rejects_cfg("validate_config rejects non-+-1 joint_direction",
+                lambda d: d.__setitem__("joint_direction", [1, 0, 1, 1, 1, 1]))
+    rejects_cfg("validate_config rejects bool joint_direction",
+                lambda d: d.__setitem__("joint_direction", [True, 1, 1, 1, 1, 1]))
+    rejects_cfg("validate_config rejects negative tau_scale",
+                lambda d: d.__setitem__("tau_scale", [1.0, -0.5, 1.0, 1.0, 1.0, 1.0]))
+    rejects_cfg("validate_config rejects inverted joint limits",
+                lambda d: d["limits"].__setitem__(0, [2.0, -2.0]))
+
+    # 6. Pinned URDF checksum + stripped dynamics URDF integrity.
+    urdf_full = APP / "cad" / "ReBot_Arm_RS.urdf"
+    urdf_dyn = APP / "cad" / "ReBot_Arm_RS_dynamics.urdf"
+    check("pinned URDF matches URDF_SHA256_LF",
+          cad_fetch.sha256_lf(urdf_full) == cad_fetch.URDF_SHA256_LF)
+    root_full = ET.parse(urdf_full).getroot()
+    root_dyn = ET.parse(urdf_dyn).getroot()
+    has_stripped_tags = (bool(root_dyn.findall("material"))
+                         or any(l.findall("visual") or l.findall("collision")
+                                for l in root_dyn.findall("link")))
+    same_links = [l.get("name") for l in root_full.findall("link")] == [
+        l.get("name") for l in root_dyn.findall("link")]
+    same_joints = [j.get("name") for j in root_full.findall("joint")] == [
+        j.get("name") for j in root_dyn.findall("joint")]
+    check("stripped dynamics URDF drops visual/collision/material while preserving links & joints",
+          urdf_dyn.is_file() and not has_stripped_tags and same_links and same_joints,
+          "%d bytes" % urdf_dyn.stat().st_size)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Offline selftest for the capture pipeline.")
     parser.add_argument("--keep", action="store_true", help="keep the work directory")
@@ -6447,6 +6584,7 @@ def main(argv=None):
     test_identify_cad_rescale(workdir, cad_model)
     test_identify_cad_gates(workdir, cad_model)
     test_identify_cad_plan_execute(workdir)
+    test_dynamics_and_safety_gates()
 
     failures = [name for name, ok, _ in RESULTS if not ok]
     print("\n%d checks, %d failed" % (len(RESULTS), len(failures)))

@@ -32,6 +32,12 @@ MAX_JOINT_STEP = rebot_ik.MOTION["max_joint_step"]   # rad, between consecutive 
 LIMIT_TOL = rebot_ik.MOTION["limit_tol"]             # rad, encoders read a few mrad past a stop at rest
 MIT_POSITION_LIMIT = 4.0 * math.pi
 MIN_HZ, MAX_HZ = 5.0, 200.0
+# Per-motor feedforward torque and velocity ceilings: tighter of ReBot_Arm_RS.urdf
+# <limit effort/velocity> and the motor model's MIT range (RS-06 on 1-3: 60 Nm /
+# 20 rad/s vs URDF 36 Nm / 50 rad/s; RS-00 on 4-6: 17 Nm / 50 rad/s vs URDF
+# 14 Nm / 40 rad/s; motor 7 gripper RS-00: 17 Nm / 50 rad/s).
+EFFORT_LIMITS = {1: 36.0, 2: 36.0, 3: 36.0, 4: 14.0, 5: 14.0, 6: 14.0, 7: 17.0}
+VELOCITY_LIMITS = {1: 20.0, 2: 20.0, 3: 20.0, 4: 40.0, 5: 40.0, 6: 40.0, 7: 50.0}
 # The default stream rate every producer inherits. 50 Hz is measured on the
 # reference board: 0 of 1100 ticks late, 20.0/20.0/21.8 ms, peak follow error
 # 0.0048 rad (edge-rust README's rate table) -- finer ticks than 30 Hz at no
@@ -398,15 +404,32 @@ def validate(payload):
                              % (index, len(point.get("q") or []), len(ids)))
         if not np.all(np.isfinite(point["q"])):
             raise ValueError("waypoint %d has a non-finite joint angle" % index)
-        if point.get("tau") is not None and len(point["tau"]) != len(ids):
-            raise ValueError("waypoint %d has %d tau values for %d motors"
-                             % (index, len(point["tau"]), len(ids)))
+        if point.get("tau") is not None:
+            if len(point["tau"]) != len(ids):
+                raise ValueError("waypoint %d has %d tau values for %d motors"
+                                 % (index, len(point["tau"]), len(ids)))
+            if not np.all(np.isfinite(point["tau"])):
+                raise ValueError("waypoint %d has a non-finite torque" % index)
+            for joint, value in enumerate(point["tau"]):
+                effort_cap = EFFORT_LIMITS.get(ids[joint], 17.0)
+                if abs(float(value)) > effort_cap + 1e-6:
+                    raise ValueError(
+                        "joint %d at waypoint %d commands feedforward torque %+.3f Nm, "
+                        "above the %.1f Nm URDF/motor limit"
+                        % (ids[joint], index, float(value), effort_cap))
         if point.get("v") is not None:
             if len(point["v"]) != len(ids):
                 raise ValueError("waypoint %d has %d v values for %d motors"
                                  % (index, len(point["v"]), len(ids)))
             if not np.all(np.isfinite(point["v"])):
                 raise ValueError("waypoint %d has a non-finite velocity" % index)
+            for joint, value in enumerate(point["v"]):
+                vel_cap = VELOCITY_LIMITS.get(ids[joint], 50.0)
+                if abs(float(value)) > vel_cap + 1e-6:
+                    raise ValueError(
+                        "joint %d at waypoint %d commands velocity %+.3f rad/s, "
+                        "above the %.1f rad/s URDF/motor limit"
+                        % (ids[joint], index, float(value), vel_cap))
         times.append(float(point["t"]))
     if not all(np.isfinite(times)):
         raise ValueError("a waypoint time is not finite")

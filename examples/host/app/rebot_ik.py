@@ -65,8 +65,9 @@ GRAVITY = 9.80665
 
 # Link inertials from the same URDF: (link, mass kg, centre of mass in that link
 # frame). Used for gravity feedforward; the base does not move and is skipped.
-# The gripper fingers (0.0752 kg each) are omitted - they sit ~10 cm from the
-# wrist and contribute well under 0.1 Nm.
+# The two prismatic gripper fingers (0.0752 kg each, neutral q=0) live in
+# FINGER_INERTIALS below: `gravity_torques(..., include_fingers=True)` includes
+# them for exact parity with Pinocchio RNEA and `rebot_kinematics::gravity_urdf`.
 LINK_INERTIALS = (
     ("link1", 0.4655, (0.00817652, 0.00122584, 0.03314197)),
     ("link2", 1.5520, (-0.11786481, -0.00342226, -0.02715519)),
@@ -76,6 +77,21 @@ LINK_INERTIALS = (
     ("link6", 0.1000, (0.00001802, 0.00000002, 0.00434806)),
     ("gripper_end", 0.6500, (-0.11275169, 0.00012844, -0.00000573)),
 )
+
+# Prismatic finger inertials from ReBot_Arm_RS.urdf at neutral q=0, attached to
+# `gripper_end`: (link, mass kg, joint_origin_xyz, joint_origin_rpy, com_local).
+FINGER_INERTIALS = (
+    ("gripper_left", 0.0752, (-0.041939, -7.3385e-05, 0.0), (1.5708, -1.5708, 0.0),
+     (-0.00218008703135955, 0.0187090355934181, 0.00932188568692145)),
+    ("gripper_right", 0.0752, (-0.041939, 7.3385e-05, 0.0), (-1.5708, -1.5708, 0.0),
+     (0.00218008703135955, -0.018709035593418, 0.00932188568692151)),
+)
+
+# Per-joint gravity torque scale (alpha >= 0) and motor-vs-model sign (s in {+1, -1}):
+#   q_model = s * q_motor,   tau_ff = s * alpha * g(q_model)
+# Applying `s` to both angle and torque preserves joint work under sign inversion.
+TAU_SCALE = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+JOINT_DIRECTION = (1, 1, 1, 1, 1, 1)
 
 # Per-link capsule radii for the worktop clearance gate (sweep.path_safe). Single
 # source: sweep.RADII and witness.LINK_RADII alias this (were three copies).
@@ -229,24 +245,35 @@ def forward(q, with_frames=False, with_links=False):
     return (t, frames) if with_frames else t
 
 
-def com_positions(q):
-    """World position of every moving link's centre of mass."""
+def com_positions(q, include_fingers=False):
+    """World position of every moving link's centre of mass.
+
+    When `include_fingers=True`, also appends the two prismatic gripper fingers
+    at their neutral URDF pose (`gripper_left`, `gripper_right`), matching
+    Pinocchio RNEA and `rebot_kinematics::ArmModel::gravity_urdf`.
+    """
     _tool, links = forward(q, with_links=True)
     points = []
     for index, (_name, mass, com) in enumerate(LINK_INERTIALS):
         frame = links[index]
         p = frame[:3, :3] @ np.asarray(com, dtype=float) + frame[:3, 3]
         points.append((mass, p))
+    if include_fingers:
+        gripper_frame = links[-1]
+        for _name, mass, j_xyz, j_rpy, com in FINGER_INERTIALS:
+            finger_frame = gripper_frame @ transform(rpy_to_matrix(j_rpy), j_xyz)
+            p = finger_frame[:3, :3] @ np.asarray(com, dtype=float) + finger_frame[:3, 3]
+            points.append((mass, p))
     return points
 
 
-def potential_energy(q, gravity=None):
+def potential_energy(q, gravity=None, include_fingers=False):
     """Gravitational potential of the moving links (only its gradient matters)."""
     g = GRAVITY if gravity is None else gravity
-    return sum(mass * g * p[2] for mass, p in com_positions(q))
+    return sum(mass * g * p[2] for mass, p in com_positions(q, include_fingers=include_fingers))
 
 
-def gravity_torques(q, gravity=None):
+def gravity_torques(q, gravity=None, include_fingers=False):
     """Joint torques needed to hold this pose against gravity.
 
     tau_g = dU/dq: the motor torque required to stay still, in the same sign
@@ -255,7 +282,7 @@ def gravity_torques(q, gravity=None):
     """
     gravity = GRAVITY if gravity is None else gravity
     _tool, frames = forward(q, with_frames=True)
-    coms = com_positions(q)
+    coms = com_positions(q, include_fingers=include_fingers)
     tau = np.zeros(DOF)
     for j, (p_j, z_j) in enumerate(frames):
         total = 0.0
@@ -267,6 +294,52 @@ def gravity_torques(q, gravity=None):
             total += z_j @ np.cross(p_com - p_j, force)
         tau[j] = -total                   # -sum(...) == dU/dq
     return tau
+
+
+def validate_joint_direction(directions):
+    """Validate six per-joint direction signs (strictly +1 or -1)."""
+    arr = list(directions)
+    if len(arr) != DOF:
+        raise ValueError("joint_direction must have %d entries, got %d" % (DOF, len(arr)))
+    out = []
+    for index, value in enumerate(arr):
+        if isinstance(value, bool) or value not in (-1, 1):
+            raise ValueError("joint_direction[%d] must be +1 or -1, got %r" % (index, value))
+        out.append(int(value))
+    return tuple(out)
+
+
+def validate_tau_scale(scales):
+    """Validate six per-joint gravity feedforward scale factors (finite and >= 0)."""
+    arr = np.asarray(list(scales), dtype=float)
+    if arr.shape != (DOF,):
+        raise ValueError("tau_scale must have %d entries, got %s" % (DOF, arr.shape))
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        raise ValueError("tau_scale entries must be finite and >= 0, got %r" % (arr.tolist(),))
+    return tuple(float(v) for v in arr)
+
+
+def motor_gravity_torques(q_motor, gravity=None, tau_scale=None, joint_direction=None,
+                          include_fingers=False):
+    """Gravity feedforward in motor coordinates with work-preserving sign/scale:
+
+        q_model = s * q_motor
+        tau_ff  = s * alpha * g(q_model)
+    """
+    q_m = np.asarray(q_motor, dtype=float)
+    if q_m.shape != (DOF,) or not np.all(np.isfinite(q_m)):
+        raise ValueError("q_motor must be %d finite joint angles" % DOF)
+    s = np.asarray(
+        JOINT_DIRECTION if joint_direction is None else validate_joint_direction(joint_direction),
+        dtype=float,
+    )
+    alpha = np.asarray(
+        TAU_SCALE if tau_scale is None else validate_tau_scale(tau_scale),
+        dtype=float,
+    )
+    q_model = s * q_m
+    tau_model = gravity_torques(q_model, gravity=gravity, include_fingers=include_fingers)
+    return s * alpha * tau_model
 
 
 def jacobian(q):
@@ -408,14 +481,74 @@ def default_config():
     }
 
 
+_ALLOWED_TOP_KEYS = frozenset({
+    "gravity", "limits", "link_inertials", "link_radii", "tool", "gripper",
+    "collision", "motion", "calibration", "oracle", "learning",
+    "tau_scale", "joint_direction",
+})
+_ALLOWED_NESTED_KEYS = {
+    "tool": frozenset({"xyz", "rpy"}),
+    "gripper": frozenset(GRIPPER.keys()),
+    "collision": frozenset({"clearance", "link_radius_max"}),
+    "motion": frozenset(MOTION.keys()),
+    "calibration": frozenset(CALIBRATION.keys()),
+    "oracle": frozenset(ORACLE.keys()),
+    "learning": frozenset(LEARNING.keys()),
+}
+
+
+def validate_config(cfg):
+    """Strict schema and domain check for a `world.arm_config` document.
+
+    Rejects unknown top-level or nested keys, non-finite numbers, inverted
+    limits, invalid `joint_direction` (must be +1/-1), and negative `tau_scale`.
+    """
+    if not isinstance(cfg, dict):
+        raise ValueError("arm config must be a dict")
+    unknown = set(cfg.keys()) - _ALLOWED_TOP_KEYS
+    if unknown:
+        raise ValueError("unknown arm config key(s): %s" % ", ".join(sorted(unknown)))
+    for group, allowed in _ALLOWED_NESTED_KEYS.items():
+        if group in cfg:
+            sub = cfg[group]
+            if not isinstance(sub, dict):
+                raise ValueError("arm config '%s' must be a dict" % group)
+            bad = set(sub.keys()) - allowed
+            if bad:
+                raise ValueError("unknown arm config %s key(s): %s" % (group, ", ".join(sorted(bad))))
+    if "gravity" in cfg:
+        g = float(cfg["gravity"])
+        if not np.isfinite(g):
+            raise ValueError("arm config gravity must be finite")
+    if "limits" in cfg:
+        lims = cfg["limits"]
+        if len(lims) != DOF:
+            raise ValueError("arm config limits must have %d pairs" % DOF)
+        for j, pair in enumerate(lims):
+            if len(pair) != 2:
+                raise ValueError("arm config limits[%d] must be [lo, hi]" % j)
+            lo, hi = float(pair[0]), float(pair[1])
+            if not (np.isfinite(lo) and np.isfinite(hi)) or lo > hi:
+                raise ValueError("arm config limits[%d] invalid: [%r, %r]" % (j, lo, hi))
+    if "tau_scale" in cfg:
+        validate_tau_scale(cfg["tau_scale"])
+    if "joint_direction" in cfg:
+        validate_joint_direction(cfg["joint_direction"])
+
+
 def apply_config(cfg):
     """Override the physical-model + motion constants from a world.arm_config doc, and
     re-sync the modules that alias them (sweep/witness radii, planner gripper, traj/
     sweep motion). The seed is bit-identical to the defaults, so this is a no-op until
     the table is edited."""
-    global LIMITS, LINK_INERTIALS, TOOL_XYZ, TOOL_RPY, GRAVITY
+    global LIMITS, LINK_INERTIALS, TOOL_XYZ, TOOL_RPY, GRAVITY, TAU_SCALE, JOINT_DIRECTION
     global LINK_RADII, CLEARANCE, LINK_RADIUS_MAX, GRIPPER, CHAIN, MOTION, CALIBRATION, ORACLE, LEARNING
     import sys
+    validate_config(cfg)
+    if "tau_scale" in cfg:
+        TAU_SCALE = validate_tau_scale(cfg["tau_scale"])
+    if "joint_direction" in cfg:
+        JOINT_DIRECTION = validate_joint_direction(cfg["joint_direction"])
     if "limits" in cfg:
         LIMITS = np.asarray(cfg["limits"], dtype=float)
         CHAIN = tuple((n, x, r, a, float(lo), float(hi))

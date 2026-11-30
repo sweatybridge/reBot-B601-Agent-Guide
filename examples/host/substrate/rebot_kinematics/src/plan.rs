@@ -881,12 +881,23 @@ fn validate_payload(p: &Value, cfg: &Config) -> Value {
         if tau_opt.is_some() != first_has_tau {
             panic!("waypoint {i}: tau must be present on all waypoints or none");
         }
+        const EFFORT_LIMITS: [f64; 7] = [36.0, 36.0, 36.0, 14.0, 14.0, 14.0, 17.0];
+        const VELOCITY_LIMITS: [f64; 7] = [20.0, 20.0, 20.0, 40.0, 40.0, 40.0, 50.0];
+
         if let Some(tau) = tau_opt {
             if tau.len() != 7 {
                 panic!("waypoint {i}: tau must have 7 values, got {}", tau.len());
             }
-            for v in tau {
-                peak_tau = peak_tau.max(json_finite(v, "waypoint tau").abs());
+            for (j, v) in tau.iter().enumerate() {
+                let tj = json_finite(v, "waypoint tau").abs();
+                if tj > EFFORT_LIMITS[j] + 1e-6 {
+                    panic!(
+                        "joint {} feedforward torque {tj:.3} Nm at waypoint {i} exceeds URDF/motor limit {:.1} Nm",
+                        j + 1,
+                        EFFORT_LIMITS[j]
+                    );
+                }
+                peak_tau = peak_tau.max(tj);
             }
         }
 
@@ -900,9 +911,10 @@ fn validate_payload(p: &Value, cfg: &Config) -> Value {
             }
             for (j, v) in vel.iter().enumerate() {
                 let vj = json_finite(v, "waypoint v").abs();
-                if vj > max_v_ceiling {
+                let limit = max_v_ceiling.min(VELOCITY_LIMITS[j]);
+                if vj > limit + 1e-6 {
                     panic!(
-                        "joint {} velocity {vj:.3} rad/s at waypoint {i} exceeds ceiling {max_v_ceiling:.2}",
+                        "joint {} velocity {vj:.3} rad/s at waypoint {i} exceeds limit {limit:.2}",
                         j + 1
                     );
                 }

@@ -32,6 +32,10 @@ pub(crate) struct Config {
     pub corner_radius_rad: f64,
     pub chain_line_samples: usize,
     pub chain_fillet_samples: usize,
+    /// Per-joint gravity torque scale (alpha >= 0; defaults to [1.0; 6]).
+    pub tau_scale: [f64; 6],
+    /// Per-joint motor-vs-model sign (strictly +1 or -1; defaults to [1; 6]).
+    pub joint_direction: [i8; 6],
 }
 
 /// Parse a required positive integer from JSON (accepts integer-valued floats
@@ -75,6 +79,36 @@ impl Config {
         let obj = doc
             .as_object()
             .unwrap_or_else(|| panic!("arm config must be a jsonb object"));
+        const ALLOWED_TOP: &[&str] = &[
+            "gravity",
+            "limits",
+            "link_inertials",
+            "link_radii",
+            "tool",
+            "gripper",
+            "collision",
+            "motion",
+            "calibration",
+            "oracle",
+            "learning",
+            "tau_scale",
+            "joint_direction",
+        ];
+        for key in obj.keys() {
+            if !ALLOWED_TOP.contains(&key.as_str()) {
+                panic!("arm config contains unknown key '{key}'");
+            }
+        }
+        let check_sub_keys = |group: &str, sub: &Value, allowed: &[&str]| {
+            let map = sub
+                .as_object()
+                .unwrap_or_else(|| panic!("arm config '{group}' must be a jsonb object"));
+            for key in map.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    panic!("arm config {group} contains unknown key '{key}'");
+                }
+            }
+        };
         let req = |key: &str| -> &Value {
             obj.get(key)
                 .unwrap_or_else(|| panic!("arm config missing required key '{key}'"))
@@ -161,6 +195,7 @@ impl Config {
         }
 
         let collision = req("collision");
+        check_sub_keys("collision", collision, &["clearance", "link_radius_max"]);
         let clearance = f(
             collision
                 .get("clearance")
@@ -178,6 +213,11 @@ impl Config {
         );
 
         let gripper = req("gripper");
+        check_sub_keys(
+            "gripper",
+            gripper,
+            &["motor7_open", "motor7_closed", "rad_per_mm"],
+        );
         let motor7_open = f(
             gripper
                 .get("motor7_open")
@@ -201,6 +241,65 @@ impl Config {
         );
 
         let motion = req("motion");
+        check_sub_keys(
+            "motion",
+            motion,
+            &[
+                "default_min_z",
+                "sag_limit_rad",
+                "tau_sag_scale",
+                "limit_tol",
+                "max_joint_step",
+                "ramp_s",
+                "min_cruise_speed",
+                "min_seconds",
+                "max_seconds",
+                "peak_speed",
+                "gripper_peak_speed",
+                "default_hz",
+                "corner_radius_rad",
+                "chain_line_samples",
+                "chain_fillet_samples",
+            ],
+        );
+        if let Some(tool) = obj.get("tool") {
+            check_sub_keys("tool", tool, &["xyz", "rpy"]);
+        }
+
+        let mut tau_scale = [1.0_f64; 6];
+        if let Some(ts_v) = obj.get("tau_scale") {
+            let arr = ts_v
+                .as_array()
+                .unwrap_or_else(|| panic!("arm config tau_scale must be an array of 6 numbers"));
+            if arr.len() != 6 {
+                panic!("arm config tau_scale must have 6 entries, got {}", arr.len());
+            }
+            for (j, v) in arr.iter().enumerate() {
+                tau_scale[j] = nonneg(f(v, "tau_scale"), "tau_scale");
+            }
+        }
+
+        let mut joint_direction = [1_i8; 6];
+        if let Some(dir_v) = obj.get("joint_direction") {
+            let arr = dir_v.as_array().unwrap_or_else(|| {
+                panic!("arm config joint_direction must be an array of 6 (+1 or -1) ints")
+            });
+            if arr.len() != 6 {
+                panic!(
+                    "arm config joint_direction must have 6 entries, got {}",
+                    arr.len()
+                );
+            }
+            for (j, v) in arr.iter().enumerate() {
+                let d = v
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("arm config joint_direction[{j}] must be +1 or -1"));
+                if d != 1 && d != -1 {
+                    panic!("arm config joint_direction[{j}] must be +1 or -1, got {d}");
+                }
+                joint_direction[j] = d as i8;
+            }
+        }
         let mf = |key: &str| -> f64 {
             f(
                 motion
@@ -249,6 +348,8 @@ impl Config {
             corner_radius_rad: nonneg(mf("corner_radius_rad"), "motion.corner_radius_rad"),
             chain_line_samples: chain_n("chain_line_samples"),
             chain_fillet_samples: chain_n("chain_fillet_samples"),
+            tau_scale,
+            joint_direction,
         }
     }
 }

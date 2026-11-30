@@ -216,6 +216,10 @@ Checks performed before anything is enabled:
 | `--delay S` | hold the start pose before moving |
 | `--max-follow-error RAD` | abort when a joint lags by more than this (checked once a second of trajectory time) |
 | `--gripper-stall SECONDS` | abort when motor 7 is >0.15 rad from its command and moving <0.08 rad/s for this long; `0` disables, otherwise 0.1..5.0 s |
+| `--can-watchdog-ms MS` | firmware CAN timeout (`0x7028`, 20 ticks/ms) programmed and read back before enable; default `500` ms (`0` disables) |
+| `--watchdog-ms MS` | host supervisory command-completion watchdog; default `500` ms (`0` disables) |
+| `--feedback-timeout S` | abort playback if any motor stops replying with status frames for this long; default `0.5` s (`0` disables) |
+| `--tx-pace-us US` | inter-frame spacing between consecutive motor CAN TX writes; default `120` µs (`0` disables, max `2000`) |
 | `--log FILE` | write commanded/measured angles as `rebot-trajectory-log` JSON |
 | `--allow-kp-mismatch` | replay a sag-compensated file at another `kp` |
 | `--stay-enabled` | leave torque on at exit |
@@ -283,10 +287,21 @@ switched reporting off at exit — zero Type-24 frames were seen afterwards.
   tests pin the exact wire bytes.
 - **`--check`.** Validates and prints the plan on the workstation or in CI.
 - **Strict input checks.** Duplicate IDs, non-finite values, partially present
-  `tau`, and angles outside ±4π are refused up front, before any frame is sent.
-- **A partial bring-up disables torque.** If a motor accepts ENABLE but never
-  returns a status frame, the player disables every motor instead of leaving
-  torque on while it reports the error.
+  `tau`, angles outside ±4π, feedforward torque above `min(URDF effort, motor torque)`,
+  velocities above `min(URDF velocity, motor velocity)`, and invalid/duplicate
+  `--kp`/`--kd`/`--model-spec` values are refused up front, before any frame is sent.
+- **Pre-enable checks & ownership-only cleanup.** `bring_up` requires every motor to
+  report disabled (`mode=0`) and fault-free before enabling, programs and reads back
+  the firmware CAN watchdog (`0x7028`), emits an immediate in-place hold batch, and
+  records exact motor ownership so a partial startup failure disables only motors
+  this process enabled.
+- **Atomic tick emission & TX pacing.** Every command batch is validated across all
+  joints before frame 0 is transmitted, with configurable inter-frame TX pacing
+  (`--tx-pace-us`, default 120 µs) to avoid overloading the MCP2515 TX/RX buffers.
+- **Watchdogs & feedback freshness.** Playback tracks per-motor RX packet counts and
+  receive timestamps (`--feedback-timeout`) to catch silent RX loss, runs a host
+  command-completion supervisor (`--watchdog-ms`), and coalesces overdue interior
+  motion ticks instead of blasting catch-up bursts onto the CAN bus.
 - **Reads have timeouts.** A missing motor reports after 500 ms instead of
   hanging forever in a blocking parameter read.
 - **Non-blocking telemetry.** With `--active-report`, a reader thread owns the

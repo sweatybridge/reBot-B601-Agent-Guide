@@ -143,7 +143,52 @@ class Options:
     calib_dir: str = ""
 
 
-def compensate_waypoints(waypoints, options, model, n_arm, lower, upper):
+def _arm_joint_indices(model):
+    """Resolve configuration (idx_q) and velocity/torque (idx_v) indices by URDF joint name."""
+    idx_q, idx_v = [], []
+    for name in rebot_ik.JOINT_NAMES:
+        jid = model.getJointId(name)
+        if jid == 0 or jid >= model.njoints:
+            raise PlanError("URDF model is missing expected arm joint %r" % (name,))
+        joint = model.joints[jid]
+        idx_q.append(int(joint.idx_q))
+        idx_v.append(int(joint.idx_v))
+    return idx_q, idx_v
+
+
+def _pack_arm_q(model, q_arm, idx_q=None):
+    """Populate a neutral Pinocchio configuration vector with six arm joint angles."""
+    q = pin.neutral(model).copy()
+    if idx_q is None:
+        idx_q, _ = _arm_joint_indices(model)
+    for k, q_idx in enumerate(idx_q):
+        q[q_idx] = float(q_arm[k])
+    return q
+
+
+def _fk_with_data(model, data, frame_id, q):
+    """Forward kinematics reusing a pre-allocated Pinocchio Data workspace."""
+    pin.forwardKinematics(model, data, q)
+    pin.updateFramePlacements(model, data)
+    oMf = data.oMf[frame_id]
+    return oMf.translation.copy(), oMf.rotation.copy(), oMf.homogeneous.copy()
+
+
+def _gravity_with_data(model, dyn_data, q_motor_arm, idx_q, idx_v):
+    """Generalized gravity in motor coordinates using a reusable dynamics Data workspace.
+
+    Applies work-preserving per-joint direction `s` and scale `alpha`:
+        q_model = s * q_motor,   tau_ff = s * alpha * g(q_model)
+    """
+    s = np.asarray(rebot_ik.JOINT_DIRECTION, dtype=float)
+    alpha = np.asarray(rebot_ik.TAU_SCALE, dtype=float)
+    q_model = _pack_arm_q(model, s * np.asarray(q_motor_arm, dtype=float), idx_q)
+    gravity = compute_generalized_gravity(model=model, q=q_model, data=dyn_data)
+    g_arm = np.array([float(gravity[v_idx]) for v_idx in idx_v], dtype=float)
+    return s * alpha * g_arm
+
+
+def compensate_waypoints(waypoints, options, model, n_arm, lower, upper, dyn_data=None):
     """The emission pass: command the sag offset on every waypoint (§7.3b).
 
     The controller has no integral term, so a loaded joint rests below its
@@ -153,14 +198,16 @@ def compensate_waypoints(waypoints, options, model, n_arm, lower, upper):
     approaching a limit never introduces a velocity corner / jerk spike.
     """
     compensate = sweep.sag_compensator(options.kp_spec, options.calib_dir, with_tau=True)
+    if dyn_data is None:
+        dyn_data = model.createData()
+    idx_q, idx_v = _arm_joint_indices(model)
     out = []
     for wp in waypoints:
         raw_q = np.asarray(wp["q"][:n_arm], dtype=float)
         cmd = sweep.soft_clamp_sag(raw_q, compensate(raw_q), lower[:n_arm], upper[:n_arm])
-        gravity = compute_generalized_gravity(model=model,
-                                              q=pad_q_for_model(model, cmd, n_arm))
+        tau_arm = _gravity_with_data(model, dyn_data, cmd, idx_q, idx_v)
         out.append(traj.waypoint(wp["t"], list(cmd) + [float(wp["q"][n_arm])],
-                                 [float(v) for v in gravity[:n_arm]] + [0.0]))
+                                 [float(v) for v in tau_arm] + [0.0]))
     return out
 
 
@@ -463,15 +510,20 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
         )
 
     q_start, gripper_start = posture(dump)
-    lower = np.asarray(model.lowerPositionLimit[:n_arm], dtype=float)
-    upper = np.asarray(model.upperPositionLimit[:n_arm], dtype=float)
+    idx_q, idx_v = _arm_joint_indices(model)
+    # Dedicated reusable Pinocchio Data workspaces: keep kinematics/IK and
+    # dynamics separate so cached placements never clobber each other.
+    ik_data = model.createData()
+    dyn_data = model.createData()
+    lower = np.asarray([model.lowerPositionLimit[i] for i in idx_q], dtype=float)
+    upper = np.asarray([model.upperPositionLimit[i] for i in idx_q], dtype=float)
     clamped = np.clip(q_start, lower, upper)
     if not np.allclose(clamped, q_start):
         log("  start pose  : clamped to the joint limits: %s -> %s"
             % (np.round(q_start, 4), np.round(clamped, 4)))
         q_start = clamped
-    q = pad_q_for_model(model, q_start, n_arm)
-    _, R0, T0 = compute_fk(model, q)
+    q = _pack_arm_q(model, q_start, idx_q)
+    _, R0, T0 = _fk_with_data(model, ik_data, frame, q)
     p0 = T0[:3, 3].copy()
     p_start = p0.copy()
 
@@ -504,17 +556,17 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     worst = {"residual": 0.0, "where": ""}
 
     def ik_to(place, rotation, seed, label):
-        result = solve_ik(model, model.createData(), frame,
+        result = solve_ik(model, ik_data, frame,
                           pos_rot_to_se3(place, rotation), seed, ik_params,
                           controlled_joints=n_arm)
-        solution = pad_q_for_model(model, result.q, n_arm) if result.q is not None else None
+        solution = _pack_arm_q(model, result.q[:n_arm], idx_q) if result.q is not None else None
 
         # The solver's own success flag is stricter than the task needs: near a
         # reach boundary it can return a pose a fraction of a millimetre off and
         # still call it a failure. Judge the pose that was actually reached.
         position_error, angle_error = 1e9, 1e9
         if solution is not None:
-            _, reached_rotation, reached = compute_fk(model, solution)
+            _, reached_rotation, reached = _fk_with_data(model, ik_data, frame, solution)
             position_error = float(np.linalg.norm(reached[:3, 3] - place))
             cosine = (np.trace(reached_rotation.T @ rotation) - 1.0) / 2.0
             angle_error = math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
@@ -536,9 +588,9 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
             worst["residual"] = position_error
             worst["where"] = label
         for index in range(n_arm):
-            if solution[index] < lower[index] - traj.LIMIT_TOL or solution[index] > upper[index] + traj.LIMIT_TOL:
+            if solution[idx_q[index]] < lower[index] - traj.LIMIT_TOL or solution[idx_q[index]] > upper[index] + traj.LIMIT_TOL:
                 raise PlanError("IK returned joint %d = %.3f rad at %s, outside its limits [%.3f, %.3f]"
-                                % (index + 1, solution[index], label, lower[index], upper[index]))
+                                % (index + 1, solution[idx_q[index]], label, lower[index], upper[index]))
         return solution
 
     period = 1.0 / options.hz
@@ -548,10 +600,11 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     def append(q_model, gripper=None):
         if gripper is None:
             gripper = waypoints[-1]["q"][6] if waypoints else gripper_start
-        gravity = compute_generalized_gravity(model=model, q=q_model)
+        q_arm = [float(q_model[i]) for i in idx_q]
+        tau_arm = _gravity_with_data(model, dyn_data, q_arm, idx_q, idx_v)
         waypoints.append(traj.waypoint(
-            state["t"], list(q_model[:n_arm]) + [float(gripper)],
-            [float(v) for v in gravity[:n_arm]] + [0.0]))
+            state["t"], q_arm + [float(gripper)],
+            [float(v) for v in tau_arm] + [0.0]))
 
     def joint_leg(base_q, delta, seconds, label):
         """Move in joint space, one stop at a time -- the peel from the guide.
@@ -610,7 +663,7 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
     unparked = any(abs(value) > 1e-9 for value in unpark.values())
     if unparked:
         seed = joint_leg(q.copy(), unpark, options.unpark_s, "unpark")
-        _, R0, T_unparked = compute_fk(model, seed)
+        _, R0, T_unparked = _fk_with_data(model, ik_data, frame, seed)
         p0 = T_unparked[:3, 3].copy()
         R_work = work_orientation(R0, options.tool_axis, options.yaw)
 
@@ -787,7 +840,8 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
                  "lift %.0f mm%s" % (options.approach * 1000, point[0], point[1], point[2],
                                      grip_text, options.lift * 1000,
                                      "" if options.no_return else ", return and open"))
-    waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper)
+    waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper,
+                                     dyn_data=dyn_data)
     payload = traj.build(
         waypoints, options.hz,
         [[float(lo), float(hi)] for lo, hi in zip(lower, upper)] + [[-0.1, 5.0]],
@@ -883,11 +937,14 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         )
 
     q_start, gripper_start = posture(dump)
-    lower = np.asarray(model.lowerPositionLimit[:n_arm], dtype=float)
-    upper = np.asarray(model.upperPositionLimit[:n_arm], dtype=float)
+    idx_q, idx_v = _arm_joint_indices(model)
+    ik_data = model.createData()
+    dyn_data = model.createData()
+    lower = np.asarray([model.lowerPositionLimit[i] for i in idx_q], dtype=float)
+    upper = np.asarray([model.upperPositionLimit[i] for i in idx_q], dtype=float)
     q_start = np.clip(q_start, lower, upper)
-    q = pad_q_for_model(model, q_start, n_arm)
-    _, R0, T0 = compute_fk(model, q)
+    q = _pack_arm_q(model, q_start, idx_q)
+    _, R0, T0 = _fk_with_data(model, ik_data, frame, q)
     p0 = T0[:3, 3].copy()
     p_start = p0.copy()
 
@@ -970,14 +1027,14 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     worst = {"residual": 0.0, "where": ""}
 
     def ik_to(place, rotation, seed, label):
-        result = solve_ik(model, model.createData(), frame,
+        result = solve_ik(model, ik_data, frame,
                           pos_rot_to_se3(place, rotation), seed, ik_params,
                           controlled_joints=n_arm)
-        solution = pad_q_for_model(model, result.q, n_arm) if result.q is not None else None
+        solution = _pack_arm_q(model, result.q[:n_arm], idx_q) if result.q is not None else None
 
         position_error, angle_error = 1e9, 1e9
         if solution is not None:
-            _, reached_rotation, reached = compute_fk(model, solution)
+            _, reached_rotation, reached = _fk_with_data(model, ik_data, frame, solution)
             position_error = float(np.linalg.norm(reached[:3, 3] - place))
             cosine = (np.trace(reached_rotation.T @ rotation) - 1.0) / 2.0
             angle_error = math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
@@ -998,9 +1055,9 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
             worst["residual"] = position_error
             worst["where"] = label
         for index in range(n_arm):
-            if solution[index] < lower[index] - traj.LIMIT_TOL or solution[index] > upper[index] + traj.LIMIT_TOL:
+            if solution[idx_q[index]] < lower[index] - traj.LIMIT_TOL or solution[idx_q[index]] > upper[index] + traj.LIMIT_TOL:
                 raise PlanError("IK returned joint %d = %.3f rad at %s, outside its limits [%.3f, %.3f]"
-                                % (index + 1, solution[index], label, lower[index], upper[index]))
+                                % (index + 1, solution[idx_q[index]], label, lower[index], upper[index]))
         return solution
 
     period = 1.0 / options.hz
@@ -1008,10 +1065,11 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     state = {"t": 0.0}
 
     def append(q_model, gripper):
-        gravity = compute_generalized_gravity(model=model, q=q_model)
+        q_arm = [float(q_model[i]) for i in idx_q]
+        tau_arm = _gravity_with_data(model, dyn_data, q_arm, idx_q, idx_v)
         waypoints.append(traj.waypoint(
-            state["t"], list(q_model[:n_arm]) + [float(gripper)],
-            [float(v) for v in gravity[:n_arm]] + [0.0]))
+            state["t"], q_arm + [float(gripper)],
+            [float(v) for v in tau_arm] + [0.0]))
 
     def hold(seconds, gripper):
         count = max(1, int(round(seconds * options.hz)))
@@ -1102,7 +1160,7 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     unparked = any(abs(value) > 1e-9 for value in unpark.values())
     if unparked:
         seed = joint_leg(q.copy(), unpark, options.unpark_s, "unpark", gripper)
-        _, R0, _ = compute_fk(model, seed)
+        _, R0, _ = _fk_with_data(model, ik_data, frame, seed)
     start_seed = seed.copy()
 
     yaw_degrees = []
@@ -1347,7 +1405,8 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     }
     if total_vias:
         provenance["via_corner_radius_rad"] = traj.CORNER_RADIUS_RAD
-    waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper)
+    waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper,
+                                     dyn_data=dyn_data)
     payload = traj.build(
         waypoints, options.hz,
         [[float(lo), float(hi)] for lo, hi in zip(lower, upper)] + [[-0.1, 5.0]],
