@@ -150,7 +150,10 @@ TOOLS = [
         "name": "move_arm",
         "description": "Plan the queued markers into one trajectory. execute=false plans only and "
                        "returns the summary -- do that first. execute=true also moves the arm "
-                       "when the host allows it.",
+                       "when the host allows it. If planning fails with verified IK advice, the "
+                       "page automatically updates the marker pin or gripper mode in place "
+                       "(without moving the arm) and returns adjusted: true, advice, and "
+                       "adjusted_pixel (in image pixels).",
         "parameters": {"type": "object", "properties": {
             "execute": {"type": "boolean", "description": "false to plan without moving"}},
             "required": ["execute"]}}},
@@ -180,7 +183,7 @@ SYSTEM_PROMPT = "\n".join([
     "- add_via(u, v, height_m): attach a pass-through point to the last marker; the arm",
     "  crosses it without stopping on the way to that marker (max 5 per marker).",
     "- clear_markers(): drop the queued targets.",
-    "- move_arm(execute): plan the markers; execute=false plans without moving.",
+    "- move_arm(execute): plan the markers; execute=false plans without moving. On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel after updating the queued marker or gripper mode in place.",
     "- capture_view(): get a fresh frame (showing the pixel grid and any queued marker pins), delivered in the next user message.",
     "",
     "Grasping & height rules:",
@@ -194,7 +197,10 @@ SYSTEM_PROMPT = "\n".join([
     "Work in this order: call rig() if needed, check target pixels with pixel_to_arm (adjusting height autonomously if inside_band is false), add the markers,",
     "optionally call capture_view() to visually verify pins sit on the lower part of the object,",
     "plan with move_arm(false) and read the summary, then move with move_arm(true).",
-    "If a plan or a move fails, read the error, change the marker or the height, and try once more.",
+    "If move_arm returns adjusted: true, do NOT call clear_markers() — the page already applied the planner's advice without moving the arm:",
+    '- When advice.kind is "tool_axis" (only gripper orientation changed), call move_arm(false) to confirm the plan, then move_arm(true).',
+    '- When advice.kind is "tip" (marker snapped to adjusted_pixel), check advice.distance_mm and adjusted_pixel (or call capture_view() to inspect the moved pin): if it still lands on the target object, call move_arm(false) then move_arm(true); if it shifted off the object, tell the user it is unreachable instead of executing a miss.',
+    "If a plan or a move fails without adjusted: true, read the error, change the marker or the height, and try once more.",
     "Never say the arm moved unless a tool result says executed: true.",
     "Heights are metres above the worktop, clamped to the floor; the badge height is the default.",
     "Keep replies to a few sentences: the engineer is watching the arm, not reading an essay.",
