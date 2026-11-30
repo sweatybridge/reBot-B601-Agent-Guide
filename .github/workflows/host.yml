@@ -54,5 +54,11 @@ jobs:
           cache-dependency-path: examples/host/requirements.txt
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
+      # The selftest's CAD-model checks load the visual STLs, which are ~37 MB
+      # and deliberately gitignored (see .gitignore + app/cad/SOURCES.md).
+      # Fetch them from the pinned Seeed commit before the suite runs;
+      # fetch.py verifies the URDF checksum and no-ops on files already present.
+      - name: Fetch CAD meshes
+        run: python app/cad/fetch.py
       - name: Run the offline selftest
         run: python tests/selftest.py
