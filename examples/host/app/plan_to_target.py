@@ -328,17 +328,60 @@ def stage_above(point, approach, max_z):
     return staged
 
 
+MARKER_ACTIONS = ("grasp", "release", "press", "slide_to", "hover", "keep")
+
+
+def resolve_marker_action(raw_action, index_1based):
+    """Resolve optional per-marker `action`; defaults to odd=grasp, even=release."""
+    if raw_action is None or raw_action == "":
+        return "grasp" if index_1based % 2 == 1 else "release"
+    action = str(raw_action).strip().lower()
+    if action not in MARKER_ACTIONS:
+        raise PlanError("marker %d: action must be one of %s, got %r"
+                        % (index_1based, ", ".join(MARKER_ACTIONS), raw_action))
+    return action
+
+
+def wrap_yaw_near(yaw_deg, ref_deg, period_deg=180.0):
+    """Wrap `yaw_deg` modulo `period_deg` to the branch nearest `ref_deg`."""
+    half = 0.5 * float(period_deg)
+    delta = ((float(yaw_deg) - float(ref_deg) + half) % float(period_deg)) - half
+    return float(ref_deg) + delta
+
+
+def resolve_marker_yaw(target_meta, radial_yaw_deg, action, index_1based):
+    """Resolve optional per-marker `yaw_deg` (with 180 deg parallel-jaw symmetry)."""
+    raw_yaw = target_meta.get("yaw_deg") if isinstance(target_meta, dict) else None
+    if raw_yaw is None:
+        return radial_yaw_deg
+    if isinstance(raw_yaw, bool) or not isinstance(raw_yaw, (int, float)):
+        raise PlanError("marker %d: yaw_deg must be a finite number" % index_1based)
+    yaw_val = float(raw_yaw)
+    if not math.isfinite(yaw_val):
+        raise PlanError("marker %d: yaw_deg must be finite" % index_1based)
+    raw_sym = target_meta.get("yaw_symmetric") if isinstance(target_meta, dict) else None
+    symmetric = (action in ("grasp", "release", "press")) if raw_sym is None else bool(raw_sym)
+    return wrap_yaw_near(yaw_val, radial_yaw_deg, 180.0 if symmetric else 360.0)
+
+
+def close_angle_for_width(width_mm, default, label="close_width_mm"):
+    """Convert an optional jaw width in mm to a motor-7 angle."""
+    if width_mm is None:
+        return default
+    if isinstance(width_mm, bool) or not isinstance(width_mm, (int, float)):
+        raise PlanError("%s must be a number in mm" % label)
+    width = float(width_mm)
+    if not math.isfinite(width) or not 0.0 <= width <= GRIPPER_MAX_WIDTH_MM:
+        raise PlanError("%s %.1f is outside the jaw stroke [0, %.1f] mm"
+                        % (label, width, GRIPPER_MAX_WIDTH_MM))
+    return MOTOR7_CLOSED + width * GRIPPER_RAD_PER_MM
+
+
 def close_angle(options, default):
     """The motor-7 close target: `close_width_mm` converted through the pinion
     initial value when set, else the caller's angle default (grasp_q, shared
     by the pick and the sequence's odd markers)."""
-    if options.close_width_mm is None:
-        return default
-    width = float(options.close_width_mm)
-    if not 0.0 <= width <= GRIPPER_MAX_WIDTH_MM:
-        raise PlanError("close_width_mm %.1f is outside the jaw stroke [0, %.1f] mm"
-                        % (width, GRIPPER_MAX_WIDTH_MM))
-    return MOTOR7_CLOSED + width * GRIPPER_RAD_PER_MM
+    return close_angle_for_width(options.close_width_mm, default, "close_width_mm")
 
 
 def posture(dump):
@@ -1155,6 +1198,8 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
 
     yaw_degrees = []
     pitch_degrees = []
+    marker_actions = []
+    marker_close_widths = []
     # Each marker's RAW IK solution, before the emission pass compensates sag.
     # The oracle compares FK(q_ik) against the requested flange point to measure
     # the solver's own residual, separately from the arm's hold error (§7.4).
@@ -1175,20 +1220,34 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
 
     for index, point in enumerate(points, start=1):
         place = flange_points[index - 1]
-        yaw_deg = math.degrees(math.atan2(float(point[1]), float(point[0])))
+        target_meta = targets[index - 1] if isinstance(targets[index - 1], dict) else {}
+        action = resolve_marker_action(target_meta.get("action"), index)
+        marker_actions.append(action)
+        raw_cw = target_meta.get("close_width_mm")
+        marker_close_widths.append(None if raw_cw is None else float(raw_cw))
+        marker_close = close_angle_for_width(
+            raw_cw,
+            MOTOR7_CLOSED if action == "press" else odd_close,
+            "marker %d close_width_mm" % index,
+        )
+        radial_yaw_deg = math.degrees(math.atan2(float(point[1]), float(point[0])))
+        yaw_deg = resolve_marker_yaw(target_meta, radial_yaw_deg, action, index)
         yaw_degrees.append(round(yaw_deg, 3))
         R_marker_nom = work_orientation(R0, sequence_axis, yaw_deg)
-        needs_stage = vertical_entry or (index % 2 == 1)
+        use_above = (action == "press") or (vertical_entry and action != "slide_to")
+        use_front = (not vertical_entry) and (action == "grasp")
+        needs_stage = use_above or use_front
+        retract_above = use_above
         stage_place_opt = None
         stage_label = ""
-        if vertical_entry:
+        if use_above:
             try:
                 stage_point = stage_above(point, options.approach, options.max_z)
             except PlanError as error:
                 raise PlanError("marker %d: %s" % (index, error)) from error
             stage_place_opt = stage_point + np.array([0.0, 0.0, tip_offsets[index - 1]])
             stage_label = "above %d" % index
-        elif index % 2 == 1:
+        elif use_front:
             try:
                 stage_point = stage_in_front(point, options.approach)
             except PlanError as error:
@@ -1211,7 +1270,7 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
                         "(j3 < 8 deg with negative j4); use vertical top-down entry or adjust target"
                         % index)
                 if stage_place_opt is not None:
-                    sseed = tq if vertical_entry else seed
+                    sseed = tq if use_above else seed
                     sq = _try_ik_pair(stage_place_opt, R_try, sseed, start_seed, stage_label)
                     if not sweep.pose_safe(sq[:n_arm]):
                         raise PlanError(
@@ -1277,7 +1336,7 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
                 current_q,
                 {joint: stage_q[joint] - current_q[joint] for joint in range(n_arm)},
                 sweep.seconds_for(current_q, stage_q[:n_arm]),
-                ("above %d" if vertical_entry else "stage %d") % index, gripper)
+                ("above %d" if use_above else "stage %d") % index, gripper)
         else:
             if not sweep.path_safe(current_q, target[:n_arm]):
                 raise PlanError(
@@ -1288,27 +1347,47 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
                 {joint: target[joint] - current_q[joint] for joint in range(n_arm)},
                 sweep.seconds_for(current_q, target[:n_arm]),
                 "marker %d" % index, gripper)
+        if action == "press":
+            # Close the empty gripper cleanly ABOVE the target before descending.
+            if abs(marker_close - gripper) > 1e-6:
+                gripper_leg(marker_close, max(0.8, options.hold_s))
+                gripper = marker_close
+                hold(0.25, gripper)
+        elif action == "grasp" and abs(MOTOR7_OPEN - gripper) > 1e-6:
+            # Ensure open jaws at the stage point before sliding/descending in
+            # (e.g., if the previous marker was a closed-gripper press).
+            gripper_leg(MOTOR7_OPEN, max(0.8, options.hold_s))
+            gripper = MOTOR7_OPEN
+            hold(0.25, gripper)
         if needs_stage:
             current_q = np.array(waypoints[-1]["q"][:n_arm], dtype=float)
             if not sweep.path_safe(current_q, target[:n_arm]):
                 raise PlanError(
                     "the %s to marker %d dips within a link radius of the "
                     "worktop; raise the marker or move the arm clear"
-                    % ("vertical descent" if vertical_entry else "slide-in", index))
+                    % ("vertical descent" if use_above else "slide-in", index))
             seed = joint_leg(
                 current_q,
                 {joint: target[joint] - current_q[joint] for joint in range(n_arm)},
                 sweep.seconds_for(current_q, target[:n_arm]),
-                ("descend %d" if vertical_entry else "slide %d") % index, gripper)
+                ("descend %d" if use_above else "slide %d") % index, gripper)
         hold_t0 = state["t"]
-        hold(0.25, gripper)
-        next_gripper = odd_close if index % 2 == 1 else MOTOR7_OPEN
-        if abs(next_gripper - gripper) > 1e-6:
-            gripper_leg(next_gripper, max(0.8, options.hold_s))
-        gripper = next_gripper
-        hold(0.25, gripper)
+        if action == "press":
+            hold(max(0.5, options.hold_s), gripper)
+        else:
+            hold(0.25, gripper)
+            if action == "grasp":
+                next_gripper = marker_close
+            elif action == "release":
+                next_gripper = MOTOR7_OPEN
+            else:
+                next_gripper = gripper
+            if abs(next_gripper - gripper) > 1e-6:
+                gripper_leg(next_gripper, max(0.8, options.hold_s))
+            gripper = next_gripper
+            hold(0.25, gripper)
         marker_holds.append((hold_t0, state["t"]))
-        if vertical_entry:
+        if retract_above:
             current_q = np.array(waypoints[-1]["q"][:n_arm], dtype=float)
             if not sweep.path_safe(current_q, stage_q[:n_arm]):
                 raise PlanError(
@@ -1370,6 +1449,9 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
              "capture": targets[index].get("capture"),
              "source": targets[index].get("source"),
              "tap": targets[index].get("tap"),
+             "action": marker_actions[index],
+             "yaw_deg": yaw_degrees[index],
+             "close_width_mm": marker_close_widths[index],
              # Via points travelled on the way to this marker: tip points,
              # flange points, and the raw IK solutions pre-compensation.
              "via": [[float(v) for v in via] for via in vias[index]],
@@ -1390,6 +1472,7 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         "yaw_deg": options.yaw,
         "marker_yaw_deg": yaw_degrees,
         "marker_pitch_deg": pitch_degrees,
+        "marker_actions": marker_actions,
         "gripper": {"open": MOTOR7_OPEN, "half": MOTOR7_HALF,
                     "closed": MOTOR7_CLOSED, "odd_close": odd_close},
     }

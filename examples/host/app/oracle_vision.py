@@ -508,3 +508,352 @@ def green_centroid(frame):
         return None
     return {"detector": "green-centroid", "uv": [float(best[1][0]), float(best[1][1])],
             "score": float(best[0])}
+
+
+def _ray_plane_xy(pts_uv, K, dist, T_base_cam, plane_z):
+    """Project Nx2 pixel coordinates onto horizontal plane `z = plane_z` in base frame."""
+    import cv2
+
+    pts = np.asarray(pts_uv, dtype=np.float64).reshape(-1, 1, 2)
+    undist = cv2.undistortPoints(
+        pts, np.asarray(K, dtype=np.float64), np.asarray(dist, dtype=np.float64).reshape(-1)
+    ).reshape(-1, 2)
+    rays_cam = np.concatenate([undist, np.ones((len(undist), 1), dtype=np.float64)], axis=1)
+    R = np.asarray(T_base_cam[:3, :3], dtype=np.float64)
+    cam_o = np.asarray(T_base_cam[:3, 3], dtype=np.float64).reshape(3)
+    dirs = (R @ rays_cam.T).T
+    valid = np.abs(dirs[:, 2]) > 1e-4
+    if not np.any(valid):
+        return np.empty((0, 2), dtype=np.float64)
+    t = (float(plane_z) - cam_o[2]) / dirs[valid, 2]
+    pos = t > 0.05
+    if not np.any(pos):
+        return np.empty((0, 2), dtype=np.float64)
+    pts3 = cam_o[None, :] + t[pos, None] * dirs[valid][pos]
+    return pts3[:, :2]
+
+
+def _wrap_yaw_near(yaw_deg, ref_deg, period_deg=180.0):
+    half = 0.5 * float(period_deg)
+    delta = ((float(yaw_deg) - float(ref_deg) + half) % float(period_deg)) - half
+    return float(ref_deg) + delta
+
+
+def measure_object(
+    frame,
+    seed_uv,
+    background=None,
+    arm_mask=None,
+    K=None,
+    dist=None,
+    T_base_cam=None,
+    plane_z=0.0,
+    height_m=0.0,
+    search_radius_px=120,
+    min_area_px=40,
+):
+    """Classical sub-pixel object geometry around a VLM seed pixel (u, v).
+
+    Pure function of the image, optional empty-bench reference (gray or BGR),
+    optional kinematic arm mask, and optional camera rig calibration. Uses
+    two-tier segmentation (background difference -> local Lab border-ring
+    contrast fallback) so colorless/pale objects work without hardcoded HSV
+    ranges, and projects the contour onto the worktop plane when rig
+    calibration is supplied to compute undistorted metric width, length, and
+    base-frame grasp yaw.
+    """
+    import cv2
+
+    if frame is None or frame.ndim < 2:
+        return {"ok": False, "found": False, "reason": "no_frame"}
+    fh, fw = int(frame.shape[0]), int(frame.shape[1])
+    su, sv = float(seed_uv[0]), float(seed_uv[1])
+    if not (0.0 <= su < fw and 0.0 <= sv < fh):
+        return {"ok": False, "found": False, "reason": "seed_out_of_frame",
+                "seed_uv": [round(su, 1), round(sv, 1)]}
+
+    rad = max(32, int(round(search_radius_px)))
+    x0 = max(0, int(round(su)) - rad)
+    y0 = max(0, int(round(sv)) - rad)
+    x1 = min(fw, int(round(su)) + rad + 1)
+    y1 = min(fh, int(round(sv)) + rad + 1)
+    rw, rh = x1 - x0, y1 - y0
+    if rw < 16 or rh < 16:
+        return {"ok": False, "found": False, "reason": "roi_too_small"}
+
+    roi_bgr = frame[y0:y1, x0:x1]
+    if roi_bgr.ndim == 2:
+        roi_bgr = cv2.cvtColor(roi_bgr, cv2.COLOR_GRAY2BGR)
+    roi_valid = np.ones((rh, rw), dtype=np.uint8) * 255
+    if arm_mask is not None and arm_mask.shape[:2] == (fh, fw):
+        roi_valid = (arm_mask[y0:y1, x0:x1] > 0).astype(np.uint8) * 255
+
+    seed_lx, seed_ly = su - x0, sv - y0
+    max_area = int(0.75 * rw * rh)
+
+    def _pick_component(mask_bin):
+        cleaned = cv2.bitwise_and(mask_bin, roi_valid)
+        k3 = np.ones((3, 3), np.uint8)
+        k5 = np.ones((5, 5), np.uint8)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, k3)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, k5)
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats(cleaned, 8)
+        if count <= 1:
+            return None, None, None
+        candidates = []
+        max_dist = max(48.0, 0.45 * rad)
+        for idx in range(1, count):
+            bx, by, bw, bh, area = [int(v) for v in stats[idx]]
+            if area < int(min_area_px) or area > max_area or bw < 4 or bh < 4:
+                continue
+            comp = (labels == idx).astype(np.uint8)
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if not contours:
+                continue
+            cnt = max(contours, key=cv2.contourArea)
+            c_area = float(cv2.contourArea(cnt))
+            hull = cv2.convexHull(cnt)
+            h_area = max(float(cv2.contourArea(hull)), 1.0)
+            solidity = float(np.clip(c_area / h_area, 0.0, 1.0))
+            if solidity < 0.25:
+                continue
+            cx, cy = float(centroids[idx][0]), float(centroids[idx][1])
+            contains_seed = bool(
+                0 <= int(round(seed_ly)) < rh
+                and 0 <= int(round(seed_lx)) < rw
+                and comp[int(round(seed_ly)), int(round(seed_lx))] > 0
+            )
+            # Distance from seed to closest contour point (0 if inside).
+            if contains_seed:
+                dist_px = 0.0
+            else:
+                d_val = cv2.pointPolygonTest(cnt, (float(seed_lx), float(seed_ly)), True)
+                dist_px = max(0.0, -float(d_val))
+            if dist_px > max_dist:
+                continue
+            prox = 1.0 / (1.0 + (dist_px / 25.0) ** 2)
+            score = (2.0 if contains_seed else 1.0) * prox * solidity * (area ** 0.35)
+            candidates.append({
+                "idx": idx, "score": float(score), "area": float(area),
+                "solidity": solidity, "cnt": cnt, "hull": hull, "comp": comp,
+                "bbox_local": (bx, by, bw, bh), "centroid_local": (cx, cy),
+                "dist_px": dist_px, "contains_seed": contains_seed,
+            })
+        if not candidates:
+            return None, None, None
+        candidates.sort(key=lambda c: c["score"], reverse=True)
+        best = candidates[0]
+        ambiguity = 0.0
+        for other in candidates[1:]:
+            if other["dist_px"] <= max(60.0, best["dist_px"] + 30.0):
+                ambiguity = float(other["score"] / max(best["score"], 1e-9))
+                break
+        return best, ambiguity, len(candidates)
+
+    best = None
+    ambiguity = 0.0
+    n_cand = 0
+    method = None
+
+    # Tier 1: Empty-bench / witness background difference (handles colorless/pale objects).
+    if background is not None and background.ndim >= 2:
+        bg_use = background
+        if bg_use.shape[:2] != (fh, fw):
+            bg_use = cv2.resize(bg_use, (fw, fh), interpolation=cv2.INTER_AREA)
+        bg_roi = bg_use[y0:y1, x0:x1]
+        if bg_roi.ndim == 3 and roi_bgr.ndim == 3:
+            lab_cur = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+            lab_bg = cv2.cvtColor(bg_roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+            diff = np.linalg.norm(lab_cur - lab_bg, axis=2)
+            thresh = max(18.0, float(np.percentile(diff[roi_valid > 0], 85)) * 0.6) if np.any(roi_valid > 0) else 18.0
+        else:
+            g_cur = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            g_bg = (cv2.cvtColor(bg_roi, cv2.COLOR_BGR2GRAY) if bg_roi.ndim == 3 else bg_roi).astype(np.float32)
+            diff = np.abs(g_cur - g_bg)
+            thresh = max(20.0, float(np.percentile(diff[roi_valid > 0], 85)) * 0.6) if np.any(roi_valid > 0) else 20.0
+        bg_mask = (diff >= thresh).astype(np.uint8) * 255
+        best, ambiguity, n_cand = _pick_component(bg_mask)
+        if best is not None:
+            method = "background_diff"
+
+    # Tier 2: Local CIE Lab border-ring contrast fallback (works even without a background
+    # frame or when the object was already on the bench during calibration).
+    if best is None:
+        lab_roi = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        ring = np.zeros((rh, rw), dtype=bool)
+        bw_ring = max(6, min(14, min(rh, rw) // 8))
+        ring[:bw_ring, :] = True
+        ring[-bw_ring:, :] = True
+        ring[:, :bw_ring] = True
+        ring[:, -bw_ring:] = True
+        ring &= (roi_valid > 0)
+        if int(np.count_nonzero(ring)) >= 20:
+            bg_samples = lab_roi[ring]
+            bg_med = np.median(bg_samples, axis=0)
+            ring_de = np.linalg.norm(bg_samples - bg_med[None, :], axis=1)
+            med_de = float(np.median(ring_de))
+            mad_de = float(np.median(np.abs(ring_de - med_de))) * 1.4826
+            thresh = max(14.0, med_de + 3.5 * max(mad_de, 2.5))
+            de_map = np.linalg.norm(lab_roi - bg_med[None, None, :], axis=2)
+            local_mask = (de_map >= thresh).astype(np.uint8) * 255
+            best, ambiguity, n_cand = _pick_component(local_mask)
+            if best is not None:
+                method = "local_contrast"
+
+    if best is None:
+        return {
+            "ok": True,
+            "found": False,
+            "reason": "no_object_component_near_seed",
+            "seed_uv": [round(su, 1), round(sv, 1)],
+        }
+
+    bx, by, bw, bh = best["bbox_local"]
+    gx, gy = x0 + bx, y0 + by
+    cx, cy = x0 + best["centroid_local"][0], y0 + best["centroid_local"][1]
+
+    # Lower-third aim point on the actual foreground pixels (handles curved/L shapes).
+    ys_l, xs_l = np.nonzero(best["comp"])
+    lower_cut = by + 0.65 * bh
+    lower_sel = ys_l >= lower_cut
+    if int(np.count_nonzero(lower_sel)) >= 5:
+        lt_u = float(x0 + np.median(xs_l[lower_sel]))
+        lt_v = float(y0 + np.mean(ys_l[lower_sel]))
+    else:
+        lt_u = cx
+        lt_v = float(gy + 0.75 * bh)
+
+    border_clipped = bool(gx <= 1 or gy <= 1 or (gx + bw) >= fw - 2 or (gy + bh) >= fh - 2)
+    rect = cv2.minAreaRect(best["cnt"])
+    (_, _), (rw_px, rh_px), rect_ang = rect
+    if rw_px < rh_px:
+        major_px, minor_px = float(rh_px), float(rw_px)
+        img_angle_deg = float(rect_ang) + 90.0
+    else:
+        major_px, minor_px = float(rw_px), float(rh_px)
+        img_angle_deg = float(rect_ang)
+    img_angle_deg = ((img_angle_deg + 90.0) % 180.0) - 90.0
+
+    result = {
+        "ok": True,
+        "found": True,
+        "method": method,
+        "seed_uv": [round(su, 1), round(sv, 1)],
+        "centroid_uv": [round(cx, 1), round(cy, 1)],
+        "lower_third_uv": [round(lt_u, 1), round(lt_v, 1)],
+        "bbox_uv": [int(gx), int(gy), int(bw), int(bh)],
+        "area_px": int(round(best["area"])),
+        "solidity": round(best["solidity"], 3),
+        "border_clipped": border_clipped,
+        "ambiguity_ratio": round(ambiguity, 3),
+        "ambiguous": bool(ambiguity >= 0.65),
+        "candidates": int(n_cand),
+        "image_axis_deg": round(img_angle_deg, 1),
+        "major_px": round(major_px, 1),
+        "minor_px": round(minor_px, 1),
+    }
+
+    # Project the convex hull onto the worktop plane when rig calibration is supplied.
+    if K is not None and dist is not None and T_base_cam is not None:
+        hull_pts = best["hull"].reshape(-1, 2).astype(np.float64)
+        hull_pts[:, 0] += float(x0)
+        hull_pts[:, 1] += float(y0)
+        target_z = float(plane_z) + float(height_m)
+        xy = _ray_plane_xy(hull_pts, K, dist, T_base_cam, target_z)
+        lt_xy = _ray_plane_xy(np.array([[lt_u, lt_v]], dtype=np.float64), K, dist, T_base_cam, target_z)
+        if len(xy) >= 3:
+            mean_xy = xy.mean(axis=0)
+            centered = xy - mean_xy
+            cov = (centered.T @ centered) / max(len(xy) - 1, 1)
+            evals, evecs = np.linalg.eigh(cov)
+            v_minor = evecs[:, 0]
+            v_major = evecs[:, 1]
+            proj_major = centered @ v_major
+            proj_minor = centered @ v_minor
+            major_mm = float(np.ptp(proj_major) * 1000.0)
+            minor_mm = float(np.ptp(proj_minor) * 1000.0)
+            elongation = major_mm / max(minor_mm, 1.0)
+            ref_xy = lt_xy[0] if len(lt_xy) else mean_xy
+            radial_yaw_deg = float(np.degrees(np.arctan2(ref_xy[1], ref_xy[0])))
+            axis_yaw_deg = float(np.degrees(np.arctan2(v_major[1], v_major[0])))
+            # B601 jaws open along local +/-Y, so aligning tool yaw with the
+            # object's major axis places the parallel jaws across the minor width.
+            elongated = bool(elongation >= 1.25 and major_mm >= 12.0)
+            grasp_yaw_deg = (
+                _wrap_yaw_near(axis_yaw_deg, radial_yaw_deg, 180.0)
+                if elongated else radial_yaw_deg
+            )
+            max_jaw_mm = (
+                (rebot_ik.GRIPPER["motor7_open"] - rebot_ik.GRIPPER["motor7_closed"])
+                / rebot_ik.GRIPPER["rad_per_mm"]
+            )
+            exceeds = bool(minor_mm > max_jaw_mm)
+            # Target slightly tighter than measured minor width so compliance grips firmly;
+            # the edge stall guard stops cleanly on contact.
+            suggested_close = round(max(0.0, min(max_jaw_mm, minor_mm - 8.0)), 1)
+            result.update({
+                "major_length_mm": round(major_mm, 1),
+                "minor_width_mm": round(minor_mm, 1),
+                "elongated": elongated,
+                "axis_yaw_deg": round(_wrap_yaw_near(axis_yaw_deg, 0.0, 180.0), 1),
+                "radial_yaw_deg": round(radial_yaw_deg, 1),
+                "grasp_yaw_deg": round(grasp_yaw_deg, 1),
+                "suggested_close_width_mm": suggested_close,
+                "exceeds_jaw_max": exceeds,
+                "max_jaw_width_mm": round(max_jaw_mm, 1),
+            })
+
+    return result
+
+
+def summarize_effect(grasp_verification):
+    """Map a `verify_grasp` verdict into a compact closed-loop `effect` summary.
+
+    Separates physical visual verification from motion attainment:
+      - `supported`: visual evidence confirms the intended object change
+      - `contradicted`: visual evidence contradicts the intended change
+      - `unknown`: occluded, missing frames, or no visual check available
+    """
+    if not isinstance(grasp_verification, dict):
+        return {
+            "status": "unknown",
+            "pick_departed": None,
+            "place_arrived": None,
+            "confidence": "low",
+            "reason": "no_visual_check",
+        }
+    grasped = grasp_verification.get("grasped")
+    place_arrived = grasp_verification.get("place_arrived")
+    confidence = str(grasp_verification.get("confidence") or "low")
+    raw_reason = grasp_verification.get("reason")
+    if grasped is True:
+        if place_arrived is True:
+            return {
+                "status": "supported",
+                "pick_departed": True,
+                "place_arrived": True,
+                "confidence": confidence,
+                "reason": "verified_pick_and_place",
+            }
+        return {
+            "status": "supported" if confidence == "high" else "unknown",
+            "pick_departed": True,
+            "place_arrived": place_arrived,
+            "confidence": confidence,
+            "reason": "verified_pick_departure",
+        }
+    if grasped is False:
+        return {
+            "status": "contradicted",
+            "pick_departed": bool(grasp_verification.get("pick_departed", False)),
+            "place_arrived": place_arrived,
+            "confidence": confidence,
+            "reason": str(raw_reason or "object_still_at_pick"),
+        }
+    return {
+        "status": "unknown",
+        "pick_departed": None,
+        "place_arrived": place_arrived,
+        "confidence": confidence,
+        "reason": str(raw_reason or "visual_evidence_occluded"),
+    }

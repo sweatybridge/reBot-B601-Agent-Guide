@@ -170,6 +170,75 @@ fn stage_above(point: &V3, approach: f64, max_z: f64) -> V3 {
     staged
 }
 
+fn resolve_marker_action(raw: Option<&Value>, index_1based: usize) -> &'static str {
+    match raw {
+        None | Some(Value::Null) => {
+            if index_1based % 2 == 1 {
+                "grasp"
+            } else {
+                "release"
+            }
+        }
+        Some(v) => {
+            let s = v
+                .as_str()
+                .unwrap_or_else(|| panic!("marker {index_1based}: action must be a string"))
+                .trim();
+            if s.is_empty() {
+                return if index_1based % 2 == 1 {
+                    "grasp"
+                } else {
+                    "release"
+                };
+            }
+            match s.to_ascii_lowercase().as_str() {
+                "grasp" => "grasp",
+                "release" => "release",
+                "press" => "press",
+                "slide_to" => "slide_to",
+                "hover" => "hover",
+                "keep" => "keep",
+                other => panic!(
+                    "marker {index_1based}: action must be one of grasp, release, press, slide_to, hover, keep, got '{other}'"
+                ),
+            }
+        }
+    }
+}
+
+fn wrap_yaw_near(yaw_deg: f64, ref_deg: f64, period_deg: f64) -> f64 {
+    let half = 0.5 * period_deg;
+    let delta = (yaw_deg - ref_deg + half).rem_euclid(period_deg) - half;
+    ref_deg + delta
+}
+
+fn resolve_marker_yaw(
+    target_meta: &Value,
+    radial_yaw_deg: f64,
+    action: &str,
+    index_1based: usize,
+) -> f64 {
+    let raw_yaw = target_meta.get("yaw_deg");
+    match raw_yaw {
+        None | Some(Value::Null) => radial_yaw_deg,
+        Some(v) => {
+            let yaw_val = v.as_f64().unwrap_or_else(|| {
+                panic!("marker {index_1based}: yaw_deg must be a finite number")
+            });
+            if !yaw_val.is_finite() {
+                panic!("marker {index_1based}: yaw_deg must be finite");
+            }
+            let symmetric = match target_meta.get("yaw_symmetric") {
+                None | Some(Value::Null) => matches!(action, "grasp" | "release" | "press"),
+                Some(b) => b.as_bool().unwrap_or_else(|| {
+                    panic!("marker {index_1based}: yaw_symmetric must be a boolean")
+                }),
+            };
+            wrap_yaw_near(yaw_val, radial_yaw_deg, if symmetric { 180.0 } else { 360.0 })
+        }
+    }
+}
+
 fn close_angle(cfg: &Config, close_width_mm: Option<f64>, default: f64) -> f64 {
     match close_width_mm {
         None => default,
@@ -2231,19 +2300,43 @@ fn rebot_plan_sequence(
     let mut marker_holds: Vec<(f64, f64)> = Vec::with_capacity(points.len());
     let mut yaw_degrees: Vec<f64> = Vec::with_capacity(points.len());
     let mut pitch_degrees: Vec<f64> = Vec::with_capacity(points.len());
+    let mut marker_actions: Vec<&'static str> = Vec::with_capacity(points.len());
+    let mut marker_close_widths: Vec<Option<f64>> = Vec::with_capacity(points.len());
 
     for (i, point) in points.iter().enumerate() {
         let index = i + 1;
         let place = flange_points[i];
-        let yaw_deg = point.y.atan2(point.x).to_degrees();
+        let action = resolve_marker_action(tarr[i].get("action"), index);
+        marker_actions.push(action);
+        let raw_cw: Option<f64> = match tarr[i].get("close_width_mm") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_f64().unwrap_or_else(|| {
+                panic!("marker {index} close_width_mm must be a number in mm")
+            })),
+        };
+        marker_close_widths.push(raw_cw);
+        let marker_close = close_angle(
+            &cfg,
+            raw_cw,
+            if action == "press" {
+                cfg.motor7_closed
+            } else {
+                odd_close
+            },
+        );
+        let radial_yaw_deg = point.y.atan2(point.x).to_degrees();
+        let yaw_deg = resolve_marker_yaw(&tarr[i], radial_yaw_deg, action, index);
         yaw_degrees.push((yaw_deg * 1000.0).round_ties_even() / 1000.0);
         let r_marker_nom = work_orientation(&r0, &sequence_axis, yaw_deg);
         let label = format!("marker {index}");
-        let needs_stage = vertical_entry || index % 2 == 1;
-        let stage_place_opt = if vertical_entry {
+        let use_above = (action == "press") || (vertical_entry && action != "slide_to");
+        let use_front = !vertical_entry && action == "grasp";
+        let needs_stage = use_above || use_front;
+        let retract_above = use_above;
+        let stage_place_opt = if use_above {
             let stage_point = stage_above(point, approach, max_z);
             Some((stage_point + V3::new(0.0, 0.0, tip_offsets[i]), format!("above {index}")))
-        } else if index % 2 == 1 {
+        } else if use_front {
             let radius = (point.x * point.x + point.y * point.y).sqrt();
             if radius <= approach {
                 panic!(
@@ -2278,7 +2371,7 @@ fn rebot_plan_sequence(
                     ));
                 }
                 let aq = if let Some((ref sp, ref slabel)) = stage_place_opt {
-                    let sseed = if vertical_entry { &tq } else { &seed };
+                    let sseed = if use_above { &tq } else { &seed };
                     let sq = pl.try_ik_with_fallback(sp, &r_try, sseed, &start_seed, slabel)?;
                     if !ctx.arm.pose_safe(&sq, &ctx.cfg) {
                         return Err(format!(
@@ -2388,12 +2481,23 @@ fn rebot_plan_sequence(
                 gripper,
             );
         }
+        if action == "press" {
+            if (marker_close - gripper).abs() > 1e-6 {
+                pl.gripper_leg(marker_close, 0.8_f64.max(hold_s));
+                gripper = marker_close;
+                pl.hold_g(0.25, gripper);
+            }
+        } else if action == "grasp" && (cfg.motor7_open - gripper).abs() > 1e-6 {
+            pl.gripper_leg(cfg.motor7_open, 0.8_f64.max(hold_s));
+            gripper = cfg.motor7_open;
+            pl.hold_g(0.25, gripper);
+        }
         if needs_stage {
             let current_q = pl.last_q6();
             if !ctx.path_safe(&current_q, &target_q) {
                 panic!(
                     "the {} to marker {index} dips within a link radius of the worktop; raise the marker or move the arm clear",
-                    if vertical_entry { "vertical descent" } else { "slide-in" }
+                    if use_above { "vertical descent" } else { "slide-in" }
                 );
             }
             let mut d = [0.0; 6];
@@ -2408,19 +2512,23 @@ fn rebot_plan_sequence(
             );
         }
         let hold_t0 = pl.t;
-        pl.hold_g(0.25, gripper);
-        let next_gripper = if index % 2 == 1 {
-            odd_close
+        if action == "press" {
+            pl.hold_g(0.5_f64.max(hold_s), gripper);
         } else {
-            cfg.motor7_open
-        };
-        if (next_gripper - gripper).abs() > 1e-6 {
-            pl.gripper_leg(next_gripper, 0.8_f64.max(hold_s));
+            pl.hold_g(0.25, gripper);
+            let next_gripper = match action {
+                "grasp" => marker_close,
+                "release" => cfg.motor7_open,
+                _ => gripper,
+            };
+            if (next_gripper - gripper).abs() > 1e-6 {
+                pl.gripper_leg(next_gripper, 0.8_f64.max(hold_s));
+            }
+            gripper = next_gripper;
+            pl.hold_g(0.25, gripper);
         }
-        gripper = next_gripper;
-        pl.hold_g(0.25, gripper);
         marker_holds.push((hold_t0, pl.t));
-        if vertical_entry {
+        if retract_above {
             let current_q = pl.last_q6();
             if !ctx.path_safe(&current_q, &arrival_q) {
                 panic!(
@@ -2512,6 +2620,9 @@ fn rebot_plan_sequence(
                 "capture": tarr[i].get("capture").cloned().unwrap_or(Value::Null),
                 "source": tarr[i].get("source").cloned().unwrap_or(Value::Null),
                 "tap": tarr[i].get("tap").cloned().unwrap_or(Value::Null),
+                "action": marker_actions[i],
+                "yaw_deg": yaw_degrees[i],
+                "close_width_mm": marker_close_widths[i],
                 "via": vias[i].iter().map(arr3).collect::<Vec<_>>(),
                 "via_flange_points": via_flange_points[i].iter().map(arr3).collect::<Vec<_>>(),
                 "via_q_ik": via_q_ik[i].iter().map(|q| q.to_vec()).collect::<Vec<_>>(),
@@ -2531,6 +2642,7 @@ fn rebot_plan_sequence(
         "yaw_deg": yaw,
         "marker_yaw_deg": yaw_degrees,
         "marker_pitch_deg": pitch_degrees,
+        "marker_actions": marker_actions,
         "gripper": {
             "open": cfg.motor7_open,
             "half": cfg.motor7_half(),

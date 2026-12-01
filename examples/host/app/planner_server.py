@@ -521,6 +521,27 @@ def compact_targets(body):
         for key in ("pixel", "tap", "capture"):
             if item.get(key) is not None:
                 target[key] = item[key]
+        if item.get("action") is not None:
+            action = str(item["action"]).strip().lower()
+            if action not in ("grasp", "release", "press", "slide_to", "hover", "keep"):
+                raise GatewayError(
+                    "target %d 'action' must be one of grasp, release, press, slide_to, hover, keep"
+                    % index)
+            target["action"] = action
+        if item.get("yaw_deg") is not None:
+            raw_yaw = item["yaw_deg"]
+            if isinstance(raw_yaw, bool) or not isinstance(raw_yaw, (int, float)) or not math.isfinite(float(raw_yaw)):
+                raise GatewayError("target %d 'yaw_deg' must be a finite number" % index)
+            target["yaw_deg"] = float(raw_yaw)
+        if item.get("yaw_symmetric") is not None:
+            if not isinstance(item["yaw_symmetric"], bool):
+                raise GatewayError("target %d 'yaw_symmetric' must be a boolean" % index)
+            target["yaw_symmetric"] = item["yaw_symmetric"]
+        if item.get("close_width_mm") is not None:
+            raw_cw = item["close_width_mm"]
+            if isinstance(raw_cw, bool) or not isinstance(raw_cw, (int, float)) or not math.isfinite(float(raw_cw)):
+                raise GatewayError("target %d 'close_width_mm' must be a finite number in mm" % index)
+            target["close_width_mm"] = float(raw_cw)
         targets.append(target)
     gripper = body.get("gripper")
     if gripper not in ("none", "alternate"):

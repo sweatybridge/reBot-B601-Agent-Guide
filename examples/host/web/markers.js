@@ -97,16 +97,24 @@
         const point = videoTools.screenPoint(video, stage, pixel[0], pixel[1]);
         if (!point) return;
         const pin = document.createElement("div");
-        // Amber for odd (close), green for even (open); a red outline only
-        // marks a target outside the planner's reach gate.
-        pin.className = "seq-pin " + ((index + 1) % 2 === 1 ? "half" : "open")
+        const act = (marker.target && marker.target.action)
+          || ((index + 1) % 2 === 1 ? "grasp" : "release");
+        const pinTone = (act === "grasp" || act === "press") ? "half"
+          : (act === "release" ? "open" : "via");
+        // Amber for grasp/press, green for release, blue for slide/hover/keep;
+        // a red outline marks a target outside the planner's reach gate.
+        pin.className = "seq-pin " + pinTone
           + (marker.radius > 0.75 ? " far" : "")
           + (marker.adjusted ? " adjusted" : "");
         pin.style.left = point.x + "px";
         pin.style.top = point.y + "px";
         pin.textContent = String(index + 1);
-        pin.title = (index + 1) + " · " + ((index + 1) % 2 === 1
-          ? "close" : "open") + (marker.adjusted ? " · adjusted to reachable point" : "");
+        const defaultLabel = (index + 1) % 2 === 1 ? "close" : "open";
+        const actLabel = (marker.target && marker.target.action) ? marker.target.action : defaultLabel;
+        const yawNote = (marker.target && Number.isFinite(marker.target.yaw_deg))
+          ? (" · yaw " + Math.round(marker.target.yaw_deg) + "°") : "";
+        pin.title = (index + 1) + " · " + actLabel + yawNote
+          + (marker.adjusted ? " · adjusted to reachable point" : "");
         container.appendChild(pin);
         // Via pins: dashed blue, lettered after their marker (1a, 1b, ...).
         // The arm passes through them without stopping, on the way to that
@@ -130,7 +138,7 @@
       scheduleProjection();
     }
 
-    async function addAt(clientX, clientY) {
+    async function addAt(clientX, clientY, meta) {
       // Returns {ok, error?, index?, marker?} so a caller that is not a finger
       // -- the chat sidebar -- can tell the model why a marker was refused.
       if (!enabled) return { ok: false, error: "markers are off: switch the page to markers" };
@@ -159,6 +167,14 @@
         if (!target || !Array.isArray(target.tip) || target.tip.length !== 3) {
           throw new Error("the locator returned no [x, y, z] tip point");
         }
+        if (meta && typeof meta === "object") {
+          if (meta.action) target.action = String(meta.action);
+          if (Number.isFinite(Number(meta.yaw_deg))) target.yaw_deg = Number(meta.yaw_deg);
+          if (typeof meta.yaw_symmetric === "boolean") target.yaw_symmetric = meta.yaw_symmetric;
+          if (Number.isFinite(Number(meta.close_width_mm))) {
+            target.close_width_mm = Number(meta.close_width_mm);
+          }
+        }
         const pixel = Array.isArray(target.pixel) ? target.pixel : [tapped.u, tapped.v];
         const radius = Math.hypot(Number(target.tip[0]), Number(target.tip[1]));
         markers.push({ u: tapped.u, v: tapped.v, pixel: pixel, target: target,
@@ -166,9 +182,12 @@
         const point = target.tip.map((value) => Number(value).toFixed(3)).join(", ");
         const heightText = Number.isFinite(tapHeight)
           ? " · " + Math.round(tapHeight * 1000) + " mm up" : "";
-        status("marker " + markers.length + " at tip [" + point + "] m" + heightText +
-          (markers.length % 2 === 1 ? " · gripper will close" : " · gripper will open"),
-          markers.length % 2 === 1 ? "warn" : "good");
+        const actNote = target.action
+          ? (" · " + target.action)
+          : (markers.length % 2 === 1 ? " · gripper will close" : " · gripper will open");
+        status("marker " + markers.length + " at tip [" + point + "] m" + heightText + actNote,
+          (target.action === "press" || (!target.action && markers.length % 2 === 1) || target.action === "grasp")
+            ? "warn" : "good");
         render();
         onChange();
         return { ok: true, index: markers.length, marker: markers[markers.length - 1] };

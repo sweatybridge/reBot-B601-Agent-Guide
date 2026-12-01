@@ -671,9 +671,17 @@ async function runSequence(execute, options) {
     if (!answer.ok || body.ok === false) {
       throw new Error(body.error || ("execute failed: " + answer.status));
     }
-    status((reverse ? "undo finished: " : "arm finished: ") + plan.id, "good");
+    const effect = body.effect || null;
+    if (effect && effect.status === "contradicted") {
+      status((reverse ? "undo finished: " : "arm finished: ") + plan.id
+        + " · visual check contradicted (" + (effect.reason || "miss") + ")", "warn");
+    } else {
+      status((reverse ? "undo finished: " : "arm finished: ") + plan.id, "good");
+    }
     result.ok = true;
     result.executed = true;
+    result.effect = effect;
+    result.grasp_verification = body.grasp_verification || null;
     return result;
   } catch (error) {
     status((reverse ? "undo failed: " : "sequence failed: ") + error.message, "bad");
@@ -755,14 +763,34 @@ const AGENT_TOOLS = [
   {
     type: "function",
     function: {
+      name: "measure_object",
+      description: "Read-only classical CV measurement around a rough pixel (u, v) on an object. Masks out the robot arm, segments the object via empty-bench background diff or local Lab contrast, and returns sub-pixel centroid_uv, lower_third_uv (recommended grasp pixel), metric minor_width_mm / major_length_mm, base-frame grasp_yaw_deg (to align jaws across the narrow width), suggested_close_width_mm, and border_clipped / ambiguous flags. Use it before pixel_to_arm / add_marker whenever exact object alignment, grasp yaw, or jaw width matters.",
+      parameters: {
+        type: "object",
+        properties: {
+          u: { type: "number", description: "rough image column in pixels on the object" },
+          v: { type: "number", description: "rough image row in pixels on the object" },
+          height_m: { type: "number", description: "worktop plane offset in metres for metric width/yaw projection (defaults to current badge height)" },
+          search_radius_px: { type: "number", description: "search half-width in pixels around (u, v); default 120" },
+        },
+        required: ["u", "v"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "add_marker",
-      description: "Queue a numbered target at an image pixel; it appears on the screen. The arm visits queued markers in order, alternating the gripper (odd = close/grasp, even = open/release). For grasping an object, aim at its lower third (larger v) at the lowest reachable height_m. Returns the tip point and whether it is reachable.",
+      description: "Queue a numbered target at an image pixel; it appears on the screen. By default markers alternate gripper (odd = grasp/close, even = release/open), or you can set action explicitly (grasp, release, press, slide_to, hover, keep), base-frame yaw_deg (jaws automatically wrap mod 180 deg), and per-marker close_width_mm. For grasping an object, aim at its lower third (larger v) at the lowest reachable height_m. Returns the tip point and whether it is reachable.",
       parameters: {
         type: "object",
         properties: {
           u: { type: "number", description: "image column in pixels" },
           v: { type: "number", description: "image row in pixels (for grasping, aim at the lower third of the object, near its base)" },
           height_m: { type: "number", description: "approach height above the worktop in metres; pass explicitly once verified with pixel_to_arm" },
+          action: { type: "string", enum: ["grasp", "release", "press", "slide_to", "hover", "keep"], description: "optional per-marker action: grasp (stage + close), release (open), press (close above + vertical press down + lift), slide_to (direct lateral move keeping gripper), hover/keep (move without changing gripper). Omit for default odd=grasp, even=release." },
+          yaw_deg: { type: "number", description: "optional tool yaw in base-frame degrees (e.g. grasp_yaw_deg from measure_object); omit for natural radial azimuth" },
+          close_width_mm: { type: "number", description: "optional jaw closing width in mm for grasp or press (e.g. suggested_close_width_mm from measure_object); omit for default" },
         },
         required: ["u", "v"],
       },
@@ -796,7 +824,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "move_arm",
-      description: "Plan the queued markers into one trajectory. execute=false plans only and returns the summary -- do that first. execute=true also moves the arm when the host allows it. If planning fails with verified IK advice, the page automatically updates the marker pin or gripper mode in place (without moving the arm) and returns adjusted: true, advice, and adjusted_pixel (in image pixels).",
+      description: "Plan the queued markers into one trajectory. execute=false plans only and returns the summary -- do that first. execute=true also moves the arm when the host allows it, and returns visual effect verification (effect.status: supported | contradicted | unknown, pick_departed, place_arrived, confidence, reason). If planning fails with verified IK advice, the page automatically updates the marker pin or gripper mode in place (without moving the arm) and returns adjusted: true, advice, and adjusted_pixel (in image pixels).",
       parameters: {
         type: "object",
         properties: {
@@ -1111,22 +1139,27 @@ function systemPrompt() {
     "",
     "Tools:",
     "- rig(): camera matrix, worktop plane, height floor, reach band, queued markers.",
+    "- measure_object(u, v, height_m?, search_radius_px?): classical CV sub-pixel measurement around a rough object pixel; returns lower_third_uv, centroid_uv, minor_width_mm, major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags.",
     "- pixel_to_arm(u, v, height_m): read-only check of the tool-tip point for a pixel, whether it is reachable, and if out of range, suggested_height_m / suggested_pixel.",
     "- arm_to_pixel(x, y, z): where an arm point lands in the image; use it to check yourself.",
-    "- add_marker(u, v, height_m): queue a numbered target; odd markers close (grasp), even markers open (release).",
+    "- add_marker(u, v, height_m, action?, yaw_deg?, close_width_mm?): queue a numbered target; defaults to odd=grasp, even=release. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, or action='hover'/'keep' to move without changing the gripper.",
     "- add_via(u, v, height_m): attach a pass-through point to the last marker; the arm",
     "  crosses it without stopping on the way to that marker (max 5 per marker).",
     "- clear_markers(): drop the queued targets.",
-    "- move_arm(execute): plan the markers; execute=false plans without moving. On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel after updating the queued marker or gripper mode in place.",
+    "- move_arm(execute): plan the markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status: supported | contradicted | unknown). On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel after updating the queued marker or gripper mode in place.",
     "- capture_view(): get a fresh frame (showing the pixel grid and any queued marker pins), delivered in the next user message.",
     "",
-    "Grasping & height rules:",
-    "- The gripper slides in horizontally at the marker's height. To grasp an object, aim at the LOWER THIRD of the object (just above where it rests on the worktop — larger v), NOT its visual center or top.",
+    "Grasping, geometry & closed-loop rules:",
+    "- Before grasping an object, call measure_object(u, v) on your rough visual estimate when practical: use lower_third_uv as the aim pixel (or lower third of the object if measure_object returns found: false), pass grasp_yaw_deg when elongated is true, and pass suggested_close_width_mm if the object fits the jaws.",
     "- Start at the lowest practical height (default_height_m / height_floor_m) and keep height_m as low as reachable so the arm grabs the lower part of the object.",
     "- If pixel_to_arm returns inside_band: false, do NOT stop or ask the user to adjust the height. Read reason, suggested_height_m, and suggested_pixel from the tool result:",
     "  * When suggested_height_m is given, immediately re-check with pixel_to_arm at (suggested_pixel or the lower-body pixel, height_m=suggested_height_m) and use that lowest reachable height.",
     "  * Only tell the user a target is unreachable when reachable_heights_m is null.",
     "- Pass height_m explicitly to add_marker once you have verified a reachable height.",
+    "- After move_arm(true), read effect in the tool result:",
+    "  * If effect.status is \"contradicted\" with confidence \"high\" (e.g. object_still_at_pick or object_missing_at_place), do NOT claim the pick/place succeeded. Call capture_view() (and measure_object() to re-localize), clear_markers(), adjust once, and retry at most once before reporting the failure honestly.",
+    "  * If effect.status is \"unknown\" (e.g. occluded), report that the arm finished its motion without claiming visual confirmation.",
+    "- For multi-object tasks (stacking, sorting in a row), execute one object at a time and call capture_view() / measure_object() after each placement so the next object aligns to where the previous one actually landed.",
     "",
     "Work in this order: call rig() if needed, check target pixels with pixel_to_arm (adjusting height autonomously if inside_band is false), add the markers,",
     "optionally call capture_view() to visually verify pins sit on the lower part of the object,",
@@ -1244,6 +1277,18 @@ function drawFrameAnnotations(context, width, height) {
   context.restore();
 }
 
+function grabRawFrame() {
+  const width = video.videoWidth;
+  const height = video.videoHeight;
+  if (!width || !height) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  context.drawImage(video, 0, 0, width, height);
+  return { url: canvas.toDataURL("image/jpeg", 0.90), width: width, height: height };
+}
+
 function grabFrame() {
   const width = video.videoWidth;
   const height = video.videoHeight;
@@ -1306,9 +1351,10 @@ function normalizeToolName(raw) {
 
 const TOOL_ALLOWED_ARGS = {
   rig: [],
+  measure_object: ["u", "v", "height_m", "search_radius_px"],
   pixel_to_arm: ["u", "v", "height_m"],
   arm_to_pixel: ["x", "y", "z"],
-  add_marker: ["u", "v", "height_m"],
+  add_marker: ["u", "v", "height_m", "action", "yaw_deg", "close_width_mm"],
   add_via: ["u", "v", "height_m"],
   clear_markers: [],
   move_arm: ["execute"],
@@ -1619,6 +1665,37 @@ function cancelUnansweredTools() {
   }
 }
 
+async function toolMeasureObject(args) {
+  const wrongFrame = checkStream();
+  if (wrongFrame) throw new Error(wrongFrame);
+  const u = Number(args.u);
+  const v = Number(args.v);
+  if (!Number.isFinite(u) || !Number.isFinite(v)) throw new Error("u and v must be image pixels");
+  const config = await loadRigConfig().catch(() => null);
+  const height = config ? probeHeight(config, args) : (Number.isFinite(Number(args.height_m)) ? Number(args.height_m) : heightControl.height);
+  const raw = grabRawFrame();
+  const payload = {
+    u: u,
+    v: v,
+    height_m: height,
+    turn: streamTurn(),
+  };
+  if (Number.isFinite(Number(args.search_radius_px))) {
+    payload.search_radius_px = Math.max(32, Math.min(400, Math.round(Number(args.search_radius_px))));
+  }
+  if (raw && raw.url) payload.frame_b64 = raw.url;
+  const response = await api("/measure_object", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return { ok: false, found: false, error: data.error || ("measure_object failed: " + response.status) };
+  }
+  return data;
+}
+
 async function toolAddMarker(args) {
   const config = await loadRigConfig();
   const u = Number(args.u);
@@ -1628,11 +1705,30 @@ async function toolAddMarker(args) {
   if (markersOverlay.count >= limit) {
     return { ok: false, error: "at most " + limit + " markers; clear them first" };
   }
+  const meta = {};
+  if (args.action !== undefined && args.action !== null && args.action !== "") {
+    const act = String(args.action).trim().toLowerCase();
+    const allowed = ["grasp", "release", "press", "slide_to", "hover", "keep"];
+    if (!allowed.includes(act)) {
+      return { ok: false, error: "action must be one of " + allowed.join(", ") };
+    }
+    meta.action = act;
+  }
+  if (args.yaw_deg !== undefined && args.yaw_deg !== null) {
+    const yaw = Number(args.yaw_deg);
+    if (!Number.isFinite(yaw)) throw new Error("yaw_deg must be a finite number");
+    meta.yaw_deg = yaw;
+  }
+  if (args.close_width_mm !== undefined && args.close_width_mm !== null) {
+    const cw = Number(args.close_width_mm);
+    if (!Number.isFinite(cw) || cw < 0) throw new Error("close_width_mm must be a non-negative number");
+    meta.close_width_mm = cw;
+  }
   const height = heightFrom(args);
   ensureMarkersMode();
   const at = RebotVideo.viewportPoint(video, u, v);
   if (!at) throw new Error("that pixel is outside the video frame");
-  const placed = await markersOverlay.addAt(at.x, at.y);
+  const placed = await markersOverlay.addAt(at.x, at.y, meta);
   if (!placed || !placed.ok) {
     return { ok: false, error: (placed && placed.error) || "the marker was refused",
       count: markersOverlay.count };
@@ -1644,12 +1740,18 @@ async function toolAddMarker(args) {
     { u: u, v: v }, width, tall, streamTurn());
   report.index = placed.index;
   report.count = markersOverlay.count;
+  if (meta.action) report.action = meta.action;
+  if (meta.yaw_deg !== undefined) report.yaw_deg = round3(meta.yaw_deg);
+  if (meta.close_width_mm !== undefined) report.close_width_mm = round3(meta.close_width_mm);
   // Client-side geometry provenance: agent markers never touch the
   // witness-checked capture path, so the trace is the only record of the
   // rig, turn and band this solve actually used (§4.3).
   RebotTrace.trace("marker_solved", {
     u: round3(u), v: round3(v),
     height_m: report.height_m, tip_m: report.tip_m,
+    action: meta.action || null,
+    yaw_deg: meta.yaw_deg !== undefined ? round3(meta.yaw_deg) : null,
+    close_width_mm: meta.close_width_mm !== undefined ? round3(meta.close_width_mm) : null,
     turns: streamTurn(),
     rig_fingerprint: (config.rig && config.rig.fingerprint) || null,
     inside_band: report.inside_band, above_floor: report.above_floor,
@@ -1657,8 +1759,13 @@ async function toolAddMarker(args) {
   // Lay the pins out again now that the marker list and the mode have settled,
   // and say so in the transcript: the pin is the only visible proof it landed.
   markersOverlay.redraw();
+  const extraLabel = [
+    meta.action ? meta.action : null,
+    meta.yaw_deg !== undefined ? ("yaw=" + Math.round(meta.yaw_deg) + "°") : null,
+    meta.close_width_mm !== undefined ? ("width=" + round3(meta.close_width_mm) + "mm") : null,
+  ].filter(Boolean).join(" · ");
   pushChat("meta", "marker " + placed.index + " pinned at ("
-    + round3(u) + ", " + round3(v) + ")");
+    + round3(u) + ", " + round3(v) + ")" + (extraLabel ? " · " + extraLabel : ""));
   return report;
 }
 
@@ -1732,7 +1839,7 @@ async function toolMoveArm(args) {
     return out;
   }
   const summary = result.summary || {};
-  return {
+  const out = {
     ok: true,
     executed: Boolean(result.executed),
     plan_id: result.planId || null,
@@ -1746,6 +1853,10 @@ async function toolMoveArm(args) {
     },
     note: result.note || "",
   };
+  if (result.executed && result.effect) {
+    out.effect = result.effect;
+  }
+  return out;
 }
 
 // One wrapper covers all eight tools: the page executes them, so the server
@@ -1777,6 +1888,7 @@ async function runTool(name, args) {
 async function runToolDispatch(name, args) {
   switch (name) {
     case "rig": return toolRig();
+    case "measure_object": return toolMeasureObject(args);
     case "pixel_to_arm": return toolPixelToArm(args);
     case "arm_to_pixel": return toolArmToPixel(args);
     case "add_marker": return toolAddMarker(args);
@@ -1811,7 +1923,21 @@ function summariseCall(name, args) {
 function summariseResult(result) {
   if (!result) return "no result";
   if (result.ok === false) return "error: " + oneLine(result.error || "failed", 160);
-  if (result.executed === true) return "done, the arm moved";
+  if (result.executed === true) {
+    if (result.effect && result.effect.status) {
+      return "done, the arm moved · effect " + result.effect.status
+        + (result.effect.reason ? " (" + result.effect.reason + ")" : "");
+    }
+    return "done, the arm moved";
+  }
+  if (result.found === true && Array.isArray(result.lower_third_uv)) {
+    let text = "lower3rd (" + result.lower_third_uv.join(", ") + ")";
+    if (Number.isFinite(result.minor_width_mm)) text += " · w=" + result.minor_width_mm + "mm";
+    if (Number.isFinite(result.grasp_yaw_deg)) text += " · yaw=" + result.grasp_yaw_deg + "°";
+    if (result.ambiguous) text += " · ambiguous";
+    return text;
+  }
+  if (result.found === false) return "no object found (" + (result.reason || "miss") + ")";
   if (Array.isArray(result.tip_m)) {
     let text = "tip [" + result.tip_m.join(", ") + "] m";
     if (result.inside_band === false) {

@@ -167,6 +167,28 @@ def _grab_camera_frame(camera_url: str) -> np.ndarray | None:
         cap.release()
 
 
+def _target_action(target: dict, index_1based: int) -> str:
+    raw = target.get("action") if isinstance(target, dict) else None
+    if raw is None or raw == "":
+        return "grasp" if index_1based % 2 == 1 else "release"
+    return str(raw).strip().lower()
+
+
+def _first_grasp_release_pair(targets: list) -> tuple[dict | None, dict | None]:
+    """Return the first (grasp, release) pair from sequence targets, or (grasp, None)."""
+    pick = None
+    place = None
+    for idx, tgt in enumerate(targets or [], start=1):
+        act = _target_action(tgt, idx)
+        if pick is None:
+            if act == "grasp":
+                pick = tgt
+        elif act == "release":
+            place = tgt
+            break
+    return pick, place
+
+
 def _plan_grasp_check_spec(plan_id: str, workspace: str) -> dict | None:
     """Inspect a pick-and-place plan + active rig to schedule a post-retract grasp check."""
     if STORE is None or not GRASP_VERIFY or not CAMERA:
@@ -183,8 +205,9 @@ def _plan_grasp_check_spec(plan_id: str, workspace: str) -> dict | None:
     targets = cap.get("targets") or plan.get("targets") or []
     if not is_seq or len(targets) < 2:
         return None
-    pick = targets[0]
-    place = targets[1]
+    pick, place = _first_grasp_release_pair(targets)
+    if pick is None or place is None:
+        return None
     t_pick_end = pick.get("hold_t_end")
     t_place_start = place.get("hold_t_start")
     point = pick.get("point")
@@ -582,9 +605,10 @@ def detect(exec_id: str) -> dict:
     # occlusion is eliminated); fall back to Hold 3 if no post-park still exists.
     grasp_verification = None
     targets = req.get("targets") or []
-    if not DRY and req.get("sequence") and len(targets) >= 2 and 1 in upright_by_index:
-        pick_pt = targets[0].get("point")
-        place_pt = targets[1].get("point")
+    if not DRY and req.get("sequence") and targets and 1 in upright_by_index:
+        pick_tgt, place_tgt = _first_grasp_release_pair(targets)
+        pick_pt = pick_tgt.get("point") if isinstance(pick_tgt, dict) else None
+        place_pt = place_tgt.get("point") if isinstance(place_tgt, dict) else None
         if pick_pt and len(pick_pt) >= 3:
             pre_img, pre_scale = upright_by_index[1]
             K_use = K

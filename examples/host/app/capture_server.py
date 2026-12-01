@@ -1001,6 +1001,16 @@ def locate_options(app, body):
     )
 
 
+_MARKER_ACTIONS = ("grasp", "release", "press", "slide_to", "hover", "keep")
+
+
+def _resolved_marker_action(target, index_1based):
+    raw = target.get("action") if isinstance(target, dict) else None
+    if raw is None or raw == "":
+        return "grasp" if index_1based % 2 == 1 else "release"
+    return str(raw).strip().lower()
+
+
 def compact_target(tip, source=None):
     """Build the small wire object the planner accepts: tip plus optional audit."""
     result = {"tip": [float(tip[0]), float(tip[1]), float(tip[2])]}
@@ -1008,6 +1018,27 @@ def compact_target(tip, source=None):
         for key in ("pixel", "tap", "capture"):
             if source.get(key) is not None:
                 result[key] = source[key]
+        if source.get("action") is not None:
+            action = str(source["action"]).strip().lower()
+            if action not in _MARKER_ACTIONS:
+                raise web.HTTPBadRequest(
+                    text="marker action must be one of %s, got %r"
+                         % (", ".join(_MARKER_ACTIONS), source["action"]))
+            result["action"] = action
+        if source.get("yaw_deg") is not None:
+            raw_yaw = source["yaw_deg"]
+            if isinstance(raw_yaw, bool) or not isinstance(raw_yaw, (int, float)) or not math.isfinite(float(raw_yaw)):
+                raise web.HTTPBadRequest(text="marker 'yaw_deg' must be a finite number")
+            result["yaw_deg"] = float(raw_yaw)
+        if source.get("yaw_symmetric") is not None:
+            if not isinstance(source["yaw_symmetric"], bool):
+                raise web.HTTPBadRequest(text="marker 'yaw_symmetric' must be a boolean")
+            result["yaw_symmetric"] = source["yaw_symmetric"]
+        if source.get("close_width_mm") is not None:
+            raw_cw = source["close_width_mm"]
+            if isinstance(raw_cw, bool) or not isinstance(raw_cw, (int, float)) or not math.isfinite(float(raw_cw)):
+                raise web.HTTPBadRequest(text="marker 'close_width_mm' must be a finite number in mm")
+            result["close_width_mm"] = float(raw_cw)
         # Via points are validated tip triples by handle_sequence before this
         # runs; they ride to the planner on the marker they belong to.
         if source.get("via") is not None:
@@ -1183,9 +1214,13 @@ async def handle_sequence(request: web.Request) -> web.Response:
     lift_z = 0.16 if raw_lift is None else float(raw_lift)
     plan_options.pop("transit_lift_m", None)
     if (not _is_vertical_request(app, body) and lift_z > 0.0 and len(planner_targets) >= 2):
-        for idx in range(1, len(planner_targets), 2):
+        for idx in range(1, len(planner_targets)):
             raw_tgt = targets[idx] if isinstance(targets[idx], dict) else {}
             if "via" in raw_tgt:
+                continue
+            prev_act = _resolved_marker_action(targets[idx - 1], idx)
+            curr_act = _resolved_marker_action(targets[idx], idx + 1)
+            if prev_act != "grasp" or curr_act != "release":
                 continue
             prev_tip = planner_targets[idx - 1]["tip"]
             curr_tip = planner_targets[idx]["tip"]
@@ -2095,19 +2130,27 @@ async def handle_execute(request: web.Request) -> web.Response:
         executed = bool(out.get("ok"))
         verdict = out.get("verdict")
         error_text = out.get("error")
+        gv = (out.get("doc") or {}).get("grasp_verification")
+        effect = oracle_vision.summarize_effect(gv)
         await trace_event(app, sid, "execute", plan_id=plan_id, status=200 if executed else 502,
                           ok=executed, executed=bool(out.get("executed")),
                           workflow=out.get("workflow") or receipt.get("instance"),
+                          effect=effect,
                           error=None if executed else error_text)
         if verdict:
             await trace_event(app, sid, "oracle", plan_id=plan_id, verdict=verdict,
                               holds=int(out.get("holds") or 0),
                               telemetry=bool((out.get("ledger") or {}).get("telemetry_sha")),
                               source="durable_offline_extract", error=None)
-        return web.json_response({"id": plan_id, **out,
-                                  "workflow_status": out.get("workflow_status")
-                                  or receipt.get("status")},
-                                 status=200 if executed else 502)
+        resp_body = {
+            "id": plan_id,
+            **out,
+            "effect": effect,
+            "workflow_status": out.get("workflow_status") or receipt.get("status"),
+        }
+        if gv is not None:
+            resp_body["grasp_verification"] = gv
+        return web.json_response(resp_body, status=200 if executed else 502)
 
     # File mode / no activity service: the direct gateway path survives for
     # offline development. There is no live grab any more; the pre/post stills
@@ -2117,8 +2160,19 @@ async def handle_execute(request: web.Request) -> web.Response:
     if CAPTURE_ID.match(plan_id):
         prep = await oracle_prepare(app, plan_id)
     status, payload = await planner_call(app, "/execute", body, timeout=360, sid=sid)
+    if prep is not None and status == 200 and payload.get("ok") and payload.get("executed"):
+        gv = await asyncio.to_thread(_verify_execute_effect, app, prep)
+        effect = oracle_vision.summarize_effect(gv)
+        payload = dict(payload)
+        payload["effect"] = effect
+        if gv is not None:
+            payload["grasp_verification"] = gv
+    elif status == 200 and payload.get("ok") and payload.get("executed"):
+        payload = dict(payload)
+        payload.setdefault("effect", oracle_vision.summarize_effect(None))
     await trace_event(app, sid, "execute", plan_id=body.get("id"), status=status,
                       ok=payload.get("ok"), executed=payload.get("executed"),
+                      effect=payload.get("effect"),
                       error=payload.get("error"))
     if prep is not None:
         if status == 200 and payload.get("ok") and payload.get("executed"):
@@ -2126,6 +2180,223 @@ async def handle_execute(request: web.Request) -> web.Response:
             app["oracle_tasks"].add(task)
             task.add_done_callback(app["oracle_tasks"].discard)
     return web.json_response(payload, status=status)
+
+
+def _first_grasp_release_targets(targets):
+    pick = None
+    place = None
+    for idx, tgt in enumerate(targets or [], start=1):
+        act = _resolved_marker_action(tgt, idx)
+        if pick is None:
+            if act == "grasp":
+                pick = tgt
+        elif act == "release":
+            place = tgt
+            break
+    return pick, place
+
+
+def _verify_execute_effect(app, prep):
+    """Best-effort post-park visual grasp/place check for file-mode /execute."""
+    try:
+        import cv2
+        rig = app.get("rig")
+        if rig is None or not app.get("camera"):
+            return None
+        targets = prep.get("targets") or []
+        pick, place = _first_grasp_release_targets(targets)
+        if pick is None or not isinstance(pick.get("point"), list) or len(pick["point"]) < 3:
+            return None
+        pre_path = prep.get("pre_frame_path")
+        if not pre_path:
+            return None
+        pre_raw = cv2.imread(str(pre_path), cv2.IMREAD_COLOR)
+        post_raw = _oracle_grab_frame(app)
+        if pre_raw is None or post_raw is None:
+            return None
+        calib_path = resolve_calibration(app)
+        K, dist, calib_size = calib_mod.load(calib_path)
+        T = np.asarray(rig.T_base_cam, dtype=float)
+        wps = prep.get("waypoints") or []
+        q_park = (np.asarray(wps[0]["q"][:6], dtype=float)
+                  if wps and isinstance(wps[0].get("q"), list) and len(wps[0]["q"]) >= 6
+                  else np.zeros(6, dtype=float))
+        pre_img, turn, pre_scale = oracle_vision.orient_frame(
+            pre_raw, q_park, K, dist, T, calib_size)
+        post_img, _, _ = oracle_vision.orient_frame(
+            post_raw, q_park, K, dist, T, calib_size, hint_turn=turn)
+        K_use = K
+        if calib_size and len(calib_size) >= 2 and (
+            int(pre_img.shape[1]) != int(calib_size[0])
+            or int(pre_img.shape[0]) != int(calib_size[1])
+        ):
+            K_use = calib_mod.scale_K(
+                K, (int(calib_size[0]), int(calib_size[1])),
+                (int(pre_img.shape[1]), int(pre_img.shape[0])))
+        pick_uv = oracle_vision._project_point(pick["point"], K_use, dist, T)
+        if pick_uv is None:
+            return None
+        place_uv = (
+            oracle_vision._project_point(place["point"], K_use, dist, T)
+            if place is not None and isinstance(place.get("point"), list) and len(place["point"]) >= 3
+            else None
+        )
+        gv = oracle_vision.verify_grasp(
+            pre_img, post_img, pick_uv, scale=pre_scale,
+            post_q6=q_park, K=K_use, dist=dist, T_base_cam=T,
+            place_uv=place_uv)
+        gv["source"] = "post_park_live"
+        return gv
+    except Exception as exc:  # noqa: BLE001 - verification never fails /execute
+        logging.warning("live post-park grasp verification failed: %s", exc)
+        return None
+
+
+def _rotate_uv_cw(u, v, width, height, turns):
+    """Map pixel (u, v) through `turns` 90-deg clockwise rotations."""
+    t = int(turns) % 4
+    if t == 1:
+        return height - 1.0 - v, u
+    if t == 2:
+        return width - 1.0 - u, height - 1.0 - v
+    if t == 3:
+        return v, width - 1.0 - u
+    return u, v
+
+
+async def handle_measure_object(request: web.Request) -> web.Response:
+    """Classical sub-pixel object geometry around a rough pixel seed (u, v).
+
+    Accepts optional `frame_b64` (raw JPEG/data-URL from the browser video) or
+    grabs a fresh frame from the configured camera. Reuses the rig's witness
+    background frame and kinematic `arm_mask` so colorless/pale objects work
+    without hardcoded HSV ranges and the arm itself is never measured.
+    """
+    import cv2
+
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+
+    try:
+        u = float(body.get("u"))
+        v = float(body.get("v"))
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="'u' and 'v' must be numeric image pixels") from exc
+    if not (math.isfinite(u) and math.isfinite(v)):
+        raise web.HTTPBadRequest(text="'u' and 'v' must be finite")
+
+    raw_h = body.get("height_m")
+    height_m = float(app.get("hover_m", 0.0)) if raw_h is None else float(raw_h)
+    search_radius_px = int(body.get("search_radius_px") or 120)
+
+    frame = None
+    frame_b64 = body.get("frame_b64")
+    if isinstance(frame_b64, str) and frame_b64.strip():
+        payload_b64 = frame_b64.split(",", 1)[1] if "," in frame_b64 else frame_b64
+        try:
+            raw_bytes = base64.b64decode(payload_b64)
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except Exception as exc:  # noqa: BLE001
+            raise web.HTTPBadRequest(text="invalid frame_b64: %s" % exc) from exc
+    elif app.get("camera"):
+        frame = await asyncio.to_thread(_oracle_grab_frame, app)
+
+    if frame is None:
+        return web.json_response(
+            {"ok": False, "found": False, "error": "no camera frame available to measure"},
+            status=503)
+
+    orig_h, orig_w = int(frame.shape[0]), int(frame.shape[1])
+    raw_turn = body.get("turn")
+    turns = int(raw_turn) % 4 if raw_turn is not None else 0
+
+    # Orient frame to calibration grid if rotated, tracking pixel inverse transform.
+    work_frame = frame
+    su, sv = u, v
+    if turns == 1:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        su, sv = _rotate_uv_cw(u, v, orig_w, orig_h, 1)
+    elif turns == 2:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_180)
+        su, sv = _rotate_uv_cw(u, v, orig_w, orig_h, 2)
+    elif turns == 3:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        su, sv = _rotate_uv_cw(u, v, orig_w, orig_h, 3)
+
+    work_h, work_w = int(work_frame.shape[0]), int(work_frame.shape[1])
+
+    K = dist = T_base_cam = arm_mask_img = bg_img = None
+    rig = app.get("rig")
+    plane_z = float(app.get("plane_z", 0.0))
+    if rig is not None:
+        try:
+            calib_path = resolve_calibration(app)
+            K_raw, dist, calib_size = calib_mod.load(calib_path)
+            K = K_raw
+            if calib_size and len(calib_size) >= 2 and (
+                work_w != int(calib_size[0]) or work_h != int(calib_size[1])
+            ):
+                K = calib_mod.scale_K(
+                    K_raw, (int(calib_size[0]), int(calib_size[1])), (work_w, work_h))
+            T_base_cam = np.asarray(rig.T_base_cam, dtype=float)
+            # Best-effort current arm pose for kinematic arm masking.
+            try:
+                p_status, p_body = await planner_call(app, "/pose", {}, timeout=3, method="GET")
+                if p_status == 200 and isinstance((p_body.get("pose") or {}).get("q"), list):
+                    q_now = p_body["pose"]["q"][:6]
+                    arm_mask_img = witness.arm_mask((work_w, work_h), rig, q_now, K, dist)
+            except Exception:  # noqa: BLE001 - arm mask is best-effort
+                pass
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("measure_object calibration load failed: %s", exc)
+
+    wit = app.get("witness")
+    if wit is not None and getattr(wit, "gray", None) is not None:
+        bg_img = wit.gray
+
+    measured = await asyncio.to_thread(
+        oracle_vision.measure_object,
+        work_frame,
+        (su, sv),
+        background=bg_img,
+        arm_mask=arm_mask_img,
+        K=K,
+        dist=dist,
+        T_base_cam=T_base_cam,
+        plane_z=plane_z,
+        height_m=height_m,
+        search_radius_px=search_radius_px,
+    )
+
+    # Map pixel coordinates back into caller's original frame orientation if rotated.
+    if turns != 0 and measured.get("found"):
+        inv = (4 - turns) % 4
+        for key in ("centroid_uv", "lower_third_uv", "seed_uv"):
+            pt = measured.get(key)
+            if isinstance(pt, list) and len(pt) == 2:
+                ru, rv = _rotate_uv_cw(pt[0], pt[1], work_w, work_h, inv)
+                measured[key] = [round(ru, 1), round(rv, 1)]
+        bb = measured.get("bbox_uv")
+        if isinstance(bb, list) and len(bb) == 4:
+            bx, by, bw, bh = bb
+            corners = [
+                _rotate_uv_cw(bx, by, work_w, work_h, inv),
+                _rotate_uv_cw(bx + bw, by, work_w, work_h, inv),
+                _rotate_uv_cw(bx, by + bh, work_w, work_h, inv),
+                _rotate_uv_cw(bx + bw, by + bh, work_w, work_h, inv),
+            ]
+            xs = [c[0] for c in corners]
+            ys = [c[1] for c in corners]
+            measured["bbox_uv"] = [
+                int(round(min(xs))), int(round(min(ys))),
+                int(round(max(xs) - min(xs))), int(round(max(ys) - min(ys))),
+            ]
+
+    return web.json_response(measured)
 
 
 async def trace_blob(app, data):
@@ -4124,6 +4395,7 @@ def build_app(args) -> web.Application:
     app.router.add_post("/plan", handle_plan)
     app.router.add_post("/sequence", handle_sequence)
     app.router.add_post("/execute", handle_execute)
+    app.router.add_post("/measure_object", handle_measure_object)
     app.router.add_post("/agent", handle_agent)
     app.router.add_post("/trace", handle_trace)
     app.router.add_get("/trace/{sid}/events", handle_trace_read)
