@@ -1572,8 +1572,9 @@ def test_oracle_rules():
              placement_mm=22.1, tip_error_mm=6.1, pixel_error_mm=2.0),
     ]}
     sag_over_kinds = [p["kind"] for p in oracle.attribute(sag_over)["problems"]]
-    check("attribute: sag over-compensation (meas==cmd above ik) flags sag + tip-error",
-          "sag" in sag_over_kinds and "tip-error" in sag_over_kinds, str(sag_over_kinds))
+    check("attribute: sag over-compensation (meas==cmd above ik) flags sag + sag-overcomp",
+          "sag" in sag_over_kinds and "sag-overcomp" in sag_over_kinds
+          and "tip-error" not in sag_over_kinds, str(sag_over_kinds))
     check("attribute: an aborted run is medium confidence",
           oracle.attribute(rows[-1][1])["confidence"] == "medium")
 
@@ -4967,6 +4968,32 @@ def test_sag_map(workdir: Path):
         check("the plan compensator with_tau uses cold-start TAU_SAG_SCALE",
               np.allclose(sweep.sag_compensator(sweep.KP_DEFAULT, "", with_tau=True)(q_in),
                           sweep.aim(q_in, kp, base_scale=sweep.TAU_SAG_SCALE), atol=1e-12))
+        # Issue #16 P0/P2 regressions: legacy pre-tau_ff / mismatched-dynamics
+        # maps must be refused on with_tau=True plans; vertical_entry uses
+        # VERTICAL_SAG_SCALE; park_sag_taper zeroes sag at HOME; sag_holds skips H1.
+        legacy_no_tau = {k: v for k, v in map_doc.items() if k not in ("with_tau", "dynamics_key")}
+        check("legacy sag map (no with_tau/dynamics_key) is refused on with_tau=True",
+              np.all(sweep.sag_correction(q_in, legacy_no_tau, kp_key=sweep.KP_DEFAULT,
+                                          with_tau=True) == 0.0))
+        check("mismatched dynamics_key invalidates the sag map",
+              np.all(sweep.sag_correction(q_in, map_doc, kp_key=sweep.KP_DEFAULT,
+                                          dyn_key="v1:stale") == 0.0))
+        check("with_tau=False map is not applied to with_tau=True plans",
+              np.allclose(sweep.sag_compensator(sweep.KP_DEFAULT, live_dir, with_tau=True)(q_in),
+                          sweep.aim(q_in, kp, base_scale=sweep.TAU_SAG_SCALE), atol=1e-12))
+        check("vertical_entry compensator scales down gravity pre-comp via VERTICAL_SAG_SCALE",
+              np.allclose(sweep.sag_compensator(sweep.KP_DEFAULT, live_dir,
+                                                with_tau=True, vertical_entry=True)(q_in),
+                          sweep.aim(q_in, kp, base_scale=sweep.VERTICAL_SAG_SCALE), atol=1e-12))
+        check("park_sag_taper is 0 at parked HOME and ~1 once unparked at j3=8 deg",
+              sweep.park_sag_taper(sweep.HOME) == 0.0
+              and sweep.park_sag_taper([0.0, 0.0, math.radians(8.0), 0.0, 0.0, 0.0]) > 0.99)
+        park_doc = {"samples": [
+            {"t": k * 0.1, "cmd": [0.0, 0.0, 0.028, 0.0, 0.0, 0.0, 4.9],
+             "meas": [0.0, 0.0, 0.014, 0.0, 0.0, 0.0, 4.9]} for k in range(15)
+        ]}
+        check("sag_holds excludes parked zero holds resting on mechanical stops (H1)",
+              identify.sag_holds([park_doc]) == [])
         check("soft_clamp_sag stays inside limits smoothly without distorting interior",
               abs(float(sweep.soft_clamp_sag([0.5], [0.53], [-1.57], [1.57])[0]) - 0.53) < 1e-12
               and float(sweep.soft_clamp_sag([1.54], [1.573], [-1.57], [1.57])[0]) < 1.57)
@@ -6006,6 +6033,14 @@ def test_oracle_detect(workdir: Path):
           cfound is not None and cfound["detector"] == "green-collar"
           and np.hypot(cfound["uv"][0] - ee_uv[0], cfound["uv"][1] - ee_uv[1]) < 6.0,
           str(cfound))
+    # Issue #16 P2: heavily offset/occluded collar blob (score < 0.40) abstains as None.
+    occ_frame = np.full((480, 640, 3), 200, np.uint8)
+    off_u = int(round(collar_uv[0] + 45))
+    off_v = int(round(collar_uv[1] + 25))
+    if 15 <= off_u < 625 and 15 <= off_v < 465:
+        occ_frame[off_v - 15:off_v + 15, off_u - 15:off_u + 15] = (0, 200, 0)
+        check("oracle detect: low-score occluded green collar abstains instead of 38 mm bias",
+              ov.detect_tip(occ_frame, q, K, dist, T, zero_tip) is None)
     # Landscape frame rotated 90 deg CCW relative to portrait calib K: orient_frame fixes it.
     rot_ccw = cv2.rotate(cframe, cv2.ROTATE_90_COUNTERCLOCKWISE)
     up, turn, sc = ov.orient_frame(rot_ccw, q, K, dist, T, size)
@@ -6037,6 +6072,23 @@ def test_oracle_detect(workdir: Path):
     v_shadow = ov.verify_grasp(pre_g, shadowed, (320, 240))
     check("verify_grasp flags shadowed miss as high-confidence False",
           v_shadow["grasped"] is False and v_shadow["confidence"] == "high", str(v_shadow))
+    # Issue #16 P1 / #14 #2: deformed nudge keeping the same red color inside
+    # the ROI (high hist_corr) and a 5 cm (~75 px) shove must both report
+    # high-confidence False so `_start_grasp_guard` aborts the empty transit.
+    deformed_nudge = table.copy()
+    cv2.ellipse(deformed_nudge, (338, 224), (44, 32), 25, 0, 360, (30, 30, 220), -1)
+    cv2.circle(deformed_nudge, (352, 220), 9, (250, 250, 250), -1)
+    deformed_shadow = np.clip(deformed_nudge.astype(np.float32) * 0.78, 0, 255).astype(np.uint8)
+    v_def_nudge = ov.verify_grasp(pre_g, deformed_shadow, (320, 240))
+    check("verify_grasp catches deformed+shadowed high-fg_hist_corr nudge as high-confidence False",
+          v_def_nudge["grasped"] is False and v_def_nudge["confidence"] == "high",
+          str(v_def_nudge))
+    shoved_75 = table.copy()
+    cv2.circle(shoved_75, (395, 240), 38, (30, 30, 220), -1)
+    cv2.circle(shoved_75, (385, 232), 9, (250, 250, 250), -1)
+    v_shove = ov.verify_grasp(pre_g, shoved_75, (320, 240))
+    check("verify_grasp catches 75 px shove as high-confidence False",
+          v_shove["grasped"] is False and v_shove["confidence"] == "high", str(v_shove))
     # Arm-skeleton occlusion guard: when post_q6 places the wrist/forearm over
     # pick_uv, abstain as arm_occludes_pick_zone instead of false-positive True.
     v_occ = ov.verify_grasp(pre_g, table, ee_uv, post_q6=q, K=K, dist=dist, T_base_cam=T)
@@ -6276,8 +6328,24 @@ def test_via_chain(workdir: Path):
             np.array([0.5, 0.5, 0.5, 0.0, 0.0, 0.0]),
             np.array([0.1, 0.5, 0.5, 0.0, 0.0, 0.0])]
     travel = traj.chain_travel(back)
-    check("chain travel budgets the filleted path (corner cut included)",
-          abs(travel - 0.85) < 1e-9, "travel %.6f rad" % travel)
+    expected_back_travel = 0.9 - 0.90625 * traj.CORNER_RADIUS_RAD
+    check("chain travel budgets the C2 quintic filleted path (corner cut included)",
+          abs(travel - expected_back_travel) < 1e-6, "travel %.6f rad" % travel)
+    # Issue #16 P1: auto-via lift-to-transit corner (cos ~ 0.34, previously 270 rad/s^3)
+    # splits into C2 rest-to-rest sub-chains and stays strictly < 100 rad/s^3 at 50 Hz.
+    t1_knots = [
+        np.array([0.19, 1.35, 0.70, 0.55, 0.0, 0.0]),
+        np.array([0.19, 0.95, 0.80, 0.05, 0.0, 0.0]),
+        np.array([-0.04, 0.72, 0.45, -0.05, 0.0, 0.0]),
+    ]
+    t1_subs = traj.split_chain_knots(t1_knots)
+    t1_qs = [t1_knots[0]]
+    for sub in t1_subs:
+        t1_qs.extend(traj.chain_series(sub, sweep.seconds_for_travel(traj.chain_travel(sub)), 50.0))
+    t1_arr = np.asarray(t1_qs)
+    t1_jerk = float(np.max(np.linalg.norm(np.diff(t1_arr, n=3, axis=0) * (50.0 ** 3), axis=1)))
+    check("split_chain_knots + C2 quintic fillet keeps auto-via corner jerk < 100 rad/s3",
+          len(t1_subs) == 2 and t1_jerk < 100.0, "subs=%d max_jerk=%.1f rad/s3" % (len(t1_subs), t1_jerk))
     dup = traj.chain_series([q0, q0, q2], 1.0, 30.0)
     check("duplicate knots collapse without breaking the chain",
           np.allclose(dup[-1], q2, atol=1e-12))

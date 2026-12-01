@@ -2942,6 +2942,14 @@ struct LogSample {
     t: f64,
     cmd: Vec<f64>,
     meas: Vec<f64>,
+    /// Hardware-decoded per-motor velocity (rad/s) from CAN status frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vel: Option<Vec<f64>>,
+    /// Per-motor CAN status RX timestamp (seconds since playback start `t0`),
+    /// allowing downstream smoothness metrics to separate mechanical impacts
+    /// from ~6 ms single-core CAN read phase jitter (Issue #16 P2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rx_t: Option<Vec<f64>>,
 }
 
 #[derive(Serialize)]
@@ -3309,7 +3317,7 @@ fn play_with_stop<T: Transport>(
         let mut held = arm.start.clone();
         let mut held_velocity = vec![0.0_f64; arm.ids.len()];
         let mut rx_seq = vec![0u64; arm.ids.len()];
-        let mut rx_at = vec![Instant::now(); arm.ids.len()];
+        let mut rx_at = vec![t0; arm.ids.len()];
         let eff_fb_timeout_s = if args.feedback_timeout > 0.0 {
             Some(args.feedback_timeout.max(3.0 * arm.period.as_secs_f64()))
         } else {
@@ -3541,10 +3549,20 @@ fn play_with_stop<T: Transport>(
             wd_last_ms.store(t0.elapsed().as_millis() as u64, Ordering::Release);
 
             if logging {
+                let rx_t: Vec<f64> = rx_at
+                    .iter()
+                    .map(|at| {
+                        let secs = at.saturating_duration_since(t0).as_secs_f64();
+                        (secs * 100_000.0).round() / 100_000.0
+                    })
+                    .collect();
+                let vel: Vec<f64> = held_velocity.iter().map(|&v| round4(v)).collect();
                 logged.push(LogSample {
                     t: round4(elapsed),
                     cmd: targets.clone(),
                     meas: held.clone(),
+                    vel: Some(vel),
+                    rx_t: Some(rx_t),
                 });
             }
 
@@ -5032,7 +5050,13 @@ mod tests {
         )
         .unwrap();
         let args = Args::default();
-        let samples = vec![LogSample { t: 0.0, cmd: vec![0.0], meas: vec![0.0] }];
+        let samples = vec![LogSample {
+            t: 0.0,
+            cmd: vec![0.0],
+            meas: vec![0.0],
+            vel: None,
+            rx_t: None,
+        }];
         let notes = LogNotes {
             abort: Some(LogAbort { t: 0.1, reason: "motor 1 is not following".into() }),
             gripper_stall: Some(LogGripperStall { t: 0.1, commanded: 0.5, measured: 0.1 }),
@@ -6069,7 +6093,13 @@ mod tests {
     fn log_write_gate_needs_samples_or_a_note() {
         let notes = LogNotes::default();
         assert!(!log_has_evidence(&[], &notes), "nothing to record");
-        let sample = LogSample { t: 0.0, cmd: vec![0.0], meas: vec![0.0] };
+        let sample = LogSample {
+            t: 0.0,
+            cmd: vec![0.0],
+            meas: vec![0.0],
+            vel: None,
+            rx_t: None,
+        };
         assert!(log_has_evidence(&[sample], &notes), "samples are evidence");
         let mut aborted = LogNotes::default();
         aborted.abort = Some(LogAbort { t: 0.0, reason: "fault frame".into() });
@@ -6764,5 +6794,58 @@ mod tests {
         telemetry.handle(fault_frame);
         let fault = telemetry.fault().expect("status fault bits must latch fault");
         assert!(fault.contains("overcurrent"), "{fault}");
+    }
+
+    #[test]
+    fn playback_logs_per_motor_rx_timestamps_and_velocity() {
+        let trajectory = parse_trajectory(
+            Path::new("mini_trajectory.json"),
+            include_str!("../testdata/mini_trajectory.json"),
+        )
+        .unwrap();
+        let mock = MockBus::new(&[(1, 0.0), (2, 0.1)]);
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 3.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.tx_pace_us = 0;
+        args.log = Some(PathBuf::from("memory.json"));
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &trajectory, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(logged.len(), trajectory.raw.waypoints.len());
+        for sample in &logged {
+            let rx_t = sample.rx_t.as_ref().expect("rx_t logged per sample");
+            let vel = sample.vel.as_ref().expect("vel logged per sample");
+            assert_eq!(rx_t.len(), trajectory.ids.len());
+            assert_eq!(vel.len(), trajectory.ids.len());
+            assert!(rx_t.iter().all(|v| v.is_finite() && *v >= 0.0));
+        }
+        // Monotonic non-decreasing rx_t per motor across ticks.
+        for pair in logged.windows(2) {
+            let a = pair[0].rx_t.as_ref().unwrap();
+            let b = pair[1].rx_t.as_ref().unwrap();
+            for j in 0..a.len() {
+                assert!(b[j] + 1e-6 >= a[j], "rx_t regressed on motor {j}: {} -> {}", a[j], b[j]);
+            }
+        }
+        // Backward-compatibility: None fields are omitted from JSON.
+        let legacy = LogSample {
+            t: 0.0,
+            cmd: vec![0.0],
+            meas: vec![0.0],
+            vel: None,
+            rx_t: None,
+        };
+        let encoded = serde_json::to_string(&legacy).unwrap();
+        assert!(!encoded.contains("rx_t") && !encoded.contains("vel"), "{encoded}");
     }
 }

@@ -342,6 +342,8 @@ CREATE TABLE IF NOT EXISTS learning.sag_map (
   rig_fingerprint text NOT NULL REFERENCES world.shared_rig(rig_fingerprint),
   kp_key          text NOT NULL,
   zeros_key       text NOT NULL,
+  with_tau        boolean NOT NULL DEFAULT false,
+  dynamics_key    text NOT NULL DEFAULT 'legacy',
   per_motor       jsonb NOT NULL,
   samples         integer NOT NULL,
   rms_mrad        double precision,
@@ -350,8 +352,11 @@ CREATE TABLE IF NOT EXISTS learning.sag_map (
   status          learning.map_status NOT NULL DEFAULT 'active',
   created_at      timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE learning.sag_map
+  ADD COLUMN IF NOT EXISTS with_tau boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS dynamics_key text NOT NULL DEFAULT 'legacy';
 CREATE UNIQUE INDEX IF NOT EXISTS sag_map_active_idx
-  ON learning.sag_map(arm_id, rig_fingerprint, kp_key, zeros_key)
+  ON learning.sag_map(arm_id, rig_fingerprint, kp_key, zeros_key, with_tau, dynamics_key)
   WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS learning.accuracy_cell (

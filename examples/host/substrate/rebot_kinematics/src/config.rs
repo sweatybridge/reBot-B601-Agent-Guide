@@ -20,6 +20,7 @@ pub(crate) struct Config {
     pub default_min_z: f64,
     pub sag_limit_rad: f64,
     pub tau_sag_scale: f64,
+    pub vertical_sag_scale: f64,
     pub limit_tol: f64,
     pub max_joint_step: f64,
     pub ramp_s: f64,
@@ -71,6 +72,24 @@ impl Config {
     /// Full jaw stroke in mm (the close_width_mm gate).
     pub fn gripper_max_width_mm(&self) -> f64 {
         (self.motor7_open - self.motor7_closed) / self.gripper_rad_per_mm
+    }
+
+    /// Canonical dynamics provenance key matching Python `rebot_ik.dynamics_key()`.
+    pub fn dynamics_key(&self) -> String {
+        let mass_sum: f64 = self.link_inertials.iter().map(|(_, m, _)| *m).sum();
+        let ts = self
+            .tau_scale
+            .iter()
+            .map(|v| format!("{v:.4}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let jd = self
+            .joint_direction
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("v2:g={:.4}:m={:.4}:ts={ts}:dir={jd}", self.gravity, mass_sum)
     }
 
     /// Parse and domain-validate a REQUIRED config doc. Every field must be
@@ -248,6 +267,7 @@ impl Config {
                 "default_min_z",
                 "sag_limit_rad",
                 "tau_sag_scale",
+                "vertical_sag_scale",
                 "limit_tol",
                 "max_joint_step",
                 "ramp_s",
@@ -336,6 +356,10 @@ impl Config {
             default_min_z: mf("default_min_z"),
             sag_limit_rad: nonneg(mf("sag_limit_rad"), "motion.sag_limit_rad"),
             tau_sag_scale: nonneg(mf("tau_sag_scale"), "motion.tau_sag_scale"),
+            vertical_sag_scale: motion
+                .get("vertical_sag_scale")
+                .map(|v| nonneg(f(v, "motion.vertical_sag_scale"), "motion.vertical_sag_scale"))
+                .unwrap_or(0.20),
             limit_tol: nonneg(mf("limit_tol"), "motion.limit_tol"),
             max_joint_step: pos(mf("max_joint_step"), "motion.max_joint_step"),
             ramp_s: nonneg(mf("ramp_s"), "motion.ramp_s"),

@@ -477,6 +477,16 @@ BEGIN
       problems := problems || jsonb_build_array(jsonb_build_object(
         'kind','reach-model','layer','reach',
         'detail','tip error grows near the reach boundary with IK refusals in the tape: reach model / --max-reach'));
+    ELSIF NOT EXISTS (
+       SELECT 1 FROM jsonb_array_elements(tip_bad) p
+       WHERE NOT _oracle_is_planned_target_hold(p)
+          OR p->'tip_error_mm' IS NULL
+          OR jsonb_typeof(p->'tip_error_mm') = 'null'
+          OR (p->>'tip_error_mm')::float8 > TIP_ERROR_MM) THEN
+      problems := problems || jsonb_build_array(jsonb_build_object(
+        'kind','sag-overcomp','layer','sag-model',
+        'detail', format('%s hold(s) with placement error > %s mm while servo tracked command within %s mm: sag model / bias',
+          jsonb_array_length(tip_bad), TIP_ERROR_MM, TIP_ERROR_MM)));
     ELSE
       problems := problems || jsonb_build_array(jsonb_build_object(
         'kind','tip-error','layer','arm-motor',
@@ -862,16 +872,22 @@ END $$ LANGUAGE plpgsql;
 -- Item 3: sag_fit_and_save — aggregate holds directly from PG telemetry blobs,
 -- run Rust rebot_fit_sag_map, and persist learning.sag_map in 1 SQL call.
 -- ---------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS sag_fit_and_save(text, text, text, text, int);
 CREATE OR REPLACE FUNCTION sag_fit_and_save(
   p_arm_id text, p_rig_fingerprint text, p_kp_spec text DEFAULT '50,2:150,3:150',
-  p_zeros_key text DEFAULT 'none', p_min_holds int DEFAULT NULL
+  p_zeros_key text DEFAULT 'none', p_min_holds int DEFAULT NULL,
+  p_with_tau boolean DEFAULT true
 ) RETURNS jsonb AS $$
 DECLARE
   urdf_text text;
   cfg jsonb;
+  dyn_key text;
+  base_scale float8;
   holds jsonb := '[]'::jsonb;
   rec record;
   tel jsonb;
+  plan_json jsonb;
+  plan_has_tau boolean;
   samples jsonb;
   wps jsonb;
   w jsonb;
@@ -895,11 +911,15 @@ BEGIN
   IF cfg IS NULL THEN
     RAISE EXCEPTION 'no arm config seeded (world.arm_config) for arm %', p_arm_id;
   END IF;
+  dyn_key := rebot_dynamics_key(cfg);
+  base_scale := CASE WHEN p_with_tau THEN COALESCE((cfg->'motion'->>'tau_sag_scale')::float8, 0.45) ELSE 1.0 END;
 
   FOR rec IN
-    SELECT b.bytes, t.kp_key
+    SELECT b.bytes, t.kp_key, pb.bytes AS plan_bytes
       FROM evidence.telemetry t
       JOIN evidence.blob b ON b.sha256 = t.blob_sha
+      LEFT JOIN evidence.plan p ON p.plan_id = t.plan_id
+      LEFT JOIN evidence.blob pb ON pb.sha256 = p.blob_sha
      WHERE t.arm_id = p_arm_id
      ORDER BY t.created_at
   LOOP
@@ -908,6 +928,20 @@ BEGIN
     EXCEPTION WHEN OTHERS THEN
       CONTINUE;
     END;
+    -- Match MIT gravity feedforward regime: only fit holds whose plan
+    -- matches `p_with_tau` (prevents mixing /move and /plan telemetry).
+    plan_has_tau := false;
+    IF rec.plan_bytes IS NOT NULL THEN
+      BEGIN
+        plan_json := convert_from(rec.plan_bytes, 'UTF8')::jsonb;
+        plan_has_tau := (jsonb_typeof(plan_json->'waypoints'->0->'tau') = 'array');
+      EXCEPTION WHEN OTHERS THEN
+        plan_has_tau := false;
+      END;
+    END IF;
+    IF plan_has_tau IS DISTINCT FROM p_with_tau THEN
+      CONTINUE;
+    END IF;
     samples := CASE WHEN jsonb_typeof(tel->'samples') = 'array' THEN tel->'samples' ELSE '[]'::jsonb END;
     IF jsonb_array_length(samples) < 2 THEN CONTINUE; END IF;
     kp_str := p_kp_spec;
@@ -931,13 +965,15 @@ BEGIN
         INTO n_in, q_cmd, q_meas
         FROM jsonb_array_elements(samples) s
        WHERE (s->>'t')::float8 BETWEEN t0 - 1e-6 AND t1 + 1e-6;
-      IF n_in > 0 AND q_cmd[1] IS NOT NULL AND q_meas[1] IS NOT NULL THEN
+      -- Skip parked holds resting on the mechanical J2/J3 fold stops (1-indexed: q_cmd[2]=J2, q_cmd[3]=J3).
+      IF n_in > 0 AND q_cmd[1] IS NOT NULL AND q_meas[1] IS NOT NULL
+         AND NOT (q_cmd[2] < 0.05 AND q_cmd[3] < 0.12) THEN
         sag_model := rebot_sag_rad(urdf_text, q_cmd, kp_str, cfg);
         tau := rebot_gravity_torques(urdf_text, q_cmd, cfg);
         tip := rebot_fk_tip(urdf_text, q_cmd);
         res_r := ARRAY[0,0,0,0,0,0];
         FOR j IN 1..6 LOOP
-          res_r[j] := (q_cmd[j] - q_meas[j]) - sag_model[j];
+          res_r[j] := (q_cmd[j] - q_meas[j]) - base_scale * sag_model[j];
         END LOOP;
         holds := holds || jsonb_build_array(jsonb_build_object(
           'q', to_jsonb(q_cmd), 'tau', to_jsonb(tau), 'r', to_jsonb(res_r), 'tip', to_jsonb(tip)));
@@ -946,20 +982,22 @@ BEGIN
   END LOOP;
 
   fit := rebot_fit_sag_map(urdf_text, holds, p_kp_spec, p_rig_fingerprint, p_zeros_key,
-                           cfg->'learning', p_min_holds);
+                           cfg->'learning', p_min_holds, p_with_tau, dyn_key);
   IF COALESCE((fit->>'ok')::boolean, false) AND jsonb_typeof(fit->'map') = 'object' THEN
     smap := fit->'map';
     INSERT INTO world.arm(arm_id, name, urdf_fingerprint, zeros_key, kp_key)
       VALUES (p_arm_id, p_arm_id, 'unknown', 'none', 'default') ON CONFLICT DO NOTHING;
     INSERT INTO learning.sag_map(arm_id, rig_fingerprint, kp_key, zeros_key,
+                                 with_tau, dynamics_key,
                                  per_motor, samples, rms_mrad, validated_mm, envelope, status)
     VALUES (p_arm_id, p_rig_fingerprint, COALESCE(smap->>'kp_key', p_kp_spec),
             COALESCE(smap->>'zeros_key', p_zeros_key),
+            p_with_tau, dyn_key,
             COALESCE(smap->'per_motor', '{}'::jsonb),
             COALESCE((smap->>'samples')::int, 0),
             (smap->>'rms_mrad')::float8, (smap->>'validated_mm')::float8,
             COALESCE(smap->'envelope', '{}'::jsonb), 'active')
-    ON CONFLICT (arm_id, rig_fingerprint, kp_key, zeros_key) WHERE status = 'active'
+    ON CONFLICT (arm_id, rig_fingerprint, kp_key, zeros_key, with_tau, dynamics_key) WHERE status = 'active'
     DO UPDATE SET
       per_motor    = EXCLUDED.per_motor,
       samples      = EXCLUDED.samples,
@@ -1007,23 +1045,29 @@ BEGIN
    ORDER BY fitted DESC NULLS LAST LIMIT 1;
 
   snap := jsonb_build_object('rig_fingerprint', coalesce(rig_fp, ''), 'zeros_key', 'none', 'sag_map', null);
-  -- Gravity sag is an arm/motor property (independent of camera rig refits):
-  -- prefer the active map matching rig_fp + kp_spec if present, else the most
-  -- recent active map for this arm so camera refits never drop learned sag.
+  -- Gravity sag is an arm/motor property (independent of camera rig refits),
+  -- keyed by active dynamics provenance (`rebot_dynamics_key(cfg)`) and
+  -- `with_tau` (Issue #16 P0) so legacy pre-tau_ff maps never double-comp.
   SELECT jsonb_build_object('rig_fingerprint', rig_fingerprint, 'kp_key', kp_key,
-                            'zeros_key', zeros_key, 'per_motor', per_motor, 'envelope', envelope)
+                            'zeros_key', zeros_key, 'with_tau', with_tau,
+                            'dynamics_key', dynamics_key,
+                            'per_motor', per_motor, 'envelope', envelope)
     INTO sag
     FROM learning.sag_map
    WHERE arm_id = p_arm_id AND status = 'active'
+     AND dynamics_key = rebot_dynamics_key(cfg)
      AND (p_kp_spec IS NULL OR kp_key = p_kp_spec)
-   ORDER BY (rig_fingerprint = coalesce(rig_fp, '')) DESC, created_at DESC LIMIT 1;
+   ORDER BY with_tau DESC, (rig_fingerprint = coalesce(rig_fp, '')) DESC, created_at DESC LIMIT 1;
   IF sag IS NULL AND p_kp_spec IS NOT NULL THEN
     SELECT jsonb_build_object('rig_fingerprint', rig_fingerprint, 'kp_key', kp_key,
-                              'zeros_key', zeros_key, 'per_motor', per_motor, 'envelope', envelope)
+                              'zeros_key', zeros_key, 'with_tau', with_tau,
+                              'dynamics_key', dynamics_key,
+                              'per_motor', per_motor, 'envelope', envelope)
       INTO sag
       FROM learning.sag_map
      WHERE arm_id = p_arm_id AND status = 'active'
-     ORDER BY (rig_fingerprint = coalesce(rig_fp, '')) DESC, created_at DESC LIMIT 1;
+       AND dynamics_key = rebot_dynamics_key(cfg)
+     ORDER BY with_tau DESC, (rig_fingerprint = coalesce(rig_fp, '')) DESC, created_at DESC LIMIT 1;
   END IF;
   IF sag IS NOT NULL THEN
     snap := jsonb_build_object('rig_fingerprint', coalesce(rig_fp, ''), 'zeros_key', sag->>'zeros_key', 'sag_map', sag);

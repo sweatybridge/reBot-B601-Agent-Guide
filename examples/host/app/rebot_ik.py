@@ -111,12 +111,25 @@ GRIPPER = {"motor7_open": 4.90, "motor7_closed": -0.015, "rad_per_mm": 0.0412}
 # are coerced to ints at the use sites.
 MOTION = {
     "default_min_z": 0.04, "sag_limit_rad": 0.15, "tau_sag_scale": 0.45,
+    "vertical_sag_scale": 0.20,
     "limit_tol": 0.002, "max_joint_step": 0.5,
     "ramp_s": 0.25, "min_cruise_speed": 0.25, "min_seconds": 0.3, "max_seconds": 25.0,
     "peak_speed": 0.5, "gripper_peak_speed": 3.0,
     "default_hz": 50.0, "corner_radius_rad": 0.05,
     "chain_line_samples": 40.0, "chain_fillet_samples": 16.0,
 }
+
+
+def dynamics_key(gravity=None, link_inertials=None, tau_scale=None, joint_direction=None):
+    """Canonical dynamics provenance key: invalidates sag maps on URDF/scale/sign change."""
+    g = float(GRAVITY if gravity is None else gravity)
+    inert = LINK_INERTIALS if link_inertials is None else link_inertials
+    mass_sum = sum(float(row[1]) for row in inert)
+    ts = TAU_SCALE if tau_scale is None else tau_scale
+    jd = JOINT_DIRECTION if joint_direction is None else joint_direction
+    ts_str = ",".join("%.4f" % float(v) for v in ts)
+    jd_str = ",".join("%d" % int(v) for v in jd)
+    return "v2:g=%.4f:m=%.4f:ts=%s:dir=%s" % (g, mass_sum, ts_str, jd_str)
 
 # Hand-eye fit sanity gates (extrinsics.MIN_POSES/MAX_CAMERA_M/MAX_TIP_M alias this;
 # matches calib.rs and the world.arm_config calibration group bit-for-bit).
@@ -569,7 +582,7 @@ def apply_config(cfg):
     if "gripper" in cfg:
         GRIPPER = {k: float(v) for k, v in cfg["gripper"].items()}
     if "motion" in cfg:
-        MOTION = {k: float(v) for k, v in cfg["motion"].items()}
+        MOTION = {**MOTION, **{k: float(v) for k, v in cfg["motion"].items()}}
     if "calibration" in cfg:
         CALIBRATION = {"min_poses": int(cfg["calibration"]["min_poses"]),
                        "max_camera_m": float(cfg["calibration"]["max_camera_m"]),
@@ -607,7 +620,8 @@ def apply_config(cfg):
         ("sweep", {"DEFAULT_MIN_Z": "default_min_z", "PEAK_SPEED": "peak_speed",
                    "MIN_CRUISE_SPEED": "min_cruise_speed", "MIN_SECONDS": "min_seconds",
                    "MAX_SECONDS": "max_seconds", "GRIPPER_PEAK_SPEED": "gripper_peak_speed",
-                   "SAG_LIMIT_RAD": "sag_limit_rad", "TAU_SAG_SCALE": "tau_sag_scale"}),
+                   "SAG_LIMIT_RAD": "sag_limit_rad", "TAU_SAG_SCALE": "tau_sag_scale",
+                   "VERTICAL_SAG_SCALE": "vertical_sag_scale"}),
     ):
         mod = sys.modules.get(name)
         if mod is not None:

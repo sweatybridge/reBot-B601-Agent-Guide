@@ -188,23 +188,31 @@ def _gravity_with_data(model, dyn_data, q_motor_arm, idx_q, idx_v):
     return s * alpha * g_arm
 
 
-def compensate_waypoints(waypoints, options, model, n_arm, lower, upper, dyn_data=None):
+def compensate_waypoints(waypoints, options, model, n_arm, lower, upper, dyn_data=None,
+                         vertical_entry=False):
     """The emission pass: command the sag offset on every waypoint (§7.3b).
 
     The controller has no integral term, so a loaded joint rests below its
     command; with gravity torque feedforward `tau` active, cold-start position
-    compensation uses `TAU_SAG_SCALE` and blends smoothly into any learned
-    residual map. Additive sag is C2-soft-clamped inside joint limits so
-    approaching a limit never introduces a velocity corner / jerk spike.
+    compensation uses `TAU_SAG_SCALE` (or `VERTICAL_SAG_SCALE` on gravity-
+    assisted vertical descents) plus any residual map fitted under the same
+    `with_tau` and `dynamics_key`. Additive sag is C2-tapered to zero at the
+    mechanical park fold (`park_sag_taper`) and C2-soft-clamped inside joint
+    limits so neither parked holds nor joint-limit exits introduce errors or
+    jerk spikes.
     """
-    compensate = sweep.sag_compensator(options.kp_spec, options.calib_dir, with_tau=True)
+    compensate = sweep.sag_compensator(options.kp_spec, options.calib_dir,
+                                       with_tau=True, vertical_entry=vertical_entry)
     if dyn_data is None:
         dyn_data = model.createData()
     idx_q, idx_v = _arm_joint_indices(model)
     out = []
     for wp in waypoints:
         raw_q = np.asarray(wp["q"][:n_arm], dtype=float)
-        cmd = sweep.soft_clamp_sag(raw_q, compensate(raw_q), lower[:n_arm], upper[:n_arm])
+        aimed = compensate(raw_q)
+        park_w = sweep.park_sag_taper(raw_q)
+        tapered = raw_q + (aimed - raw_q) * park_w
+        cmd = sweep.soft_clamp_sag(raw_q, tapered, lower[:n_arm], upper[:n_arm])
         tau_arm = _gravity_with_data(model, dyn_data, cmd, idx_q, idx_v)
         out.append(traj.waypoint(wp["t"], list(cmd) + [float(wp["q"][n_arm])],
                                  [float(v) for v in tau_arm] + [0.0]))
@@ -841,7 +849,8 @@ def plan(dump, target, options: Options, log: Callable[[str], None] = print):
                                      grip_text, options.lift * 1000,
                                      "" if options.no_return else ", return and open"))
     waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper,
-                                     dyn_data=dyn_data)
+                                     dyn_data=dyn_data,
+                                     vertical_entry=(report_entry == "vertical"))
     payload = traj.build(
         waypoints, options.hz,
         [[float(lo), float(hi)] for lo, hi in zip(lower, upper)] + [[-0.1, 5.0]],
@@ -1101,34 +1110,15 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         return pad_q_for_model(model, np.array(waypoints[-1]["q"][:n_arm], dtype=float), n_arm)
 
     def chain_leg(knots, into_marker, gripper):
-        """Pass through the knots using filleted continuous chains across gentle
-        bends, splitting to a smooth C2 rest-to-rest ramp at sharp V-corners
-        (dot(u_in, u_out) < 0.25, i.e., turn > ~75.5 deg) so a tight 0.05 rad
-        fillet never blasts a 6-axis reversal through 40 ms. Every sub-chain
-        still runs the capsule gate on its filleted curve."""
-        unique = [np.asarray(knots[0], dtype=float)]
-        for knot in knots[1:]:
-            knot = np.asarray(knot, dtype=float)
-            if float(np.max(np.abs(knot - unique[-1]))) > 1e-6:
-                unique.append(knot)
-        if len(unique) < 2:
+        """Pass through the knots using C2 quintic-filleted continuous chains
+        across gentle bends, splitting to a smooth C2 rest-to-rest ramp at
+        corners where cruising through the fillet would exceed the jerk budget
+        (Issue #16 P1). Every sub-chain still runs the capsule gate on its
+        filleted curve."""
+        sub_chains = traj.split_chain_knots(knots)
+        if not sub_chains:
             return pad_q_for_model(model, np.array(waypoints[-1]["q"][:n_arm], dtype=float),
                                    n_arm)
-        sub_chains = []
-        current = [unique[0]]
-        for idx_k in range(1, len(unique) - 1):
-            v_in = unique[idx_k] - unique[idx_k - 1]
-            v_out = unique[idx_k + 1] - unique[idx_k]
-            n_in = float(np.linalg.norm(v_in))
-            n_out = float(np.linalg.norm(v_out))
-            current.append(unique[idx_k])
-            if n_in > 1e-12 and n_out > 1e-12:
-                cos_turn = float(np.dot(v_in, v_out) / (n_in * n_out))
-                if cos_turn < 0.25:
-                    sub_chains.append(current)
-                    current = [unique[idx_k]]
-        current.append(unique[-1])
-        sub_chains.append(current)
 
         count = 0
         for sub in sub_chains:
@@ -1406,7 +1396,8 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     if total_vias:
         provenance["via_corner_radius_rad"] = traj.CORNER_RADIUS_RAD
     waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper,
-                                     dyn_data=dyn_data)
+                                     dyn_data=dyn_data,
+                                     vertical_entry=vertical_entry)
     payload = traj.build(
         waypoints, options.hz,
         [[float(lo), float(hi)] for lo, hi in zip(lower, upper)] + [[-0.1, 5.0]],

@@ -18,6 +18,9 @@ import rebot_ik
 # (`TOOL_XYZ = [0, 0, 0.16621]`), with its visible green centroid centered near
 # ~48% of the segment (~80 mm from j6, ~86 mm behind the black fingertips).
 _COLLAR_CENTER_FRAC = 0.48
+# Minimum detection confidence (1 - err/collar_gate) to report a green-collar
+# tip; partially occluded blobs (score 0.27-0.36 in Issue #16) abstain as None.
+_COLLAR_MIN_SCORE = 0.40
 
 
 def _project_point(p3, K, dist, T_base_cam):
@@ -150,15 +153,21 @@ def _detect_tip_collar(frame, q6, K, dist, T_base_cam, scale=1.0):
     if int(mask.sum()) // 255 < auto_calibrate.MIN_GREEN_PX * area_scale:
         return None
 
-    # Upstream link segments (j2-j3, j3-j4) for link-decal exclusion.
+    # Upstream link segments (j2-j3, j3-j4, j4-j5) for link-decal exclusion.
+    # Including j4-j5 prevents the green wrist housing behind j6 from merging
+    # into the collar blob in top-down x+ poses (Issue #14 #4 / #16 P2).
     upstream = []
-    for a, b in ((joints_uv[1], joints_uv[2]), (joints_uv[2], joints_uv[3])):
+    for a, b in (
+        (joints_uv[1], joints_uv[2]),
+        (joints_uv[2], joints_uv[3]),
+        (joints_uv[3], joints_uv[4]),
+    ):
         if a is not None and b is not None:
             upstream.append((a, b))
 
-    perp_gate = max(75.0 * float(scale), 0.35 * L)
-    along_min = -0.15 * L
-    along_max = 1.05 * L
+    perp_gate = max(65.0 * float(scale), 0.32 * L)
+    along_min = 0.10 * L
+    along_max = 0.88 * L
     collar_gate = max(65.0 * float(scale), 0.28 * L)
     collar_core = max(35.0 * float(scale), 0.18 * L)
 
@@ -207,10 +216,12 @@ def _detect_tip_collar(frame, q6, K, dist, T_base_cam, scale=1.0):
     if best is None:
         return None
     err, p_obs_collar, _area = best
+    score = max(0.0, 1.0 - err / collar_gate)
+    if score < _COLLAR_MIN_SCORE:
+        return None
     # Rigid collar-to-fingertip projection: removes the constant green-housing
     # offset while preserving the exact 2D residual (sag, zero bias, camera drift).
     uv_tip = p_obs_collar + (p_ee - p_collar_end)
-    score = max(0.0, 1.0 - err / collar_gate)
     return {"detector": "green-collar", "uv": [float(uv_tip[0]), float(uv_tip[1])], "score": float(score)}
 
 
@@ -279,7 +290,9 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
     h, w = pre_frame.shape[:2]
     cx, cy = float(pick_uv[0]), float(pick_uv[1])
     r = max(20, int(round(float(radius_px) * float(scale))))
-    shift_r = max(12, int(round(55.0 * float(scale))))
+    # ±95 px search window (Issue #14 #2 / #16 P1): tolerates a 2-5 cm nudge
+    # without misclassifying a shoved plush as a successful grasp departure.
+    shift_r = max(16, int(round(95.0 * float(scale))))
     x0, x1 = max(0, int(round(cx)) - r), min(w, int(round(cx)) + r)
     y0, y1 = max(0, int(round(cy)) - r), min(h, int(round(cy)) + r)
     if (x1 - x0) < 20 or (y1 - y0) < 20:
@@ -349,14 +362,36 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
         de = np.sqrt(np.sum(diff * diff, axis=1))
         m_de = float(np.mean(de))
         chg = float(np.mean(de > 22.0))
-        h1 = cv2.calcHist([cv2.cvtColor(tpl, cv2.COLOR_BGR2HSV)], [0, 1], None, [18, 16], [0, 180, 0, 256])
-        h2 = cv2.calcHist([cv2.cvtColor(best_patch, cv2.COLOR_BGR2HSV)], [0, 1], None, [18, 16], [0, 180, 0, 256])
+        tpl_hsv = cv2.cvtColor(tpl, cv2.COLOR_BGR2HSV)
+        bp_hsv = cv2.cvtColor(best_patch, cv2.COLOR_BGR2HSV)
+        h1 = cv2.calcHist([tpl_hsv], [0, 1], None, [18, 16], [0, 180, 0, 256])
+        h2 = cv2.calcHist([bp_hsv], [0, 1], None, [18, 16], [0, 180, 0, 256])
         cv2.normalize(h1, h1)
         cv2.normalize(h2, h2)
         hc = float(cv2.compareHist(h1, h2, cv2.HISTCMP_CORREL))
+        # Chromatic foreground histogram (S >= 40, excluding green arm pixels):
+        # prevents a large uniform neutral table background from masking the
+        # disappearance of a colored object while keeping nudged/deformed
+        # colored objects (like Task 1's red plush) near ~0.98.
+        fg_mask1 = ((tpl_hsv[:, :, 1] >= 40) & valid).astype(np.uint8) * 255
+        fg_mask2 = ((bp_hsv[:, :, 1] >= 40) & valid).astype(np.uint8) * 255
+        fg_frac1 = float(np.mean(fg_mask1 > 0))
+        fg_frac2 = float(np.mean(fg_mask2 > 0))
+        if fg_frac1 >= 0.05:
+            if fg_frac2 < 0.015:
+                fg_hc = 0.0
+            else:
+                fh1 = cv2.calcHist([tpl_hsv], [0, 1], fg_mask1, [18, 16], [0, 180, 0, 256])
+                fh2 = cv2.calcHist([bp_hsv], [0, 1], fg_mask2, [18, 16], [0, 180, 0, 256])
+                cv2.normalize(fh1, fh1)
+                cv2.normalize(fh2, fh2)
+                fg_hc = float(cv2.compareHist(fh1, fh2, cv2.HISTCMP_CORREL))
+        else:
+            fg_hc = None
         return {
             "occluded": False, "valid_frac": vfrac,
             "tm_max": tm_m, "mean_de": m_de, "changed_frac": chg, "hist_corr": hc,
+            "fg_hist_corr": fg_hc,
         }
 
     pick_m = _patch_metrics(cx, cy)
@@ -373,17 +408,25 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
     mean_de = pick_m["mean_de"]
     changed_frac = pick_m["changed_frac"]
     hist_corr = pick_m["hist_corr"]
+    fg_hist_corr = pick_m.get("fg_hist_corr")
     valid_frac = pick_m["valid_frac"]
 
-    grasped = bool(tm_max < 0.72 and changed_frac >= 0.20 and mean_de >= 18.0)
-    # Shadow-tolerant high-confidence miss bar: overhead arm shadows during
-    # live post-retract checks raise Lab `changed_frac` to 0.19-0.36 while
-    # gain-invariant `tm_max` (>= 0.75) and HSV `hist_corr` (>= 0.72) still
-    # confirm the target object never left the pick zone.
-    if (grasped and tm_max < 0.62 and changed_frac >= 0.25) or (
+    # Effective histogram correlation uses the chromatic foreground channel
+    # when the pre-pick object is colored (so a uniform neutral table never
+    # hides object removal), while a 2-5 cm nudge keeps both full and chromatic
+    # histograms >= 0.90 (Issue #16 Task 1: hist_corr = 0.989).
+    eff_hist_corr = fg_hist_corr if fg_hist_corr is not None else hist_corr
+    hist_departed = (eff_hist_corr < 0.85) or (tm_max < 0.45 and eff_hist_corr < 0.92)
+    grasped = bool(tm_max < 0.72 and changed_frac >= 0.20 and mean_de >= 18.0 and hist_departed)
+    # Shadow- and nudge-tolerant high-confidence miss bar: overhead arm shadows
+    # or small nudges raise Lab `changed_frac` to 0.19-0.36 while gain-invariant
+    # `tm_max` (>= 0.75) or HSV `eff_hist_corr` (>= 0.90) confirms the target
+    # object never left the pick zone.
+    if (grasped and tm_max < 0.62 and changed_frac >= 0.25 and eff_hist_corr < 0.80) or (
         (not grasped) and (
             (tm_max >= 0.80 and changed_frac <= 0.18)
-            or (tm_max >= 0.75 and hist_corr >= 0.72)
+            or (tm_max >= 0.75 and eff_hist_corr >= 0.72)
+            or (eff_hist_corr >= 0.90)
         )
     ):
         confidence = "high"
@@ -400,6 +443,8 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
         "valid_frac": round(valid_frac, 3),
         "pick_uv": [round(cx, 1), round(cy, 1)],
     }
+    if fg_hist_corr is not None:
+        out["fg_hist_corr"] = round(fg_hist_corr, 4)
 
     # Place-zone arrival check (Issue #12): when `place_uv` is provided on a
     # clear post-park frame and the object left `pick_uv`, confirm something

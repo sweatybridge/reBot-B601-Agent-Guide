@@ -583,14 +583,16 @@ class SubstrateStore:
         with self.conn() as c:
             c.execute(
                 "INSERT INTO learning.sag_map(arm_id, rig_fingerprint, kp_key, zeros_key, "
-                "per_motor, samples, rms_mrad, validated_mm, envelope, status) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'active') "
-                "ON CONFLICT (arm_id, rig_fingerprint, kp_key, zeros_key) WHERE status = 'active' "
+                "with_tau, dynamics_key, per_motor, samples, rms_mrad, validated_mm, envelope, status) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'active') "
+                "ON CONFLICT (arm_id, rig_fingerprint, kp_key, zeros_key, with_tau, dynamics_key) WHERE status = 'active' "
                 "DO UPDATE SET per_motor=EXCLUDED.per_motor, samples=EXCLUDED.samples, "
                 "rms_mrad=EXCLUDED.rms_mrad, validated_mm=EXCLUDED.validated_mm, "
                 "envelope=EXCLUDED.envelope, created_at=now()",
                 (arm_id, map_doc.get("rig_fingerprint", ""), map_doc.get("kp_key", "default"),
-                 map_doc.get("zeros_key", "none"), json.dumps(map_doc.get("per_motor", {})),
+                 map_doc.get("zeros_key", "none"), bool(map_doc.get("with_tau", False)),
+                 str(map_doc.get("dynamics_key") or "legacy"),
+                 json.dumps(map_doc.get("per_motor", {})),
                  map_doc.get("samples", 0), map_doc.get("rms_mrad"), map_doc.get("validated_mm"),
                  json.dumps(map_doc.get("envelope", {}))),
             )
@@ -660,7 +662,7 @@ class SubstrateStore:
     def read_sag_map_doc(self, arm_id: str, rig_fingerprint: str | None = None):
         with self.conn() as c:
             row = c.execute(
-                "SELECT rig_fingerprint, kp_key, zeros_key, per_motor, samples, "
+                "SELECT rig_fingerprint, kp_key, zeros_key, with_tau, dynamics_key, per_motor, samples, "
                 "rms_mrad, validated_mm, envelope FROM learning.sag_map "
                 "WHERE arm_id=%s AND status='active' "
                 "ORDER BY (rig_fingerprint = COALESCE(%s, '')) DESC, created_at DESC LIMIT 1",
@@ -668,7 +670,8 @@ class SubstrateStore:
         if row is None:
             return None
         return {"rig_fingerprint": row["rig_fingerprint"], "kp_key": row["kp_key"],
-                "zeros_key": row["zeros_key"], "per_motor": row["per_motor"],
+                "zeros_key": row["zeros_key"], "with_tau": bool(row["with_tau"]),
+                "dynamics_key": row["dynamics_key"], "per_motor": row["per_motor"],
                 "samples": row["samples"], "rms_mrad": row["rms_mrad"],
                 "validated_mm": row["validated_mm"], "envelope": row["envelope"]}
 

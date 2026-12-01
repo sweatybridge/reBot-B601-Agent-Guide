@@ -346,6 +346,20 @@ def attribute(oracle_doc):
             problems.append(_problem("reach-model", "reach",
                                      "tip error grows near the reach boundary with IK "
                                      "refusals in the tape: reach model / --max-reach"))
+        elif all(
+            _is_planned_target_hold(hold)
+            and hold.get("tip_error_mm") is not None
+            and float(hold["tip_error_mm"]) <= TIP_ERROR_MM
+            for hold in tip_bad
+        ):
+            # Servo tracked q_cmd tightly (`tip_error_mm <= TIP_ERROR_MM`) while
+            # net placement missed `q_ik` (`placement_mm > TIP_ERROR_MM`): sag
+            # pre-compensation over- or mis-compensated rather than a motor fault
+            # (Issue #14 #5 / #16 P0).
+            problems.append(_problem("sag-overcomp", "sag-model",
+                                     "%d hold(s) with placement error > %.0f mm while "
+                                     "servo tracked command within %.0f mm: sag model / bias"
+                                     % (len(tip_bad), TIP_ERROR_MM, TIP_ERROR_MM)))
         else:
             problems.append(_problem("tip-error", "arm-motor",
                                      "%d hold(s) with tip error > %.0f mm"

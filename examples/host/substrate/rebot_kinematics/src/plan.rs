@@ -263,32 +263,53 @@ fn chain_path(poses: &[[f64; 6]], radius: f64, cfg: &Config) -> (Vec<[f64; 6]>, 
         if r > 1e-9 && span_in > 1e-12 && span_out > 1e-12 {
             let mut u_in = [0.0; 6];
             let mut u_out = [0.0; 6];
-            let mut a = [0.0; 6];
-            let mut b = [0.0; 6];
+            let mut p0 = [0.0; 6];
+            let mut p1 = [0.0; 6];
+            let mut p2 = [0.0; 6];
+            let mut p3 = [0.0; 6];
+            let mut p4 = [0.0; 6];
+            let mut p5 = [0.0; 6];
             for j in 0..6 {
                 u_in[j] = (knot[j] - poses[index - 1][j]) / span_in;
                 u_out[j] = (poses[index + 1][j] - knot[j]) / span_out;
-                a[j] = knot[j] - u_in[j] * r;
-                b[j] = knot[j] + u_out[j] * r;
+                p0[j] = knot[j] - u_in[j] * r;
+                p1[j] = knot[j] - u_in[j] * (0.65 * r);
+                p2[j] = knot[j] - u_in[j] * (0.30 * r);
+                p3[j] = knot[j] + u_out[j] * (0.30 * r);
+                p4[j] = knot[j] + u_out[j] * (0.65 * r);
+                p5[j] = knot[j] + u_out[j] * r;
             }
             for step in 1..=line_samples {
                 let f = step as f64 / line_samples as f64;
                 let mut s = [0.0; 6];
                 for j in 0..6 {
-                    s[j] = cursor[j] + (a[j] - cursor[j]) * f;
+                    s[j] = cursor[j] + (p0[j] - cursor[j]) * f;
                 }
                 samples.push(s);
             }
             for step in 1..=fillet_samples {
                 let t = step as f64 / fillet_samples as f64;
-                let omt = 1.0 - t;
+                let o = 1.0 - t;
+                let o2 = o * o;
+                let o3 = o2 * o;
+                let o4 = o3 * o;
+                let o5 = o4 * o;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let t4 = t3 * t;
+                let t5 = t4 * t;
                 let mut s = [0.0; 6];
                 for j in 0..6 {
-                    s[j] = omt * omt * a[j] + 2.0 * t * omt * knot[j] + t * t * b[j];
+                    s[j] = o5 * p0[j]
+                        + 5.0 * o4 * t * p1[j]
+                        + 10.0 * o3 * t2 * p2[j]
+                        + 10.0 * o2 * t3 * p3[j]
+                        + 5.0 * o * t4 * p4[j]
+                        + t5 * p5[j];
                 }
                 samples.push(s);
             }
-            cursor = b;
+            cursor = p5;
         } else {
             for step in 1..=line_samples {
                 let f = step as f64 / line_samples as f64;
@@ -494,6 +515,21 @@ fn smoothstep_taper(value: f64, lo: f64, hi: f64, taper: f64) -> f64 {
 }
 
 const SOFT_CLAMP_MARGIN_RAD: f64 = 0.12;
+const PARK_J2_LO_RAD: f64 = 0.02;
+const PARK_J2_HI_RAD: f64 = 0.10;
+const PARK_J3_LO_RAD: f64 = 0.05;
+const PARK_J3_HI_RAD: f64 = 0.14;
+
+/// C2 quintic smootherstep from 0 at the mechanical park fold to 1 once unparked.
+fn park_sag_taper(q: &[f64]) -> f64 {
+    if q.len() < 3 {
+        return 1.0;
+    }
+    let u2 = ((q[1] - PARK_J2_LO_RAD) / (PARK_J2_HI_RAD - PARK_J2_LO_RAD)).clamp(0.0, 1.0);
+    let u3 = ((q[2] - PARK_J3_LO_RAD) / (PARK_J3_HI_RAD - PARK_J3_LO_RAD)).clamp(0.0, 1.0);
+    let u = u2.max(u3);
+    u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+}
 
 fn soft_clamp_sag(q: &[f64], cmd: &[f64; 6], limits: &[[f64; 2]; 6]) -> [f64; 6] {
     let mut out = [0.0; 6];
@@ -533,6 +569,7 @@ fn sag_correction_weights(
     snap: &Value,
     kp_key: &str,
     cfg: &Config,
+    with_tau: bool,
 ) -> ([f64; 6], [f64; 6]) {
     let mut extra = [0.0; 6];
     let mut weights = [0.0; 6];
@@ -554,6 +591,29 @@ fn sag_correction_weights(
         .unwrap_or("none")
         != zk
     {
+        return (extra, weights);
+    }
+    // Key on MIT gravity feedforward (`with_tau`) and dynamics provenance
+    // (`dynamics_key`, Issue #16 P0) so pre-tau_ff / legacy-URDF maps never
+    // double-compensate active trajectories.
+    match map.get("with_tau").and_then(|v| v.as_bool()) {
+        None => {
+            if with_tau {
+                return (extra, weights);
+            }
+        }
+        Some(mt) => {
+            if mt != with_tau {
+                return (extra, weights);
+            }
+        }
+    }
+    let expected_dyn = cfg.dynamics_key();
+    let map_dyn = map
+        .get("dynamics_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if map_dyn != expected_dyn {
         return (extra, weights);
     }
     let env = map.get("envelope").cloned().unwrap_or(json!({}));
@@ -604,7 +664,7 @@ fn sag_correction_weights(
 }
 
 fn sag_correction(q: &[f64], tau: &[f64], snap: &Value, kp_key: &str, cfg: &Config) -> [f64; 6] {
-    sag_correction_weights(q, tau, snap, kp_key, cfg).0
+    sag_correction_weights(q, tau, snap, kp_key, cfg, false).0
 }
 
 fn unpark_pose_impl(q: &[f64; 6], cfg: &Config) -> [f64; 6] {
@@ -1504,9 +1564,10 @@ impl<'a> Planner<'a> {
         if unique.len() < 2 {
             return self.last_q6();
         }
-        // Split at sharp interior V-corners (cos < 0.25, turn > ~75.5 deg) so
-        // the arm decelerates smoothly to rest via C2 quintic S-ramps instead
-        // of forcing a 6-axis velocity reversal through a 0.05 rad fillet.
+        // Split at interior corners where cruising through the fillet would
+        // exceed the jerk budget (turn > ~31.8 deg / cos < 0.85, or tight
+        // clamped radius < 0.04 rad with cos < 0.96, Issue #16 P1) so the arm
+        // decelerates smoothly via C2 quintic S-ramps instead of spiking jerk.
         let mut sub_chains: Vec<Vec<[f64; 6]>> = Vec::new();
         let mut current: Vec<[f64; 6]> = vec![unique[0]];
         for idx_k in 1..unique.len() - 1 {
@@ -1523,9 +1584,18 @@ impl<'a> Planner<'a> {
             let n_in = n_in2.sqrt();
             let n_out = n_out2.sqrt();
             current.push(unique[idx_k]);
-            if n_in > 1e-12 && n_out > 1e-12 && (dot / (n_in * n_out)) < 0.25 {
-                sub_chains.push(current);
-                current = vec![unique[idx_k]];
+            if n_in > 1e-12 && n_out > 1e-12 {
+                let cos_turn = dot / (n_in * n_out);
+                let r_eff = self
+                    .ctx
+                    .cfg
+                    .corner_radius_rad
+                    .min(n_in / 2.0)
+                    .min(n_out / 2.0);
+                if cos_turn < 0.85 || (r_eff < 0.04 && cos_turn < 0.96) {
+                    sub_chains.push(current);
+                    current = vec![unique[idx_k]];
+                }
             }
         }
         current.push(*unique.last().unwrap());
@@ -1556,21 +1626,15 @@ fn aim_with_ctx(
     kp: &[f64; 6],
     extra: &[f64; 6],
     base_scale: f64,
-    blend_weights: Option<&[f64; 6]>,
+    _blend_weights: Option<&[f64; 6]>,
 ) -> [f64; 6] {
     let sag_at = |q: &[f64]| -> [f64; 6] {
         let tau = ctx.gravity(q);
         let g = gravity_sag(&tau, kp, &ctx.cfg);
         let mut t = [0.0; 6];
         for j in 0..6 {
-            let eff_scale = match blend_weights {
-                Some(ws) => {
-                    let w = ws[j].clamp(0.0, 1.0);
-                    (1.0 - w) * base_scale + w
-                }
-                None => base_scale,
-            };
-            t[j] = (eff_scale * g[j] + extra[j]).clamp(-ctx.cfg.sag_limit_rad, ctx.cfg.sag_limit_rad);
+            t[j] = (base_scale * g[j] + extra[j])
+                .clamp(-ctx.cfg.sag_limit_rad, ctx.cfg.sag_limit_rad);
         }
         t
     };
@@ -1594,14 +1658,34 @@ fn compensate(
     snap: &Value,
     kp_spec: &str,
     kp: &[f64; 6],
+    vertical_entry: bool,
 ) -> Vec<Wp> {
+    let base_scale = if vertical_entry {
+        ctx.cfg.vertical_sag_scale
+    } else {
+        ctx.cfg.tau_sag_scale
+    };
+    let extra_scale = if vertical_entry {
+        ctx.cfg.vertical_sag_scale / ctx.cfg.tau_sag_scale.max(1e-6)
+    } else {
+        1.0
+    };
     let mut out = Vec::with_capacity(waypoints.len());
     for wp in waypoints {
         let q6 = &wp.q[..6];
         let tau = ctx.gravity(q6);
-        let (extra, weights) = sag_correction_weights(q6, &tau, snap, kp_spec, &ctx.cfg);
-        let cmd = aim_with_ctx(ctx, q6, kp, &extra, ctx.cfg.tau_sag_scale, Some(&weights));
-        let clamped = soft_clamp_sag(q6, &cmd, &ctx.cfg.limits);
+        let (raw_extra, _weights) = sag_correction_weights(q6, &tau, snap, kp_spec, &ctx.cfg, true);
+        let mut extra = [0.0; 6];
+        for j in 0..6 {
+            extra[j] = raw_extra[j] * extra_scale;
+        }
+        let aimed = aim_with_ctx(ctx, q6, kp, &extra, base_scale, None);
+        let park_w = park_sag_taper(q6);
+        let mut tapered = [0.0; 6];
+        for j in 0..6 {
+            tapered[j] = q6[j] + (aimed[j] - q6[j]) * park_w;
+        }
+        let clamped = soft_clamp_sag(q6, &tapered, &ctx.cfg.limits);
         let mut q = [0.0; 7];
         q[..6].copy_from_slice(&clamped);
         q[6] = wp.q[6];
@@ -1859,7 +1943,14 @@ fn rebot_plan(
         panic!("rebot_plan currently implements the hover branch (the gateway tap path)");
     };
 
-    let compensated = compensate(&ctx, &pl.waypoints, &snap, &kp_spec, &kp);
+    let compensated = compensate(
+        &ctx,
+        &pl.waypoints,
+        &snap,
+        &kp_spec,
+        &kp,
+        report_entry == "vertical",
+    );
     let steps = if is_tip {
         format!(
             "tap target: move tip to [{:.3} {:.3} {:.3}]{}",
@@ -2377,7 +2468,14 @@ fn rebot_plan_sequence(
         pl.joint_leg(&q_last, &d, seconds_for(&q_last, &q_start, &cfg), gripper);
     }
 
-    let compensated = compensate(&ctx, &pl.waypoints, &snap, &kp_spec, &kp);
+    let compensated = compensate(
+        &ctx,
+        &pl.waypoints,
+        &snap,
+        &kp_spec,
+        &kp,
+        vertical_entry,
+    );
     let close_text = match close_width_mm {
         None => format!("close to {odd_close:.2} rad"),
         Some(w) => format!("close to {w:.1} mm"),

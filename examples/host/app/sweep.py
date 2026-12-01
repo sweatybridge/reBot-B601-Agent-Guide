@@ -326,6 +326,7 @@ HOLD_SECONDS = 1.5
 KP_DEFAULT = "50,2:150,3:150"
 SAG_LIMIT_RAD = rebot_ik.MOTION["sag_limit_rad"]
 TAU_SAG_SCALE = rebot_ik.MOTION["tau_sag_scale"]
+VERTICAL_SAG_SCALE = rebot_ik.MOTION["vertical_sag_scale"]
 
 # The tool is a gripper: its tip is a few centimetres from the flange. A fit that
 # puts it hundreds of millimetres away has locked onto something else -- a shadow,
@@ -419,6 +420,36 @@ def gravity_sag(q, kp, limit=None):
 
 
 SOFT_CLAMP_MARGIN_RAD = 0.12
+PARK_J2_LO_RAD, PARK_J2_HI_RAD = 0.02, 0.10
+PARK_J3_LO_RAD, PARK_J3_HI_RAD = 0.05, 0.14
+
+
+def park_sag_taper(q) -> float:
+    """C2 quintic smootherstep from 0 at the mechanical park fold to 1 once unparked.
+
+    At rest (`q ≈ 0`), the arm rests on its mechanical J2/J3 fold stops rather
+    than cantilevered under full gravity; tapering additive sag to 0 at park
+    eliminates the persistent 8.35 mm parked-zero J3 tip error without adding
+    any jerk step during unpark.
+    """
+    q = np.asarray(q, dtype=float).reshape(-1)
+    if len(q) < 3:
+        return 1.0
+    u2 = max(0.0, min(1.0, (float(q[1]) - PARK_J2_LO_RAD) / (PARK_J2_HI_RAD - PARK_J2_LO_RAD)))
+    u3 = max(0.0, min(1.0, (float(q[2]) - PARK_J3_LO_RAD) / (PARK_J3_HI_RAD - PARK_J3_LO_RAD)))
+    u = max(u2, u3)
+    return float(u * u * u * (10.0 - 15.0 * u + 6.0 * u * u))
+
+
+def is_parked_hold(q) -> bool:
+    """True when `q` is resting near the mechanical J2/J3 zero fold stops."""
+    q = np.asarray(q, dtype=float).reshape(-1)
+    return len(q) >= 3 and float(q[1]) < 0.05 and float(q[2]) < 0.12
+
+
+def dynamics_key() -> str:
+    """Active dynamics provenance key (URDF inertials, gravity, tau_scale, joint_direction)."""
+    return rebot_ik.dynamics_key()
 
 
 def soft_clamp_sag(q, cmd, lower, upper):
@@ -462,9 +493,11 @@ def aim(q, kp, iterations=3, extra_sag=None, base_scale=1.0, blend_weights=None)
     This arm settles as `held = command - sag`, where `sag = tau_g / kp` when
     no torque feedforward is active (`/move`, `base_scale = 1.0`). When MIT
     gravity torque feedforward `tau_ff` IS active (`/plan`, `base_scale =
-    TAU_SAG_SCALE`), cold-start compensation scales the model sag to avoid
-    double-compensating gravity while smoothly blending into the learned
-    residual map (`tau_g/kp + extra_sag`) across `blend_weights`.
+    TAU_SAG_SCALE`, or `VERTICAL_SAG_SCALE` on gravity-assisted vertical
+    descents), position pre-compensation uses `base_scale * model_sag + extra`
+    where `extra` is the learned residual fitted against the same `with_tau`
+    and `dynamics_key` (never blending `base_scale` back up to 1.0, which
+    double-compensated gravity on top of MIT `tau_ff` in Issue #16).
 
     The *total* compensation stays clipped by SAG_LIMIT_RAD, so a bad or stale
     map can never command a large excursion.
@@ -473,18 +506,12 @@ def aim(q, kp, iterations=3, extra_sag=None, base_scale=1.0, blend_weights=None)
     extra = (np.zeros(6) if extra_sag is None else
              np.clip(np.asarray(extra_sag, dtype=float).reshape(6),
                      -SAG_LIMIT_RAD, SAG_LIMIT_RAD))
-    weights = None if blend_weights is None else np.clip(
-        np.asarray(blend_weights, dtype=float).reshape(6), 0.0, 1.0)
     scale = float(base_scale)
+    _ = blend_weights  # kept for signature backward compatibility
 
     def _offset(pose):
         model_sag = gravity_sag(pose, kp)
-        if weights is None:
-            raw = scale * model_sag + extra
-        else:
-            # extra already carries per-joint weight w_j * (a_j * tau_j + b_j):
-            # blend model term from scale*model_sag (w=0) to 1.0*model_sag (w=1).
-            raw = ((1.0 - weights) * scale + weights) * model_sag + extra
+        raw = scale * model_sag + extra
         return np.clip(raw, -SAG_LIMIT_RAD, SAG_LIMIT_RAD)
 
     command = target + _offset(target)
@@ -514,18 +541,33 @@ def sag_map_path(calib_dir, rig_fingerprint):
     return Path(calib_dir) / ("sag-%s.json" % rig_fingerprint)
 
 
-def _sag_map_matches(map_doc, kp_key, zeros_key="none") -> bool:
+def _sag_map_matches(map_doc, kp_key, zeros_key="none", with_tau=False,
+                     dyn_key=None) -> bool:
     if not isinstance(map_doc, dict):
         return False
     if not kp_keys_match(map_doc.get("kp_key"), kp_key):
         return False
     if str(map_doc.get("zeros_key", "none")) != str(zeros_key):
         return False
+    # Key on MIT gravity feedforward (`with_tau`) and dynamics provenance
+    # (`dynamics_key`, Issue #16 P0) so pre-tau_ff / legacy-URDF maps never
+    # double-compensate active trajectories.
+    map_tau = map_doc.get("with_tau")
+    if map_tau is None:
+        if bool(with_tau):
+            return False
+    elif bool(map_tau) != bool(with_tau):
+        return False
+    expected_dyn = dynamics_key() if dyn_key is None else str(dyn_key)
+    map_dyn = map_doc.get("dynamics_key")
+    if expected_dyn and map_dyn != expected_dyn:
+        return False
     return True
 
 
-def load_sag_map(calib_dir, rig_fingerprint, kp_key, zeros_key="none"):
-    """Load the sag map for this arm's kp and zeros (camera-rig independent)."""
+def load_sag_map(calib_dir, rig_fingerprint, kp_key, zeros_key="none",
+                 with_tau=False, dyn_key=None):
+    """Load the sag map for this arm's kp, zeros, with_tau, and dynamics_key."""
     calib_dir = Path(calib_dir)
     candidates = [sag_map_path(calib_dir, rig_fingerprint), calib_dir / "sag-arm.json"]
     if calib_dir.is_dir():
@@ -542,7 +584,8 @@ def load_sag_map(calib_dir, rig_fingerprint, kp_key, zeros_key="none"):
             map_doc = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             continue
-        if _sag_map_matches(map_doc, kp_key, zeros_key=zeros_key):
+        if _sag_map_matches(map_doc, kp_key, zeros_key=zeros_key,
+                            with_tau=with_tau, dyn_key=dyn_key):
             return map_doc
     return None
 
@@ -565,14 +608,15 @@ def _smoothstep_taper(value: float, lo: float, hi: float, taper: float) -> float
     return 1.0 - (3.0 * u * u - 2.0 * u * u * u)
 
 
-def sag_correction_weights(q, sag_map, kp_key=None, rig_fingerprint=None, zeros_key="none"):
+def sag_correction_weights(q, sag_map, kp_key=None, rig_fingerprint=None,
+                           zeros_key="none", with_tau=False, dyn_key=None):
     """Per-joint learned residual and C1 envelope weights `(extra, weights)`.
 
     Gravity sag is an arm/motor property (independent of camera `rig_fingerprint`),
-    keyed by canonical `kp` and `zeros_key`. Each joint is gated independently on
-    its own torque envelope `[tau_min[j], tau_max[j]]` (or angle envelope on
-    legacy maps), so changing J4 from horizontal to top-down never zeroes the
-    learned corrections on J2/J3.
+    keyed by canonical `kp`, `zeros_key`, `with_tau`, and `dynamics_key`. Each
+    joint is gated independently on its own torque envelope `[tau_min[j],
+    tau_max[j]]` (or angle envelope on legacy maps), so changing J4 from
+    horizontal to top-down never zeroes the learned corrections on J2/J3.
     """
     zeros = np.zeros(6)
     if not sag_map:
@@ -580,6 +624,15 @@ def sag_correction_weights(q, sag_map, kp_key=None, rig_fingerprint=None, zeros_
     if kp_key is not None and not kp_keys_match(sag_map.get("kp_key"), kp_key):
         return zeros, zeros
     if str(sag_map.get("zeros_key", "none")) != str(zeros_key):
+        return zeros, zeros
+    map_tau = sag_map.get("with_tau")
+    if map_tau is None:
+        if bool(with_tau):
+            return zeros, zeros
+    elif bool(map_tau) != bool(with_tau):
+        return zeros, zeros
+    expected_dyn = dynamics_key() if dyn_key is None else str(dyn_key)
+    if expected_dyn and sag_map.get("dynamics_key") != expected_dyn:
         return zeros, zeros
     q = np.asarray(q, dtype=float).reshape(6)
     tau = rebot_ik.gravity_torques(q)
@@ -609,14 +662,17 @@ def sag_correction_weights(q, sag_map, kp_key=None, rig_fingerprint=None, zeros_
     return extra, weights
 
 
-def sag_correction(q, sag_map, kp_key=None, rig_fingerprint=None, zeros_key="none"):
+def sag_correction(q, sag_map, kp_key=None, rig_fingerprint=None,
+                   zeros_key="none", with_tau=False, dyn_key=None):
     """The per-joint additive sag term for aim(), or zeros when untrusted."""
     extra, _weights = sag_correction_weights(
-        q, sag_map, kp_key=kp_key, rig_fingerprint=rig_fingerprint, zeros_key=zeros_key)
+        q, sag_map, kp_key=kp_key, rig_fingerprint=rig_fingerprint,
+        zeros_key=zeros_key, with_tau=with_tau, dyn_key=dyn_key)
     return extra
 
 
-def active_sag_extra(q, kp_spec, calib_dir, rig_name="extrinsics-fixed.json"):
+def active_sag_extra(q, kp_spec, calib_dir, rig_name="extrinsics-fixed.json",
+                     with_tau=False):
     """The learned term for the live /move path: the active rig's keyed map.
 
     The rig file beside the map names the fingerprint and zeros the map was
@@ -631,18 +687,22 @@ def active_sag_extra(q, kp_spec, calib_dir, rig_name="extrinsics-fixed.json"):
     if not fingerprint:
         return np.zeros(6)
     key = zeros_key(rig_doc.get("joint_zeros"))
-    map_doc = load_sag_map(calib_dir, fingerprint, kp_key=kp_spec, zeros_key=key)
+    dyn_k = dynamics_key()
+    map_doc = load_sag_map(calib_dir, fingerprint, kp_key=kp_spec, zeros_key=key,
+                           with_tau=with_tau, dyn_key=dyn_k)
     return sag_correction(q, map_doc, kp_key=kp_spec, rig_fingerprint=fingerprint,
-                          zeros_key=key)
+                          zeros_key=key, with_tau=with_tau, dyn_key=dyn_k)
 
 
-def sag_compensator(kp_spec, calib_dir, rig_name="extrinsics-fixed.json", with_tau=False):
+def sag_compensator(kp_spec, calib_dir, rig_name="extrinsics-fixed.json",
+                    with_tau=False, vertical_entry=False):
     """A per-pose command compensator for a whole plan (§7.3b): model sag plus
-    the learned residual where a keyed map exists.
+    the learned residual where a matching keyed map exists.
 
-    When `with_tau=True` (the trajectory also carries MIT gravity torque
-    feedforward `tau`), cold-start compensation uses `TAU_SAG_SCALE` and blends
-    smoothly into the learned residual map across each joint's envelope weight.
+    When `with_tau=True` (MIT gravity feedforward active), uses `TAU_SAG_SCALE`
+    for horizontal entry or `VERTICAL_SAG_SCALE` for gravity-assisted vertical
+    descents (Issue #16 P0) and only loads a sag map fitted under matching
+    `with_tau` and `dynamics_key`.
     """
     kp = kp_vector(kp_spec)
     rig_doc = {}
@@ -653,16 +713,23 @@ def sag_compensator(kp_spec, calib_dir, rig_name="extrinsics-fixed.json", with_t
             rig_doc = {}
     fingerprint = str(rig_doc.get("fingerprint") or "")
     key = zeros_key(rig_doc.get("joint_zeros"))
-    map_doc = (load_sag_map(calib_dir, fingerprint, kp_key=kp_spec, zeros_key=key)
+    dyn_k = dynamics_key()
+    map_doc = (load_sag_map(calib_dir, fingerprint, kp_key=kp_spec, zeros_key=key,
+                            with_tau=with_tau, dyn_key=dyn_k)
                if calib_dir and fingerprint else None)
-    base_scale = TAU_SAG_SCALE if with_tau else 1.0
+    if with_tau:
+        base_scale = VERTICAL_SAG_SCALE if vertical_entry else TAU_SAG_SCALE
+    else:
+        base_scale = 1.0
+    extra_scale = (VERTICAL_SAG_SCALE / max(TAU_SAG_SCALE, 1e-6)
+                   if (with_tau and vertical_entry) else 1.0)
 
     def compensate(q):
         q = np.asarray(q, dtype=float).reshape(6)
-        extra, weights = sag_correction_weights(
-            q, map_doc, kp_key=kp_spec, rig_fingerprint=fingerprint, zeros_key=key)
-        return aim(q, kp, extra_sag=extra, base_scale=base_scale,
-                   blend_weights=weights if with_tau else None)
+        extra, _weights = sag_correction_weights(
+            q, map_doc, kp_key=kp_spec, rig_fingerprint=fingerprint,
+            zeros_key=key, with_tau=with_tau, dyn_key=dyn_k)
+        return aim(q, kp, extra_sag=extra * extra_scale, base_scale=base_scale)
 
     return compensate
 

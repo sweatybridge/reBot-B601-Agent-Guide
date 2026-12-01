@@ -259,6 +259,12 @@ fn tool_mm_per_rad(arm: &ArmModel, q6: &[f64]) -> [f64; 6] {
     out
 }
 
+/// Canonical dynamics provenance key matching Python `rebot_ik.dynamics_key()`.
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_dynamics_key(config: pgrx::JsonB) -> String {
+    Config::from_json(&config.0).dynamics_key()
+}
+
 /// Fit the per-joint sag residual map from hold samples (`identify.fit_sag_map`).
 #[pg_extern(immutable, parallel_safe)]
 fn rebot_fit_sag_map(
@@ -269,6 +275,8 @@ fn rebot_fit_sag_map(
     zeros_key: &str,
     config: pgrx::JsonB,
     min_holds: default!(Option<i32>, "NULL"),
+    with_tau: default!(bool, "false"),
+    dynamics_key: default!(Option<&str>, "NULL"),
 ) -> pgrx::JsonB {
     use serde_json::json;
     let cfg = config
@@ -395,10 +403,12 @@ fn rebot_fit_sag_map(
         "rms_mrad": (test_rms * 1000.0).round_ties_even() / 1000.0,
         "train_rms_mrad": (train_rms * 1000.0).round_ties_even() / 1000.0,
         "map": {
-            "version": 1,
+            "version": 2,
             "kp_key": kp_key,
             "rig_fingerprint": rig_fingerprint,
             "zeros_key": zeros_key,
+            "with_tau": with_tau,
+            "dynamics_key": dynamics_key.unwrap_or(""),
             "per_motor": per_motor,
             "samples": hs.len(),
             "rms_mrad": (test_rms * 1000.0).round_ties_even() / 1000.0,

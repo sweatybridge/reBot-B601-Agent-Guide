@@ -290,10 +290,11 @@ def _chain_path(poses, radius=None):
     """Dense samples + cumulative arc of the filleted knot path.
 
     Straight portions are sampled at the capsule gate's own density and
-    interpolated exactly; each interior knot gets a tangent quadratic fillet
-    whose radius is clamped to half the shorter adjacent segment so fillets
-    never overlap. A degenerate corner (zero radius or a zero-length segment)
-    keeps the sharp knot.
+    interpolated exactly; each interior knot gets a C2-continuous symmetric
+    quintic Bezier fillet (zero curvature at both joins `a` and `b`, max knot
+    deviation <= 0.453 * r < 0.5 * r) whose radius is clamped to half the
+    shorter adjacent segment so fillets never overlap. A degenerate corner
+    (zero radius or a zero-length segment) keeps the sharp knot.
     """
     radius = CORNER_RADIUS_RAD if radius is None else radius
     points = _chain_knots(poses)
@@ -307,16 +308,26 @@ def _chain_path(poses, radius=None):
         if r > 1e-9 and span_in > 1e-12 and span_out > 1e-12:
             u_in = (knot - points[index - 1]) / span_in
             u_out = (points[index + 1] - knot) / span_out
-            a = knot - u_in * r
-            b = knot + u_out * r
+            p0 = knot - u_in * r
+            p1 = knot - u_in * (0.65 * r)
+            p2 = knot - u_in * (0.30 * r)
+            p3 = knot + u_out * (0.30 * r)
+            p4 = knot + u_out * (0.65 * r)
+            p5 = knot + u_out * r
             for step in range(1, CHAIN_LINE_SAMPLES + 1):
-                samples.append(cursor + (a - cursor) * (step / CHAIN_LINE_SAMPLES))
+                samples.append(cursor + (p0 - cursor) * (step / CHAIN_LINE_SAMPLES))
             for step in range(1, CHAIN_FILLET_SAMPLES + 1):
                 t = step / CHAIN_FILLET_SAMPLES
-                samples.append((1.0 - t) ** 2 * a
-                               + 2.0 * t * (1.0 - t) * knot
-                               + t ** 2 * b)
-            cursor = b
+                o = 1.0 - t
+                samples.append(
+                    (o ** 5) * p0
+                    + 5.0 * (o ** 4) * t * p1
+                    + 10.0 * (o ** 3) * (t ** 2) * p2
+                    + 10.0 * (o ** 2) * (t ** 3) * p3
+                    + 5.0 * o * (t ** 4) * p4
+                    + (t ** 5) * p5
+                )
+            cursor = p5
         else:
             for step in range(1, CHAIN_LINE_SAMPLES + 1):
                 samples.append(cursor + (knot - cursor) * (step / CHAIN_LINE_SAMPLES))
@@ -326,6 +337,41 @@ def _chain_path(poses, radius=None):
     samples = np.asarray(samples)
     arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(samples, axis=0), axis=1))])
     return samples, arc
+
+
+def split_chain_knots(knots, radius=None):
+    """Split a knot list into continuous C2-filleted sub-chains.
+
+    Deduplicates adjacent identical knots, then splits at any interior corner
+    where cruising through the fillet would exceed the jerk budget (turn >
+    ~31.8 deg / cos < 0.85, or tight clamped radius < 0.04 rad with cos < 0.96,
+    Issue #16 P1) so the arm decelerates smoothly via C2 quintic S-ramps.
+    """
+    radius = CORNER_RADIUS_RAD if radius is None else float(radius)
+    unique = [np.asarray(knots[0], dtype=float)]
+    for knot in knots[1:]:
+        knot = np.asarray(knot, dtype=float)
+        if float(np.max(np.abs(knot - unique[-1]))) > 1e-6:
+            unique.append(knot)
+    if len(unique) < 2:
+        return []
+    sub_chains = []
+    current = [unique[0]]
+    for idx_k in range(1, len(unique) - 1):
+        v_in = unique[idx_k] - unique[idx_k - 1]
+        v_out = unique[idx_k + 1] - unique[idx_k]
+        n_in = float(np.linalg.norm(v_in))
+        n_out = float(np.linalg.norm(v_out))
+        current.append(unique[idx_k])
+        if n_in > 1e-12 and n_out > 1e-12:
+            cos_turn = float(np.dot(v_in, v_out) / (n_in * n_out))
+            r_eff = min(radius, n_in / 2.0, n_out / 2.0)
+            if cos_turn < 0.85 or (r_eff < 0.04 and cos_turn < 0.96):
+                sub_chains.append(current)
+                current = [unique[idx_k]]
+    current.append(unique[-1])
+    sub_chains.append(current)
+    return sub_chains
 
 
 def chain_samples(poses, radius=None):

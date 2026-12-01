@@ -544,15 +544,17 @@ def refit_session(eye, calibration, marker, calib_dir, plane_z=0.0, mount="fixed
 # §7.3b Sag / gain residual map: learned from telemetry, no extra motion
 # --------------------------------------------------------------------------- #
 
-def sag_holds(telemetry_docs, kp=None):
+def sag_holds(telemetry_docs, kp=None, with_tau=False):
     """Per-hold residual samples from execution telemetry.
 
     Each doc is either a raw telemetry log or an oracle doc carrying one. Per
     hold window: sag_meas = cmd - meas, and the residual is what the gravity
-    model (sweep.gravity_sag = tau_g/kp) did NOT explain. The feature is the raw
-    gravity torque, so the affine correction is in rad per Nm.
+    model (`base_scale * sweep.gravity_sag`) did NOT explain. Parked zero holds
+    resting on the mechanical J2/J3 fold stops (`sweep.is_parked_hold`) are
+    excluded so mechanical stop contact never biases the learned sag model.
     """
     default_kp = sweep.kp_vector() if kp is None else np.asarray(kp, dtype=float).reshape(6)
+    base_scale = sweep.TAU_SAG_SCALE if with_tau else 1.0
     holds = []
     for doc in telemetry_docs or []:
         telemetry = doc.get("telemetry") if isinstance(doc.get("telemetry"), dict) else doc
@@ -573,9 +575,11 @@ def sag_holds(telemetry_docs, kp=None):
             if not inside:
                 continue
             q_cmd = np.mean([s["cmd"] for s in inside], axis=0)[:6]
+            if sweep.is_parked_hold(q_cmd):
+                continue
             q_meas = np.mean([s["meas"] for s in inside], axis=0)[:6]
             sag_meas = q_cmd - q_meas
-            residual = sag_meas - sweep.gravity_sag(q_cmd, gains)
+            residual = sag_meas - base_scale * sweep.gravity_sag(q_cmd, gains)
             tip = rebot_ik.forward(q_cmd)[:3, 3]
             holds.append({"q": q_cmd, "tau": rebot_ik.gravity_torques(q_cmd),
                           "r": residual, "tip": tip})
@@ -622,7 +626,8 @@ def _tool_mm_per_rad(q):
     return np.asarray(out)
 
 
-def fit_sag_map(holds, kp_key, rig_fingerprint, zeros_key="none", min_holds=None):
+def fit_sag_map(holds, kp_key, rig_fingerprint, zeros_key="none", min_holds=None,
+                with_tau=False, dynamics_key=None):
     """Fit the per-joint affine residual map, with a hold-out validation gate.
 
     Refuses below `min_holds`, refuses holds that do not span the workspace,
@@ -685,10 +690,12 @@ def fit_sag_map(holds, kp_key, rig_fingerprint, zeros_key="none", min_holds=None
         "rms_mrad": round(test_rms, 3),
         "train_rms_mrad": round(train_rms, 3),
         "map": {
-            "version": 1,
+            "version": 2,
             "kp_key": str(kp_key),
             "rig_fingerprint": str(rig_fingerprint),
             "zeros_key": str(zeros_key),
+            "with_tau": bool(with_tau),
+            "dynamics_key": str(sweep.dynamics_key() if dynamics_key is None else dynamics_key),
             "per_motor": per_motor,
             "samples": len(holds),
             "rms_mrad": round(test_rms, 3),
