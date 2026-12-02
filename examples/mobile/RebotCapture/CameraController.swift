@@ -24,6 +24,7 @@ final class CameraController: NSObject, ObservableObject, ARSessionDelegate {
     private let ciContext = CIContext()
     private let frameLock = NSLock()
     private var latest: ARFrame?
+    private var cachedAngle = 0
     private var configuration: ARWorldTrackingConfiguration?
     private(set) var running = false
 
@@ -33,6 +34,26 @@ final class CameraController: NSObject, ObservableObject, ARSessionDelegate {
     override init() {
         super.init()
         session.delegate = self
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(orientationDidChange),
+            name: UIDevice.orientationDidChangeNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func orientationDidChange() {
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshCachedAngle()
+        }
+    }
+
+    private func refreshCachedAngle() {
+        let angle = Self.interfaceAngle()
+        frameLock.lock()
+        cachedAngle = angle
+        frameLock.unlock()
     }
 
     /// The most recent frame; pose, intrinsics and pixels are consistent within
@@ -56,11 +77,14 @@ final class CameraController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     static func interfaceAngle() -> Int {
+        // UIInterfaceOrientation is opposite UIDeviceOrientation for landscape:
+        // .landscapeRight = home bar on right (matches rear sensor, Safari 90°);
+        // .landscapeLeft  = home bar on left (180° from rear sensor, Safari 270°).
         switch interfaceOrientation() {
         case .portrait: return 0
         case .portraitUpsideDown: return 180
-        case .landscapeLeft: return 90
-        case .landscapeRight: return 270
+        case .landscapeRight: return 90
+        case .landscapeLeft: return 270
         default: return 0
         }
     }
@@ -68,9 +92,13 @@ final class CameraController: NSObject, ObservableObject, ARSessionDelegate {
     /// The capturedImage is always sensor-native landscape; the displayed size
     /// swaps in portrait orientations.
     func orientedSize(_ frame: ARFrame) -> (width: Int, height: Int) {
+        let angle = Self.interfaceAngle()
+        frameLock.lock()
+        cachedAngle = angle
+        frameLock.unlock()
         let w = CVPixelBufferGetWidth(frame.capturedImage)
         let h = CVPixelBufferGetHeight(frame.capturedImage)
-        return Self.interfaceAngle() % 180 == 0 ? (h, w) : (w, h)
+        return angle % 180 == 0 ? (h, w) : (w, h)
     }
 
     // MARK: start / stop
@@ -100,6 +128,7 @@ final class CameraController: NSObject, ObservableObject, ARSessionDelegate {
         frameLock.lock()
         latest = nil
         frameLock.unlock()
+        await MainActor.run { self.refreshCachedAngle() }
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
         running = true
 
@@ -130,8 +159,9 @@ final class CameraController: NSObject, ObservableObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         frameLock.lock()
         latest = frame
+        let angle = cachedAngle
         frameLock.unlock()
-        onFrame?(frame.capturedImage, Self.interfaceAngle())
+        onFrame?(frame.capturedImage, angle)
     }
 
     // MARK: frame-derived helpers

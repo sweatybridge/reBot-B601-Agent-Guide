@@ -94,9 +94,9 @@ final class WhipPublisher: NSObject, RTCPeerConnectionDelegate {
         }
         let rotation: RTCVideoRotation
         switch angle {
-        case 90: rotation = ._0        // landscapeLeft matches the sensor
+        case 90: rotation = ._0        // UIInterfaceOrientation.landscapeRight (home bar right) matches the rear sensor
         case 180: rotation = ._270
-        case 270: rotation = ._180
+        case 270: rotation = ._180     // UIInterfaceOrientation.landscapeLeft (home bar left) is inverted from the rear sensor
         default: rotation = ._90       // portrait
         }
         let rtcBuffer = RTCCVPixelBuffer(pixelBuffer: buffer)
