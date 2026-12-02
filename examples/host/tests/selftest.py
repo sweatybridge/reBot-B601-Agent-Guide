@@ -6089,6 +6089,35 @@ def test_oracle_detect(workdir: Path):
     v_shove = ov.verify_grasp(pre_g, shoved_75, (320, 240))
     check("verify_grasp catches 75 px shove as high-confidence False",
           v_shove["grasped"] is False and v_shove["confidence"] == "high", str(v_shove))
+    # Regression (0bd9aaf false POST /stop): lifted plush hanging directly above
+    # pick_uv at ee_uv must NEVER trigger grasped=False!
+    ee_u, ee_v = int(round(ee_uv[0])), int(round(ee_uv[1]))
+    # Pick spot 90 px below ee_uv (mid vertical lift): must abstain as gripper_near_pick_zone.
+    pick_below = (ee_uv[0], ee_uv[1] + 90.0)
+    pre_lift = table.copy()
+    cv2.circle(pre_lift, (int(round(pick_below[0])), int(round(pick_below[1]))), 36, (30, 30, 220), -1)
+    post_lift_near = table.copy()
+    cv2.circle(post_lift_near, (ee_u, ee_v), 36, (30, 30, 220), -1)
+    v_lift_near = ov.verify_grasp(
+        pre_lift, post_lift_near, pick_below, post_q6=q, K=K, dist=dist, T_base_cam=T)
+    check("verify_grasp abstains when lifted gripper is near pick_uv (no false POST /stop)",
+          v_lift_near["grasped"] is None, str(v_lift_near))
+    # Pick spot 130 px below ee_uv (just outside ee_hold_gate, but plush still within
+    # shift_r + r reach): ee_uv exclusion masks the held plush -> reports grasped=True!
+    pick_far = (ee_uv[0], ee_uv[1] + 130.0)
+    if 80 <= pick_far[1] <= 400 and 80 <= pick_far[0] <= 560:
+        pre_lift2 = table.copy()
+        cv2.circle(pre_lift2, (int(round(pick_far[0])), int(round(pick_far[1]))), 36, (30, 30, 220), -1)
+        v_lift_far = ov.verify_grasp(
+            pre_lift2, post_lift_near, pick_far, post_q6=q, K=K, dist=dist, T_base_cam=T)
+        check("verify_grasp excludes held object at lifted ee_uv instead of false miss",
+              v_lift_far["grasped"] is True, str(v_lift_far))
+    # Tiny 2% leftover chromatic sliver at the edge of the patch must not fake a high fg_hist_corr.
+    sliver = table.copy()
+    sliver[180:198, 260:278] = (30, 30, 220)
+    v_sliver = ov.verify_grasp(pre_g, sliver, (320, 240))
+    check("verify_grasp ignores tiny leftover chromatic sliver after object removal",
+          v_sliver["grasped"] is True, str(v_sliver))
     # Arm-skeleton occlusion guard: when post_q6 places the wrist/forearm over
     # pick_uv, abstain as arm_occludes_pick_zone instead of false-positive True.
     v_occ = ov.verify_grasp(pre_g, table, ee_uv, post_q6=q, K=K, dist=dist, T_base_cam=T)

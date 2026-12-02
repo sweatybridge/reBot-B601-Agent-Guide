@@ -216,9 +216,6 @@ def _plan_grasp_check_spec(plan_id: str, workspace: str) -> dict | None:
     span = float(t_place_start) - float(t_pick_end)
     if span < 1.5:
         return None
-    # Check right after vertical retract finishes (~45% into transit, capped at +2.5 s)
-    # so the gripper has lifted clear of the pick spot with >5 s of transit left to save.
-    t_check = float(t_pick_end) + min(2.5, max(1.2, 0.45 * span))
     with STORE.conn() as c:
         row = c.execute(
             "SELECT r.T_base_cam, c.K, c.dist, c.image_size "
@@ -229,23 +226,69 @@ def _plan_grasp_check_spec(plan_id: str, workspace: str) -> dict | None:
         ).fetchone()
     if not row:
         return None
+    K = np.asarray(row["k"], dtype=float)
+    dist = np.asarray(row["dist"], dtype=float).reshape(-1)
+    T_base_cam = np.asarray(row["t_base_cam"], dtype=float)
+    image_size = list(row["image_size"])
     q0 = [0.0] * 6
     q_check = None
+    # Default fallback midpoint in transit, overridden below by scanning the
+    # planned transit waypoints for the first pose that has moved LATERALLY
+    # clear of `pick_uv` (prevents checking during pure vertical lift while a
+    # held object hangs directly over `pick_uv` inside the search window).
+    t_check = float(t_pick_end) + min(4.0, max(1.5, 0.55 * span))
     wps = plan.get("waypoints") or []
     if wps and isinstance(wps[0].get("q"), list) and len(wps[0]["q"]) >= 6:
         q0 = [float(v) for v in wps[0]["q"][:6]]
-        best_wp = min(wps, key=lambda w: abs(float(w.get("t", 0.0)) - t_check))
-        if isinstance(best_wp.get("q"), list) and len(best_wp["q"]) >= 6:
-            q_check = [float(v) for v in best_wp["q"][:6]]
+        pick_uv_cal = oracle_vision._project_point(point[:3], K, dist, T_base_cam)
+        t_lo = float(t_pick_end) + 1.0
+        t_hi = float(t_place_start) - 1.2
+        chosen_wp = None
+        best_clear = None  # (d_px, d_xy, wp)
+        if pick_uv_cal is not None and t_hi > t_lo:
+            import rebot_ik
+            # Stride at ~10 Hz (every 5th 50 Hz waypoint) to keep planning lookup fast.
+            transit_wps = [w for w in wps if t_lo <= float(w.get("t", -1.0)) <= t_hi]
+            step = max(1, len(transit_wps) // 60)
+            for wp in transit_wps[::step]:
+                q_wp = wp.get("q")
+                if not isinstance(q_wp, list) or len(q_wp) < 6:
+                    continue
+                try:
+                    ee3d = rebot_ik.forward(np.asarray(q_wp[:6], dtype=float))[:3, 3]
+                    ee_uv = oracle_vision._project_point(ee3d, K, dist, T_base_cam)
+                except Exception:  # noqa: BLE001
+                    continue
+                if ee_uv is None:
+                    continue
+                d_xy = math.hypot(float(ee3d[0]) - float(point[0]), float(ee3d[1]) - float(point[1]))
+                d_px = float(np.hypot(float(ee_uv[0]) - float(pick_uv_cal[0]),
+                                      float(ee_uv[1]) - float(pick_uv_cal[1])))
+                if best_clear is None or d_px > best_clear[0]:
+                    best_clear = (d_px, d_xy, wp)
+                if d_xy >= 0.06 and d_px >= 165.0:
+                    chosen_wp = wp
+                    break
+        if chosen_wp is None and best_clear is not None:
+            # Short transit that never clears >= 120 px from pick_uv: skip the
+            # live mid-transit guard and rely on the unobstructed post_park check.
+            if best_clear[0] < 120.0:
+                return None
+            chosen_wp = best_clear[2]
+        if chosen_wp is None:
+            chosen_wp = min(wps, key=lambda w: abs(float(w.get("t", 0.0)) - t_check))
+        t_check = float(chosen_wp.get("t", t_check))
+        if isinstance(chosen_wp.get("q"), list) and len(chosen_wp["q"]) >= 6:
+            q_check = [float(v) for v in chosen_wp["q"][:6]]
     return {
         "t_check": t_check,
         "point": [float(v) for v in point[:3]],
         "q0": q0,
         "q_check": q_check,
-        "K": np.asarray(row["k"], dtype=float),
-        "dist": np.asarray(row["dist"], dtype=float).reshape(-1),
-        "T_base_cam": np.asarray(row["t_base_cam"], dtype=float),
-        "image_size": list(row["image_size"]),
+        "K": K,
+        "dist": dist,
+        "T_base_cam": T_base_cam,
+        "image_size": image_size,
     }
 
 
@@ -371,9 +414,18 @@ def execute(exec_id: str) -> dict:
             recorder = None
             has_recording = isinstance(recording, dict) and int(recording.get("segments") or 0) > 0
 
-            if status != 200 or not payload.get("ok") or payload.get("executed") is not True:
+            aborted_by_guard = bool(guard_result.get("aborted_transit"))
+            stopped_early = bool(payload.get("stopped")) or aborted_by_guard
+            if (status != 200 or not payload.get("ok") or payload.get("executed") is not True
+                    or stopped_early):
+                err_msg = (
+                    "aborted mid-transit by grasp guard (pick missed)"
+                    if aborted_by_guard
+                    else payload.get("error") or payload.get("note") or "the gateway refused the play"
+                )
                 return {"ok": False, "claimed": True, "executed": False,
-                        "error": payload.get("error", "the gateway refused the play"),
+                        "stopped": stopped_early,
+                        "error": err_msg,
                         "telemetry": payload.get("telemetry"),
                         "grasp_check": guard_result or None,
                         "recording": recording, "recording_error": recording_error,
@@ -630,7 +682,31 @@ def detect(exec_id: str) -> dict:
                     q_park = q6_by_index.get(1) if 1 in q6_by_index else np.zeros(6, dtype=float)
                     pp_img, _tpp, _spp = oracle_vision.orient_frame(
                         dec, q_park, K, dist, T, calib_size, hint_turn=cached_turn)
-            if pick_uv is not None and pp_img is not None:
+            place_hold_start = (
+                float(place_tgt["hold_t_start"])
+                if isinstance(place_tgt, dict) and place_tgt.get("hold_t_start") is not None
+                else None
+            )
+            tel_end_t = (
+                float(req["telemetry_end_t"])
+                if req.get("telemetry_end_t") is not None
+                else None
+            )
+            aborted_before_place = bool(req.get("aborted")) or (
+                place_hold_start is not None
+                and tel_end_t is not None
+                and tel_end_t + 0.25 < place_hold_start
+            )
+            if aborted_before_place:
+                grasp_verification = {
+                    "grasped": False,
+                    "confidence": "high",
+                    "reason": "aborted_before_place",
+                    "source": "aborted",
+                    "place_arrived": False,
+                    "telemetry_end_t": tel_end_t,
+                }
+            elif pick_uv is not None and pp_img is not None:
                 grasp_verification = oracle_vision.verify_grasp(
                     pre_img, pp_img, pick_uv, scale=pre_scale,
                     post_q6=q6_by_index.get(1), K=K_use, dist=dist, T_base_cam=T,
@@ -641,7 +717,8 @@ def detect(exec_id: str) -> dict:
                 post_img, _post_scale = upright_by_index[3]
                 grasp_verification = oracle_vision.verify_grasp(
                     pre_img, post_img, pick_uv, scale=pre_scale,
-                    post_q6=q6_by_index.get(3), K=K_use, dist=dist, T_base_cam=T)
+                    post_q6=q6_by_index.get(3), K=K_use, dist=dist, T_base_cam=T,
+                    place_uv=place_uv)
                 grasp_verification["source"] = "hold_3"
 
     out = {"detections": detections}

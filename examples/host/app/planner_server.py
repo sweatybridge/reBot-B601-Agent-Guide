@@ -928,17 +928,22 @@ def execute_one(body):
         logging.warning("edge aborted plan %s: %s", plan_id, payload.get("error"))
         raise GatewayError(payload.get("error", "the edge refused the trajectory"), 502)
 
-    logging.info("edge played %s: executed=%s", plan_id, payload.get("executed"))
+    stopped = bool(payload.get("stopped"))
+    logging.info("edge played %s: executed=%s stopped=%s",
+                 plan_id, payload.get("executed"), stopped)
     # The full log as the edge sent it goes to disk for the oracle; the same
     # (already downsampled) block rides in the response next to executed/log.
     telemetry = payload.get("telemetry")
     save_telemetry(plan_id, telemetry)
     answer = {
-        "ok": True,
+        "ok": not stopped,
         "id": plan_id,
-        "executed": bool(payload.get("executed", True)),
+        "executed": False if stopped else bool(payload.get("executed", True)),
+        "stopped": stopped,
         "log": str(payload.get("output", ""))[-4000:],
     }
+    if stopped:
+        answer["error"] = str(payload.get("note") or "playback stopped early via /stop")
     if telemetry is not None:
         answer["telemetry"] = telemetry
     return answer

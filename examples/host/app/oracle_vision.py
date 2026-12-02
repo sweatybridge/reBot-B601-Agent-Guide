@@ -299,25 +299,32 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
         return {"grasped": None, "confidence": "low", "reason": "pick_uv_out_of_frame",
                 "pick_uv": [round(cx, 1), round(cy, 1)]}
 
-    def _arm_dist_to(uv_pt):
+    def _arm_geom():
         if post_q6 is None or K is None or dist is None or T_base_cam is None:
-            return None
+            return None, None
         try:
             joints_uv, _collar_uv, ee_uv = _arm_joint_pixels(post_q6, K, dist, T_base_cam)
             chain = [p for p in joints_uv[1:] + [ee_uv] if p is not None]
-            if len(chain) < 2:
-                return None
-            p_arr = np.asarray([[float(uv_pt[0]), float(uv_pt[1])]], dtype=float)
-            return min(
-                float(_point_to_seg_dist(p_arr, a, b)[0])
-                for a, b in zip(chain[:-1], chain[1:])
-            )
+            return (chain if len(chain) >= 2 else None), ee_uv
         except Exception:  # noqa: BLE001 - fall back to pixel checks if FK/proj fails
-            return None
+            return None, None
 
-    # Geometric arm-skeleton occlusion guard: black motor/wrist housings are
-    # invisible to `green_mask`, so project links j2..ee in the post frame and
-    # abstain whenever the arm itself sits directly over `pick_uv`.
+    arm_chain, post_ee_uv = _arm_geom()
+
+    def _arm_dist_to(uv_pt):
+        if arm_chain is None:
+            return None
+        p_arr = np.asarray([[float(uv_pt[0]), float(uv_pt[1])]], dtype=float)
+        return min(
+            float(_point_to_seg_dist(p_arr, a, b)[0])
+            for a, b in zip(arm_chain[:-1], arm_chain[1:])
+        )
+
+    # Geometric arm-skeleton + lifted-gripper occlusion guard: black motor/wrist
+    # housings are invisible to `green_mask`, and a grasped object hangs directly
+    # around `post_ee_uv` during vertical lift. Abstain whenever the arm skeleton
+    # covers `pick_uv` OR the lifted fingertips are still directly above `pick_uv`
+    # (prevents mid-lift false POST /stop on the held object itself).
     occlude_gate = max(75.0, float(radius_px) + 15.0) * float(scale)
     min_arm_d = _arm_dist_to((cx, cy))
     if min_arm_d is not None and min_arm_d < occlude_gate:
@@ -327,8 +334,18 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
             "arm_dist_px": round(min_arm_d, 1),
             "pick_uv": [round(cx, 1), round(cy, 1)],
         }
+    ee_hold_gate = max(115.0, float(radius_px) + 50.0) * float(scale)
+    if post_ee_uv is not None:
+        ee_pick_d = float(np.hypot(float(post_ee_uv[0]) - cx, float(post_ee_uv[1]) - cy))
+        if ee_pick_d < ee_hold_gate:
+            return {
+                "grasped": None, "confidence": "low",
+                "reason": "gripper_near_pick_zone",
+                "ee_dist_px": round(ee_pick_d, 1),
+                "pick_uv": [round(cx, 1), round(cy, 1)],
+            }
 
-    def _patch_metrics(ux, uy, allow_shift=True):
+    def _patch_metrics(ux, uy, allow_shift=True, exclude_ee_uv=None):
         px0, px1 = max(0, int(round(ux)) - r), min(w, int(round(ux)) + r)
         py0, py1 = max(0, int(round(uy)) - r), min(h, int(round(uy)) + r)
         if (px1 - px0) < 20 or (py1 - py0) < 20:
@@ -346,18 +363,41 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
             sy0, sy1 = max(0, py0 - shift_r), min(h, py1 + shift_r)
             search = post_frame[sy0:sy1, sx0:sx1]
             res_tm = cv2.matchTemplate(search, tpl, cv2.TM_CCOEFF_NORMED)
+            # Exclude candidate matches near the lifted fingertips `exclude_ee_uv`
+            # so a held object hanging in the gripper can never masquerade as a
+            # nudged miss on the table.
+            if exclude_ee_uv is not None:
+                rh, rw = res_tm.shape[:2]
+                cand_cx = sx0 + np.arange(rw, dtype=float)[None, :] + 0.5 * tw
+                cand_cy = sy0 + np.arange(rh, dtype=float)[:, None] + 0.5 * th
+                d_ee = np.hypot(cand_cx - float(exclude_ee_uv[0]),
+                                cand_cy - float(exclude_ee_uv[1]))
+                d_pick = np.hypot(cand_cx - float(ux), cand_cy - float(uy))
+                ee_excl_r = max(95.0, float(radius_px) + 30.0) * float(scale)
+                forbidden = (d_ee < ee_excl_r) | (d_ee < d_pick)
+                if np.all(forbidden):
+                    return {"occluded": True, "valid_frac": 0.0}
+                res_tm = np.where(forbidden, -2.0, res_tm).astype(np.float32)
             _, tm_m, _, max_loc = cv2.minMaxLoc(res_tm)
             tm_m = float(tm_m)
+            bx0, by0 = sx0 + max_loc[0], sy0 + max_loc[1]
             best_patch = search[max_loc[1]:max_loc[1] + th, max_loc[0]:max_loc[0] + tw]
         else:
+            bx0, by0 = px0, py0
             best_patch = post_center
             res_tm = cv2.matchTemplate(post_center, tpl, cv2.TM_CCOEFF_NORMED)
             tm_m = float(res_tm[0, 0])
         tpl_lab = cv2.cvtColor(tpl, cv2.COLOR_BGR2LAB).astype(np.float32)
         bp_lab = cv2.cvtColor(best_patch, cv2.COLOR_BGR2LAB).astype(np.float32)
         valid = (~pre_arm) & (auto_calibrate.green_mask(best_patch) == 0)
+        if exclude_ee_uv is not None:
+            # Also exclude pixels inside the held-object radius around ee_uv so
+            # a corner of the lifted object cannot leak chromatic pixels into best_patch.
+            yy, xx = np.ogrid[by0:by0 + th, bx0:bx0 + tw]
+            ee_px_r = max(55.0, 0.85 * float(radius_px)) * float(scale)
+            valid &= ((xx - float(exclude_ee_uv[0])) ** 2 + (yy - float(exclude_ee_uv[1])) ** 2) >= (ee_px_r ** 2)
         if int(valid.sum()) < 64:
-            valid = np.ones((th, tw), dtype=bool)
+            return {"occluded": True, "valid_frac": float(np.mean(valid))}
         diff = tpl_lab[valid] - bp_lab[valid]
         de = np.sqrt(np.sum(diff * diff, axis=1))
         m_de = float(np.mean(de))
@@ -372,20 +412,23 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
         # Chromatic foreground histogram (S >= 40, excluding green arm pixels):
         # prevents a large uniform neutral table background from masking the
         # disappearance of a colored object while keeping nudged/deformed
-        # colored objects (like Task 1's red plush) near ~0.98.
+        # colored objects (like Task 1's red plush) near ~0.98. Require at least
+        # 35% chromatic-area retention so a tiny leftover edge sliver (e.g. 2%)
+        # does not normalize back up to 1.0 after the object has been lifted.
         fg_mask1 = ((tpl_hsv[:, :, 1] >= 40) & valid).astype(np.uint8) * 255
         fg_mask2 = ((bp_hsv[:, :, 1] >= 40) & valid).astype(np.uint8) * 255
         fg_frac1 = float(np.mean(fg_mask1 > 0))
         fg_frac2 = float(np.mean(fg_mask2 > 0))
         if fg_frac1 >= 0.05:
-            if fg_frac2 < 0.015:
+            fg_retention = fg_frac2 / max(fg_frac1, 1e-6)
+            if fg_frac2 < 0.015 or fg_retention < 0.35:
                 fg_hc = 0.0
             else:
                 fh1 = cv2.calcHist([tpl_hsv], [0, 1], fg_mask1, [18, 16], [0, 180, 0, 256])
                 fh2 = cv2.calcHist([bp_hsv], [0, 1], fg_mask2, [18, 16], [0, 180, 0, 256])
                 cv2.normalize(fh1, fh1)
                 cv2.normalize(fh2, fh2)
-                fg_hc = float(cv2.compareHist(fh1, fh2, cv2.HISTCMP_CORREL))
+                fg_hc = float(cv2.compareHist(fh1, fh2, cv2.HISTCMP_CORREL)) * min(1.0, fg_retention / 0.50)
         else:
             fg_hc = None
         return {
@@ -394,7 +437,7 @@ def verify_grasp(pre_frame, post_frame, pick_uv, radius_px=65.0, scale=1.0,
             "fg_hist_corr": fg_hc,
         }
 
-    pick_m = _patch_metrics(cx, cy)
+    pick_m = _patch_metrics(cx, cy, allow_shift=True, exclude_ee_uv=post_ee_uv)
     if pick_m is None:
         return {"grasped": None, "confidence": "low", "reason": "pick_uv_out_of_frame",
                 "pick_uv": [round(cx, 1), round(cy, 1)]}

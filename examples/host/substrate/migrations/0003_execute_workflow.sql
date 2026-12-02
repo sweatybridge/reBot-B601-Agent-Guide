@@ -924,6 +924,10 @@ BEGIN
       SELECT st.sha256 FROM evidence.still st
        WHERE st.episode_id = ex.episode_id AND st.purpose = 'post_exec'
        ORDER BY st.id DESC LIMIT 1),
+    'aborted', (ex.error IS NOT NULL OR (tel->'abort') IS NOT NULL),
+    'telemetry_end_t', (
+      SELECT max((smp->>'t')::float8) FROM jsonb_array_elements(samples_arr) smp),
+    'plan_duration_s', NULLIF(plan_json->>'duration_s', '')::float8,
     'targets', targets_arr,
     'sequence', COALESCE((plan_json->'capture'->>'sequence')::boolean, (plan_json->>'sequence')::boolean, false),
     'K', cal.K, 'dist', cal.dist, 'T_base_cam', rig.T_base_cam,
@@ -1046,7 +1050,19 @@ BEGIN
   doc := (res->'doc') || jsonb_build_object('verdict', res->'verdict');
   IF jsonb_typeof(p_detections->'grasp_verification') = 'object'
      AND (p_detections->'grasp_verification'->>'grasped') = 'false' THEN
-    IF (p_detections->'grasp_verification'->>'reason') = 'object_missing_at_place' THEN
+    IF (p_detections->'grasp_verification'->>'reason') = 'aborted_before_place' THEN
+      doc := jsonb_set(
+        doc,
+        '{verdict,problems}',
+        COALESCE(doc->'verdict'->'problems', '[]'::jsonb) || jsonb_build_array(jsonb_build_object(
+          'kind', 'aborted-transfer',
+          'layer', 'execution',
+          'detail', format('playback aborted before reaching place hold (telemetry_end_t=%ss)',
+                           COALESCE(round((p_detections->'grasp_verification'->>'telemetry_end_t')::numeric, 2)::text, 'null')))));
+      IF COALESCE(doc->'verdict'->>'layer', 'none') = 'none' THEN
+        doc := jsonb_set(doc, '{verdict,layer}', '"execution"'::jsonb);
+      END IF;
+    ELSIF (p_detections->'grasp_verification'->>'reason') = 'object_missing_at_place' THEN
       doc := jsonb_set(
         doc,
         '{verdict,problems}',

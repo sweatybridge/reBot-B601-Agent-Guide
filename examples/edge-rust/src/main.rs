@@ -3622,6 +3622,20 @@ fn play_with_stop<T: Transport>(
         }
 
         if is_stopped() {
+            // Preserve the current jaw opening if wider than the parked closed
+            // stop so an abort return ramp never crushes a held object tighter
+            // before torque drops at park.
+            if let Some(gripper) = gripper {
+                if held[gripper] > arm.start[gripper] + 0.05 {
+                    arm.start[gripper] = held[gripper];
+                }
+            }
+            if commands_sent > 0 {
+                notes.abort = Some(LogAbort {
+                    t: last_elapsed,
+                    reason: "playback stopped by /stop or signal".to_string(),
+                });
+            }
             println!("Interrupted - ramping home before disabling.");
             return Ok(130);
         }
@@ -4341,6 +4355,7 @@ fn run_child(
         state.stopping.store(false, Ordering::SeqCst);
         (200, serde_json::json!({
             "ok": true,
+            "executed": false,
             "stopped": true,
             "output": stdout,
             "note": "SIGTERM sent: the player ramps home and drops torque",
@@ -6847,5 +6862,66 @@ mod tests {
         };
         let encoded = serde_json::to_string(&legacy).unwrap();
         assert!(!encoded.contains("rx_t") && !encoded.contains("vel"), "{encoded}");
+    }
+
+    #[test]
+    fn mid_playback_stop_records_abort_and_preserves_jaw_opening() {
+        let mut wps = Vec::new();
+        for k in 0..25 {
+            let t = f64::from(k) * 0.02;
+            let q7 = (f64::from(k) * 0.21).min(0.84);
+            wps.push(format!(
+                r#"{{"t": {t:.2}, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, {q7:.2}]}}"#
+            ));
+        }
+        let json_traj = format!(
+            r#"{{
+            "format": "rebot-joint-trajectory",
+            "version": 1,
+            "control_hz": 50,
+            "ids": [1, 2, 3, 4, 5, 6, 7],
+            "waypoints": [{}]
+        }}"#,
+            wps.join(",")
+        );
+        let trajectory = parse_trajectory(Path::new("stop_test.json"), &json_traj).unwrap();
+        let mock = MockBus::new(&[
+            (1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0), (5, 0.0), (6, 0.0), (7, 0.0),
+        ]);
+        let mut arm = Arm::new(
+            mock,
+            trajectory.ids.clone(),
+            vec![
+                model("rs-06"), model("rs-06"), model("rs-06"),
+                model("rs-00"), model("rs-00"), model("rs-00"), model("rs-00"),
+            ],
+            vec![50.0, 150.0, 150.0, 50.0, 50.0, 50.0, 50.0],
+            vec![3.0, 10.0, 10.0, 5.0, 4.0, 4.0, 4.0],
+            trajectory.hz,
+        );
+        let mut args = Args::default();
+        args.execute = true;
+        args.tx_pace_us = 0;
+        args.log = Some(PathBuf::from("memory.json"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(160));
+            stop_trigger.store(true, Ordering::SeqCst);
+        });
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play_with_stop(&mut arm, &trajectory, &args, &mut logged, &mut notes, &stop)
+            .unwrap();
+        let _ = trigger.join();
+        assert_eq!(code, 130);
+        assert!(notes.abort.is_some(), "mid-playback stop must record notes.abort");
+        assert!(
+            arm.start[6] > 0.5,
+            "mid-playback stop must preserve held jaw opening instead of crushing to 0.0, got {}",
+            arm.start[6]
+        );
+        arm.shut_down(false, false).unwrap();
     }
 }
