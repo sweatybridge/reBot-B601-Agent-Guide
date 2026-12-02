@@ -2536,7 +2536,10 @@ fn rebot_plan_sequence(
                 }
             }
             gripper = next_gripper;
-            pl.hold_g(0.25, gripper);
+            // Hold 0.50 s after closing on a grasp so motor-7 kd/kp lag settles
+            // while all arm joints are still stationary (v = 0) before retract.
+            let post_hold = if action == "grasp" { 0.50 } else { 0.25 };
+            pl.hold_g(post_hold, gripper);
         }
         marker_holds.push((hold_t0, pl.t));
         if retract_above {
@@ -2672,13 +2675,14 @@ fn rebot_plan_sequence(
             .copied()
             .find(|&t| t > close_end_t + 1e-6)
             .unwrap_or(total_t);
-        // Sample motor-7 compliance 0.60..0.85 s after the close ramp ends so
-        // kd/kp viscous lag on empty air has decayed to <= 0.003 rad while the
-        // arm is still barely off the pick surface (never enters transit).
-        let mut t_start = close_end_t + 0.60;
-        let t_end = (close_end_t + 0.85).min(limit_t - 0.10);
+        // Sample motor-7 compliance 0.30..0.50 s after the close ramp ends,
+        // inside the stationary post-close hold BEFORE retract motion starts
+        // (eliminates mid-motion abort jolts while kd/kp air lag has already
+        // decayed to <= 0.003 rad / <= 0.05 Nm).
+        let mut t_start = close_end_t + 0.30;
+        let t_end = (close_end_t + 0.50).min(limit_t - 0.10);
         if t_end < t_start + 0.08 {
-            t_start = (close_end_t + 0.15).max(t_end - 0.25);
+            t_start = (close_end_t + 0.15).max(t_end - 0.20);
         }
         if t_end > t_start + 0.04 {
             grasp_checks.push(json!({

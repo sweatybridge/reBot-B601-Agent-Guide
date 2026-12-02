@@ -1684,6 +1684,8 @@ struct Arm<T: Transport> {
     period: Duration,
     start: Vec<f64>,
     last: Vec<f64>,
+    last_tau: Vec<f64>,
+    last_vel: Vec<f64>,
     /// Exact set of motors enabled by THIS process, so cleanup and partial
     /// bring-up failures disable only motors we own.
     enabled_motors: BTreeSet<u8>,
@@ -1706,6 +1708,8 @@ impl<T: Transport> Arm<T> {
             period: Duration::from_secs_f64(1.0 / f64::from(hz)),
             start: vec![f64::NAN; count],
             last: vec![f64::NAN; count],
+            last_tau: vec![0.0; count],
+            last_vel: vec![0.0; count],
             enabled_motors: BTreeSet::new(),
             telemetry_active: false,
             can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
@@ -1988,6 +1992,8 @@ impl<T: Transport> Arm<T> {
             }
             self.bus.send(frame_id, &data)?;
             self.last[joint] = targets[joint];
+            self.last_vel[joint] = velocities.map_or(0.0, |values| values[joint]);
+            self.last_tau[joint] = torques.map_or(0.0, |values| values[joint]);
         }
         // The reader owns the receive queue while it is active; draining here
         // would steal its status frames.
@@ -2010,6 +2016,30 @@ impl<T: Transport> Arm<T> {
         honor_interrupt: bool,
         tolerate_faults: bool,
     ) -> Result<()> {
+        self.move_leg_with_tau(
+            targets,
+            duration,
+            label,
+            track,
+            honor_interrupt,
+            tolerate_faults,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn move_leg_with_tau(
+        &mut self,
+        targets: &[f64],
+        duration: f64,
+        label: &str,
+        track: bool,
+        honor_interrupt: bool,
+        tolerate_faults: bool,
+        tau_from: Option<&[f64]>,
+        tau_to: Option<&[f64]>,
+    ) -> Result<()> {
         let begin: Vec<f64> = self.last[..targets.len()].to_vec();
         let t0 = Instant::now();
         // One step per tick period, at least one.
@@ -2028,6 +2058,7 @@ impl<T: Transport> Arm<T> {
         // stiction breakaway speed. The analytic derivative feeds the MIT frame's
         // v field; with v=0 the kd term brakes the leg itself.
         let leg_seconds = f64::from(steps) * self.period.as_secs_f64();
+        let blend_tau = tau_from.is_some() || tau_to.is_some();
 
         for step in 0..=steps {
             if honor_interrupt && interrupted() {
@@ -2058,8 +2089,21 @@ impl<T: Transport> Arm<T> {
                 .zip(targets)
                 .map(|(from, to)| (to - from) * speed)
                 .collect();
+            let torques_buf: Option<Vec<f64>> = if blend_tau {
+                Some(
+                    (0..targets.len())
+                        .map(|j| {
+                            let a = tau_from.map_or(0.0, |v| v[j]);
+                            let b = tau_to.map_or(0.0, |v| v[j]);
+                            a + (b - a) * fraction
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
             let is_sample = sample_at.contains(&step);
-            self.command(&command, None, Some(&velocities), false)?;
+            self.command(&command, torques_buf.as_deref(), Some(&velocities), false)?;
 
             if is_sample {
                 let percent = (100.0 * f64::from(step) / f64::from(steps)).round() as i32;
@@ -2109,6 +2153,42 @@ impl<T: Transport> Arm<T> {
         Ok(())
     }
 
+    /// Smoothly decelerate moving joints to rest before reversing onto the
+    /// shutdown return ramp, holding the last feedforward torque constant so
+    /// neither velocity nor gravity feedforward steps discontinuously.
+    fn brake_to_rest(&mut self, seconds: f64, tolerate_faults: bool) -> Result<()> {
+        let v0 = self.last_vel.clone();
+        let max_v = v0.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if !max_v.is_finite() || max_v <= 0.05 {
+            return Ok(());
+        }
+        let dt = self.period.as_secs_f64();
+        let steps = (seconds / dt).round().max(1.0) as u32;
+        let hold_tau = self.last_tau.clone();
+        let mut q = self.last.clone();
+        let t0 = Instant::now();
+        for step in 1..=steps {
+            if !self.telemetry_active {
+                let _ = if tolerate_faults {
+                    self.bus.poll_available_tolerant(&self.ids, &self.models)?
+                } else {
+                    self.bus.poll_available(&self.ids, &self.models)?
+                };
+            }
+            let u = f64::from(step) / f64::from(steps);
+            let scale = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
+            let mut vel = Vec::with_capacity(v0.len());
+            for j in 0..q.len() {
+                let vj = v0[j] * scale;
+                q[j] = (q[j] + vj * dt).clamp(-MIT_POSITION_LIMIT, MIT_POSITION_LIMIT);
+                vel.push(vj);
+            }
+            self.command(&q, Some(&hold_tau), Some(&vel), false)?;
+            sleep_until(t0 + self.period.mul_f64(f64::from(step)));
+        }
+        Ok(())
+    }
+
     fn shut_down(&mut self, stay_enabled: bool, track: bool) -> Result<()> {
         if !self.is_enabled() {
             return Ok(());
@@ -2131,15 +2211,72 @@ impl<T: Transport> Arm<T> {
         // instead of pressing further.
         let home = self.start.clone();
 
-        // Ramp home first, then hold; attempt the disable even if the ramp fails,
-        // so a bad status frame cannot leave torque on by accident. The ramp is
-        // timed by the distance it has to cover, not by a constant. Fault frames
-        // on the bus are skipped, not fatal: a faulted motor may keep emitting
-        // them, and bailing on each one would strand the arm at the abort pose.
-        let duration = shutdown_ramp_duration(&self.last, &home);
-        let ramp = self
-            .move_leg(&home, duration, "home", track, false, true)
-            .and_then(|_| self.hold(&home, 0.5, false));
+        // 1. Brake any in-flight motion smoothly while holding `last_tau` so an
+        //    abort mid-leg never slams `v_cmd -> 0` or drops `tau_ff -> 0` in one
+        //    tick (which causes a planetary gear click under load).
+        // 2. When returning an extended 6-DOF arm to park, fold via the lifted
+        //    25-deg unpark staging pose first so j4 clears j2's casing before
+        //    gently lowering onto the mechanical zero stops, tapering `tau_ff -> 0`.
+        let ramp = self.brake_to_rest(0.25, true).and_then(|_| {
+            let start_tau = self.last_tau.clone();
+            let zero_tau = vec![0.0_f64; self.ids.len()];
+            let has_tau = start_tau.iter().any(|t| t.abs() > 1e-4);
+            let j2_idx = self.ids.iter().position(|id| *id == 2);
+            let j3_idx = self.ids.iter().position(|id| *id == 3);
+            let has_six_arm = (1..=6).all(|id| self.ids.contains(&id));
+            let two_stage_park = match (has_six_arm, j2_idx, j3_idx) {
+                (true, Some(j2), Some(j3)) => {
+                    home[j2] < 0.15
+                        && home[j3] < 0.15
+                        && (self.last[j2] > 0.50 || self.last[j3] > 0.50)
+                }
+                _ => false,
+            };
+            if two_stage_park {
+                let j2 = j2_idx.unwrap();
+                let j3 = j3_idx.unwrap();
+                let unpark_rad = 25.0_f64.to_radians();
+                let mut stage = home.clone();
+                stage[j2] = unpark_rad;
+                stage[j3] = unpark_rad;
+                let stage_tau: Vec<f64> = start_tau.iter().map(|t| t * 0.25).collect();
+                let d1 = shutdown_ramp_duration(&self.last, &stage);
+                self.move_leg_with_tau(
+                    &stage,
+                    d1,
+                    "unpark",
+                    track,
+                    false,
+                    true,
+                    if has_tau { Some(&start_tau) } else { None },
+                    if has_tau { Some(&stage_tau) } else { None },
+                )?;
+                self.move_leg_with_tau(
+                    &home,
+                    1.5,
+                    "home",
+                    track,
+                    false,
+                    true,
+                    if has_tau { Some(&stage_tau) } else { None },
+                    if has_tau { Some(&zero_tau) } else { None },
+                )?;
+                self.hold(&home, 0.5, false)
+            } else {
+                let duration = shutdown_ramp_duration(&self.last, &home);
+                self.move_leg_with_tau(
+                    &home,
+                    duration,
+                    "home",
+                    track,
+                    false,
+                    true,
+                    if has_tau { Some(&start_tau) } else { None },
+                    if has_tau { Some(&zero_tau) } else { None },
+                )?;
+                self.hold(&home, 0.5, false)
+            }
+        });
 
         if stay_enabled {
             println!("  --stay-enabled: leaving torque ON (motors keep holding).");
@@ -7415,5 +7552,77 @@ mod tests {
             assert_eq!(notes.grasp_checks[0].reason, "hard_latch");
             assert!((arm.last[0] - 0.40).abs() < 1e-2);
         }
+    }
+
+    #[test]
+    fn shutdown_ramps_tau_ff_and_velocity_smoothly_without_step_shock() {
+        // Reproduces the extended-arm abort handoff (ec2b30 / 6ef68e):
+        // j2 carrying -11.4 Nm gravity feedforward and j4 moving at -0.80 rad/s.
+        // shut_down() must neither drop tau_ff -> 0 on tick 0 nor slam j4 vel -> 0,
+        // and must pass through the lifted unpark stage before lowering onto zero.
+        let mock = MockBus::new(&[
+            (1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0), (5, 0.0), (6, 0.0), (7, 0.0),
+        ]);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2, 3, 4, 5, 6, 7],
+            vec![
+                model("rs-06"), model("rs-06"), model("rs-06"),
+                model("rs-00"), model("rs-00"), model("rs-00"), model("rs-00"),
+            ],
+            vec![50.0, 150.0, 150.0, 50.0, 50.0, 50.0, 50.0],
+            vec![3.0, 10.0, 10.0, 5.0, 4.0, 4.0, 4.0],
+            50,
+        );
+        arm.bring_up().unwrap();
+        // Simulate last active playback command at extended reach with gravity tau_ff + velocity.
+        arm.command(
+            &[-0.4, 2.3, 1.2, 1.1, 0.0, 0.0, 2.0],
+            Some(&[0.0, -11.4, 5.8, 2.0, 0.0, 0.0, 0.0]),
+            Some(&[0.0, -0.15, 0.0, -0.80, 0.0, 0.0, 0.0]),
+            false,
+        )
+        .unwrap();
+        arm.bus.frames.borrow_mut().clear();
+
+        arm.shut_down(false, false).unwrap();
+
+        let frames = arm.bus.frames.borrow();
+        let j2: Vec<&MockFrame> = frames.iter().filter(|f| f.device == 2).collect();
+        let j4: Vec<&MockFrame> = frames.iter().filter(|f| f.device == 4).collect();
+        assert!(j2.len() > 50, "expected full two-stage shutdown ramp, got {}", j2.len());
+        // MockBus decodes MIT frames using rs-00 scaling (17 Nm vs rs-06 60 Nm).
+        let rs06_to_mock = model("rs-00").torque / model("rs-06").torque;
+        let expected_j2_tau = -11.4 * rs06_to_mock;
+        // Tick 0 of shutdown must preserve j2 gravity feedforward (no 11.4 Nm drop shock).
+        assert!(
+            (j2[0].torque - expected_j2_tau).abs() < 0.10,
+            "first shutdown tick dropped j2 tau_ff from {expected_j2_tau:.3} to {}",
+            j2[0].torque
+        );
+        // Tick 0 of shutdown must brake j4 smoothly instead of stepping -0.80 -> 0.
+        assert!(
+            j4[0].velocity < -0.65,
+            "first shutdown tick slammed j4 velocity to {}",
+            j4[0].velocity
+        );
+        // No single-tick torque jump > 0.6 Nm (in rs-06 Nm) on j2 across the entire shutdown.
+        let max_dtau_nm = j2
+            .windows(2)
+            .map(|w| (w[1].torque - w[0].torque).abs() / rs06_to_mock)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_dtau_nm < 0.6,
+            "j2 shutdown tau_ff jump {max_dtau_nm:.3} Nm exceeds 0.6 Nm smooth limit"
+        );
+        // Final commanded torque and position arrive cleanly at home [0..0].
+        let last_j2 = j2.last().unwrap();
+        assert!(last_j2.position.abs() < 1e-2, "j2 did not reach home: {}", last_j2.position);
+        assert!(last_j2.torque.abs() < 0.05, "j2 tau_ff not faded to 0: {}", last_j2.torque);
+        // Verify two-stage unpark passed near 25 deg (~0.436 rad) with j4 already near 0.
+        let passed_unpark = j2.iter().zip(j4.iter()).any(|(f2, f4)| {
+            (f2.position - 25.0_f64.to_radians()).abs() < 0.03 && f4.position.abs() < 0.05
+        });
+        assert!(passed_unpark, "shutdown did not clear j4 via lifted unpark stage before park");
     }
 }

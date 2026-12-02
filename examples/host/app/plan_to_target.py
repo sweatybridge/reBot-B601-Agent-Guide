@@ -1393,7 +1393,9 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
                 if action == "grasp" and next_gripper < gripper - 1e-6:
                     grasp_raw.append((index, float(state["t"]), float(next_gripper)))
             gripper = next_gripper
-            hold(0.25, gripper)
+            # Hold 0.50 s after closing on a grasp so motor-7 kd/kp lag settles
+            # while all arm joints are still stationary (v = 0) before retract.
+            hold(0.50 if action == "grasp" else 0.25, gripper)
         marker_holds.append((hold_t0, state["t"]))
         if retract_above:
             current_q = np.array(waypoints[-1]["q"][:n_arm], dtype=float)
@@ -1493,10 +1495,10 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     grasp_checks = []
     for marker, close_end_t, target_q in grasp_raw:
         limit_t = next((t for t in open_starts if t > close_end_t + 1e-6), total_t)
-        t_start = close_end_t + 0.60
-        t_end = min(close_end_t + 0.85, limit_t - 0.10)
+        t_start = close_end_t + 0.30
+        t_end = min(close_end_t + 0.50, limit_t - 0.10)
         if t_end < t_start + 0.08:
-            t_start = max(close_end_t + 0.15, t_end - 0.25)
+            t_start = max(close_end_t + 0.15, t_end - 0.20)
         if t_end > t_start + 0.04:
             grasp_checks.append({
                 "marker": int(marker),
