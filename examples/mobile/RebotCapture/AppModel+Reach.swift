@@ -45,8 +45,9 @@ extension AppModel {
     // MARK: base anchor (replaces the per-frame tag pose loop + EKF)
 
     /// Solve the tag in one ARFrame and tie ARKit's world to the arm base.
-    /// Between solves, world tracking carries the pose; periodic re-anchors
-    /// correct VIO drift.
+    /// Between solves, world tracking carries the pose; adaptive re-anchoring
+    /// locks quickly (~10 Hz) before the first anchor and corrects VIO drift
+    /// at ~2 Hz once anchored.
     func reanchor(manual: Bool) async {
         guard cameraOn, cameraMode == "handheld", !reanchoring else { return }
         guard let frame = camera.currentFrame else { return }
@@ -54,6 +55,7 @@ extension AppModel {
             if manual { log("cannot anchor: ARKit tracking is \(camera.trackingText(frame))", .warn) }
             return
         }
+        if !manual && frame.timestamp == lastReanchorFrameTimestamp { return }
         let config: ReachConfig
         do {
             config = try await loadConfig()
@@ -66,25 +68,37 @@ extension AppModel {
             return
         }
         reanchoring = true
+        lastReanchorFrameTimestamp = frame.timestamp
         defer { reanchoring = false }
         let calibration = camera.calibration(frame)
         let worldFromCamera = camera.worldFromCamera(frame)
         let planeZ = config.planeZ
         let camera = self.camera
         let buffer = frame.capturedImage
+        let fullW = CVPixelBufferGetWidth(buffer)
+        let fullH = CVPixelBufferGetHeight(buffer)
         do {
-            let tagPose = try await Task.detached(priority: .userInitiated) {
-                guard let gray = camera.gray(from: buffer, maxDimension: 1440) else {
+            let tagPose: Mat4 = try await Task.detached(priority: .userInitiated) {
+                // Hardware-accelerated vImage downscale to 960 px for fast detection,
+                // then refine corners on a tight full-resolution crop only when found.
+                guard let downscaled = camera.gray(from: buffer, maxDimension: 960) else {
                     throw APIFailure(status: 0, message: "the camera has no frame")
                 }
-                return try Locate.solveTag(gray: gray, calibration: calibration, marker: marker, planeZ: planeZ)
+                if let eye = ArucoEye.detect(downscaled: downscaled,
+                                             fullWidth: fullW, fullHeight: fullH,
+                                             calibration: calibration, marker: marker,
+                                             planeZ: planeZ,
+                                             cropProvider: { x0, y0, w, h in
+                                                 camera.grayCrop(from: buffer, x0: x0, y0: y0, width: w, height: h)
+                                             }) {
+                    return eye.TBaseCam
+                }
+                throw APIFailure(status: 0, message: "the base tag is not in the frame")
             }.value
-            // The tag solve ran on the downscaled frame; solveTag rescales K,
-            // so the pose is already in this frame's camera coordinates.
             anchor = M4.mul(tagPose, M4.invert(worldFromCamera))
             if !anchorLogged || manual {
                 anchorLogged = true
-                log("base anchored: ARKit tracking now carries the pose (re-anchors every 2 s while the tag is visible)", .good)
+                log("base anchored: ARKit tracking now carries the pose (re-anchors while the tag is visible)", .good)
             }
         } catch {
             if manual { log("anchor failed: \(error)", .bad) }
@@ -92,16 +106,22 @@ extension AppModel {
     }
 
     func startReanchorLoop() {
-        guard cameraOn, cameraMode == "handheld", reanchorTimer == nil else { return }
-        reanchorTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.reanchor(manual: false) }
+        guard cameraOn, cameraMode == "handheld", reanchorTask == nil else { return }
+        lastReanchorFrameTimestamp = 0
+        reanchorTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.cameraOn, self.cameraMode == "handheld" else { break }
+                await self.reanchor(manual: false)
+                // Fast ~10 Hz polling until the initial anchor locks, then 2 Hz drift correction.
+                let delayNs: UInt64 = self.anchor == nil ? 100_000_000 : 500_000_000
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
         }
-        Task { await reanchor(manual: false) }
     }
 
     func stopReanchorLoop() {
-        reanchorTimer?.invalidate()
-        reanchorTimer = nil
+        reanchorTask?.cancel()
+        reanchorTask = nil
     }
 
     /// The pose the band, the pins and the taps use right now: T_base_cam.
@@ -156,58 +176,100 @@ extension AppModel {
         return ((u * 100).rounded() / 100, (v * 100).rounded() / 100)
     }
 
-    // MARK: tap -> marker
+    // MARK: tap -> marker / via
+
+    func addTap(at stagePoint: CGPoint, stageSize: CGSize) async {
+        if viaMode {
+            await addVia(at: stagePoint, stageSize: stageSize)
+        } else {
+            await addMarker(at: stagePoint, stageSize: stageSize)
+        }
+    }
+
+    private func locateTap(at stagePoint: CGPoint, stageSize: CGSize) async throws -> (tapped: (u: Double, v: Double), tapHeight: Double, target: TipTarget)? {
+        guard let frame = camera.currentFrame, let box = contentBox(stageSize: stageSize) else { return nil }
+        if cameraMode == "handheld" {
+            guard camera.trackingIsNormal else {
+                log("not marking: ARKit tracking is \(camera.trackingText(frame))", .warn)
+                return nil
+            }
+            guard anchor != nil else {
+                log("not marking: point the camera at the base tag to anchor first", .warn)
+                return nil
+            }
+        }
+        guard let tapped = stageToImage(stagePoint, frame: frame, box: box) else { return nil }
+        let tapHeight = height
+        let generation = markerGeneration
+        locating = true
+        defer { locating = false }
+        let config = try await loadConfig()
+        let T: Mat4
+        if cameraMode == "fixed" {
+            guard let rig = config.TBaseCam else {
+                throw APIFailure(status: 0, message: "fixed camera mode needs a fitted rig")
+            }
+            T = rig
+        } else {
+            guard let pose = displayPose else {
+                throw APIFailure(status: 0, message: "the base anchor or ARKit tracking was lost")
+            }
+            T = pose
+        }
+        if generation != markerGeneration { return nil }
+        // ARKit intrinsics on this frame's grid: no distortion, no turns.
+        let calibration = camera.calibration(frame)
+        let size = camera.frameSize ?? (width: 0, height: 0)
+        let target = try Locate.tipTarget(calibration: calibration, T: T,
+                                          u: tapped.u, v: tapped.v, planeZ: config.planeZ,
+                                          tapHeight: tapHeight, videoWidth: size.width,
+                                          videoHeight: size.height, turn: 0)
+        return (tapped, tapHeight, target)
+    }
 
     func addMarker(at stagePoint: CGPoint, stageSize: CGSize) async {
         guard cameraOn else { return }
         if calib || busy { return }
         if locating { return log("a marker is still being located", .warn) }
-        if markers.count >= 10 { return log("10 markers is the limit; clear one first", .warn) }
-        guard let frame = camera.currentFrame, let box = contentBox(stageSize: stageSize) else { return }
-        if cameraMode == "handheld" {
-            guard camera.trackingIsNormal else {
-                return log("not marking: ARKit tracking is \(camera.trackingText(frame))", .warn)
-            }
-            guard anchor != nil else {
-                return log("not marking: point the camera at the base tag to anchor first", .warn)
-            }
-        }
-        guard let tapped = stageToImage(stagePoint, frame: frame, box: box) else { return }
-        let tapHeight = height
-        let generation = markerGeneration
-        locating = true
-        defer { locating = false }
+        if markers.count >= Self.maxMarkers { return log("\(Self.maxMarkers) markers is the limit; clear one first", .warn) }
         do {
-            let config = try await loadConfig()
-            let T: Mat4
-            if cameraMode == "fixed" {
-                guard let rig = config.TBaseCam else {
-                    throw APIFailure(status: 0, message: "fixed camera mode needs a fitted rig")
-                }
-                T = rig
-            } else {
-                guard let pose = displayPose else {
-                    throw APIFailure(status: 0, message: "the base anchor or ARKit tracking was lost")
-                }
-                T = pose
-            }
-            if generation != markerGeneration { return }
-            // ARKit intrinsics on this frame's grid: no distortion, no turns.
-            let calibration = camera.calibration(frame)
-            let size = camera.frameSize ?? (width: 0, height: 0)
-            let target = try Locate.tipTarget(calibration: calibration, T: T,
-                                              u: tapped.u, v: tapped.v, planeZ: config.planeZ,
-                                              tapHeight: tapHeight, videoWidth: size.width,
-                                              videoHeight: size.height, turn: 0)
+            guard let located = try await locateTap(at: stagePoint, stageSize: stageSize) else { return }
+            let target = located.target
             let radius = (target.tip[0] * target.tip[0] + target.tip[1] * target.tip[1]).squareRoot()
-            markers.append(SequenceMarker(u: tapped.u, v: tapped.v, pixel: target.pixel,
+            markers.append(SequenceMarker(u: located.tapped.u, v: located.tapped.v, pixel: target.pixel,
                                           target: target, radius: radius))
             let point = target.tip.map { String(format: "%.3f", $0) }.joined(separator: ", ")
             let odd = markers.count % 2 == 1
-            log("marker \(markers.count) at tip [\(point)] m · \(Int((tapHeight * 1000).rounded())) mm up"
-                + (odd ? " · gripper will half-close" : " · gripper will open"), odd ? .warn : .good)
+            log("marker \(markers.count) at tip [\(point)] m · \(Int((located.tapHeight * 1000).rounded())) mm up"
+                + (odd ? " · gripper will close" : " · gripper will open"), odd ? .warn : .good)
         } catch {
             log("marker not added: \(error)", .bad)
+        }
+    }
+
+    func addVia(at stagePoint: CGPoint, stageSize: CGSize) async {
+        guard cameraOn else { return }
+        if calib || busy { return }
+        if locating { return log("a marker is still being located", .warn) }
+        guard !markers.isEmpty else {
+            return log("place a marker first: vias attach to the last marker", .warn)
+        }
+        let ownerIdx = markers.count - 1
+        if markers[ownerIdx].vias.count >= Self.maxVias {
+            return log("\(Self.maxVias) vias per marker is the limit", .warn)
+        }
+        do {
+            guard let located = try await locateTap(at: stagePoint, stageSize: stageSize) else { return }
+            guard !markers.isEmpty else { return }
+            let idx = markers.count - 1
+            let via = ViaPoint(u: located.tapped.u, v: located.tapped.v,
+                               pixel: located.target.pixel, tip: located.target.tip)
+            markers[idx].vias.append(via)
+            markers[idx].target.via = markers[idx].vias.map(\.tip)
+            let point = located.target.tip.map { String(format: "%.3f", $0) }.joined(separator: ", ")
+            log("via \(markers[idx].vias.count) to reach marker \(markers.count) at tip [\(point)] m · \(Int((located.tapHeight * 1000).rounded())) mm up · pass-through", .good)
+        } catch {
+            log("via not added: \(error)", .bad)
         }
     }
 
@@ -244,11 +306,12 @@ extension AppModel {
         let planeZ = config.planeZ
         let hoverM = height
         let tipM = config.tipM
-        let key = "\(planeZ)|\(hoverM)|\(tipM)"
+        let axis = topDown ? "x+" : "current"
+        let key = "\(planeZ)|\(hoverM)|\(tipM)|\(axis)"
         if key == bandKey, reachBand != nil { return }
         bandTask?.cancel()
         let task = Task.detached(priority: .userInitiated) {
-            ArmModel.computeReachBand(planeZ: planeZ, hoverM: hoverM, tipM: tipM)
+            ArmModel.computeReachBand(planeZ: planeZ, hoverM: hoverM, tipM: tipM, toolAxis: axis)
         }
         bandTask = Task {
             let band = await task.value
@@ -259,6 +322,14 @@ extension AppModel {
             else { self.reachError = "" }
         }
         await bandTask?.value
+    }
+
+    /// Recompute the reach band immediately (e.g. after switching gripper mode).
+    func recomputeBandNow() {
+        heightCoalesce?.cancel()
+        heightCoalesce = nil
+        guard reachOn, let config else { return }
+        Task { await recomputeBand(config: config) }
     }
 
     /// Coalesce a height drag into one band recompute per ~110 ms, trailing.
@@ -276,6 +347,13 @@ extension AppModel {
 
     // MARK: projection (ARKit intrinsics + displayTransform)
 
+    /// Project a base-frame point to image pixels with the live pose.
+    func projectImagePixel(_ point: Vec3) -> [Double]? {
+        guard let frame = camera.currentFrame, let pose = displayPose else { return nil }
+        guard let pixel = CameraGeometry.project(camera.intrinsics(frame), pose: Pose(T: pose), point: point) else { return nil }
+        return [pixel.u, pixel.v]
+    }
+
     /// Project a base-frame point to a stage point with the live pose (pins).
     func projectPoint(_ point: Vec3, stageSize: CGSize) -> CGPoint? {
         guard let frame = camera.currentFrame, let pose = displayPose,
@@ -284,35 +362,86 @@ extension AppModel {
         return imageToStage(u: pixel.u, v: pixel.v, frame: frame, box: box)
     }
 
+    struct ReachRings {
+        var nominalOuter: [CGPoint]
+        var nominalInner: [CGPoint]
+        var extOuter: [CGPoint]
+        var extInner: [CGPoint]
+        var hasNominal: Bool
+        var hasYellowInner: Bool
+        var hasYellowOuter: Bool
+        var base: CGPoint?
+    }
+
     /// The band's ring points in stage coordinates, for the Canvas overlay.
-    func reachRingPoints(stageSize: CGSize) -> (outer: [CGPoint], inner: [CGPoint], base: CGPoint?)? {
+    func reachRingPoints(stageSize: CGSize) -> ReachRings? {
         guard reachOn, let band = reachBand, let frame = camera.currentFrame,
               let pose = displayPose, let box = contentBox(stageSize: stageSize) else { return nil }
         let intrinsics = camera.intrinsics(frame)
         let poseValue = Pose(T: pose)
+        let samples = 128
         func ringPoint(radius: Double, angle: Double) -> CGPoint? {
             let point: Vec3 = [radius * cos(angle), radius * sin(angle), band.tipHeight]
             guard let pixel = CameraGeometry.project(intrinsics, pose: poseValue, point: point) else { return nil }
             return imageToStage(u: pixel.u, v: pixel.v, frame: frame, box: box)
         }
-        let samples = 128
-        var outer: [CGPoint] = []
-        var inner: [CGPoint] = []
-        for index in 0...samples {
-            let angle = -band.sector + (2 * band.sector * Double(index)) / Double(samples)
-            if let far = ringPoint(radius: band.outer, angle: angle) { outer.append(far) }
-            if let near = ringPoint(radius: band.inner, angle: angle) { inner.append(near) }
+        func sampleRing(radius: Double) -> [CGPoint] {
+            var pts: [CGPoint] = []
+            pts.reserveCapacity(samples + 1)
+            for index in 0...samples {
+                let angle = -band.sector + (2 * band.sector * Double(index)) / Double(samples)
+                if let pt = ringPoint(radius: radius, angle: angle) { pts.append(pt) }
+            }
+            return pts
         }
         let base = ringPoint(radius: 0, angle: 0)
-        return (outer, inner, base)
+        if let nom = band.nominal {
+            let hasYellowInner = band.inner < nom.inner - 0.005
+            let hasYellowOuter = band.outer > nom.outer + 0.005
+            return ReachRings(
+                nominalOuter: sampleRing(radius: nom.outer),
+                nominalInner: sampleRing(radius: nom.inner),
+                extOuter: hasYellowOuter ? sampleRing(radius: band.outer) : [],
+                extInner: hasYellowInner ? sampleRing(radius: band.inner) : [],
+                hasNominal: true,
+                hasYellowInner: hasYellowInner,
+                hasYellowOuter: hasYellowOuter,
+                base: base)
+        } else {
+            return ReachRings(
+                nominalOuter: [],
+                nominalInner: [],
+                extOuter: sampleRing(radius: band.outer),
+                extInner: sampleRing(radius: band.inner),
+                hasNominal: false,
+                hasYellowInner: false,
+                hasYellowOuter: false,
+                base: base)
+        }
     }
 
-    var reachLegend: (first: String, second: String)? {
+    var reachLegend: (first: String, second: String, isNominal: Bool)? {
         guard let band = reachBand, let config else { return nil }
         let label = cameraMode == "fixed" ? "fixed rig" : "ARKit + tag anchor"
+        let isTopDown = band.toolAxis == "x+"
+        let nom = band.nominal
+        let hasYellowInner = nom.map { band.inner < $0.inner - 0.005 } ?? false
+        let hasYellowOuter = nom.map { band.outer > $0.outer + 0.005 } ?? false
+        let pitchHint: String
+        if nom == nil {
+            let deg = Int(band.extendedPitchDeg.rounded())
+            pitchHint = "pitched \(deg)°"
+        } else if hasYellowInner || hasYellowOuter {
+            pitchHint = isTopDown ? "90° / yellow 60°" : "0° / yellow ≤30°"
+        } else {
+            pitchHint = ""
+        }
         let first = String(format: "arm reach · %.2f–%.2f m", band.inner, band.outer)
-        let second = "tip \(Int(((band.tipHeight - config.planeZ) * 1000).rounded())) mm up · " + label
-        return (first, second)
+            + (isTopDown ? " · top-down" : "")
+        let second = "tip \(Int(((band.tipHeight - config.planeZ) * 1000).rounded())) mm up"
+            + (pitchHint.isEmpty ? "" : " · \(pitchHint)")
+            + " · " + label
+        return (first, second, nom != nil)
     }
 
     /// The message the empty overlay shows.
@@ -338,5 +467,14 @@ extension AppModel {
         }
         guard let frame = camera.currentFrame, let box = contentBox(stageSize: stageSize) else { return nil }
         return imageToStage(u: marker.pixel[0], v: marker.pixel[1], frame: frame, box: box)
+    }
+
+    /// A via pin's stage position: live projection first, tap pixel fallback.
+    func viaStagePoint(_ via: ViaPoint, stageSize: CGSize) -> CGPoint? {
+        if let live = projectPoint(via.tip, stageSize: stageSize) {
+            return live
+        }
+        guard let frame = camera.currentFrame, let box = contentBox(stageSize: stageSize) else { return nil }
+        return imageToStage(u: via.pixel[0], v: via.pixel[1], frame: frame, box: box)
     }
 }

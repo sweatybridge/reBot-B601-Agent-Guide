@@ -12,7 +12,7 @@ import RebotCore
 struct StageView: View {
     @EnvironmentObject var model: AppModel
     @State private var dragStart: CGPoint?
-    @State private var dragStartHeight = 0.10
+    @State private var dragStartHeight = 0.04
     @State private var wasAdjusting = false
 
     var body: some View {
@@ -82,6 +82,12 @@ struct StageView: View {
                             pin(index: index + 1, marker: marker)
                                 .position(point)
                         }
+                        ForEach(Array(marker.vias.enumerated()), id: \.element.id) { viaIndex, via in
+                            if let viaPoint = model.viaStagePoint(via, stageSize: size) {
+                                viaPin(markerIndex: index + 1, viaIndex: viaIndex)
+                                    .position(viaPoint)
+                            }
+                        }
                     }
                     .opacity(model.busy || model.locating ? 0.5 : 1)
                     .allowsHitTesting(false)
@@ -91,8 +97,13 @@ struct StageView: View {
     }
 
     private func pin(index: Int, marker: SequenceMarker) -> some View {
-        let odd = index % 2 == 1
-        let color = odd ? Theme.warn : Theme.good
+        let act = marker.target.action ?? (index % 2 == 1 ? "grasp" : "release")
+        let color: Color = (act == "grasp" || act == "press")
+            ? Theme.warn
+            : (act == "release" ? Theme.good : Theme.accent)
+        let outlineColor: Color? = marker.adjusted
+            ? Theme.adjusted
+            : (marker.radius > 0.75 ? Theme.bad : nil)
         return Text("\(index)")
             .font(.system(size: 14, weight: .bold))
             .foregroundColor(color)
@@ -101,13 +112,45 @@ struct StageView: View {
             .clipShape(Circle())
             .overlay(Circle().stroke(color, lineWidth: 2))
             .overlay(
-                Circle().stroke(Theme.bad, lineWidth: 2).padding(-4)
-                    .opacity(marker.radius > 0.75 ? 1 : 0)
+                Circle().stroke(outlineColor ?? .clear, lineWidth: 2).padding(-4)
+                    .opacity(outlineColor != nil ? 1 : 0)
             )
             .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
     }
 
+    private func viaPin(markerIndex: Int, viaIndex: Int) -> some View {
+        let letter = String(UnicodeScalar(97 + viaIndex)!)
+        return Text("\(markerIndex)\(letter)")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundColor(Theme.accent)
+            .frame(width: 26, height: 26)
+            .background(Theme.bg.opacity(0.55))
+            .clipShape(Circle())
+            .overlay(Circle().stroke(Theme.accent, style: StrokeStyle(lineWidth: 2, dash: [4, 3])))
+            .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+    }
+
     // MARK: reach canvas
+
+    private func fillAnnulus(outer: [CGPoint], inner: [CGPoint], color: Color, opacity: Double,
+                             context: inout GraphicsContext) {
+        guard outer.count > 1, inner.count > 1 else { return }
+        var band = Path()
+        band.move(to: outer[0])
+        for point in outer.dropFirst() { band.addLine(to: point) }
+        for point in inner.reversed() { band.addLine(to: point) }
+        band.closeSubpath()
+        context.fill(band, with: .color(color.opacity(opacity)))
+    }
+
+    private func strokeRing(_ ring: [CGPoint], color: Color, context: inout GraphicsContext) {
+        guard ring.count > 1 else { return }
+        let dash = StrokeStyle(lineWidth: 2, dash: [7, 5])
+        var path = Path()
+        path.move(to: ring[0])
+        for point in ring.dropFirst() { path.addLine(to: point) }
+        context.stroke(path, with: .color(color.opacity(0.95)), style: dash)
+    }
 
     private func drawReach(context: inout GraphicsContext, size: CGSize) {
         guard model.reachOn else { return }
@@ -120,24 +163,28 @@ struct StageView: View {
         var context = context
         context.clip(to: Path(CGRect(x: box.left, y: box.top, width: box.width, height: box.height)))
 
-        if rings.outer.count > 1 && rings.inner.count > 1 {
-            var band = Path()
-            band.move(to: rings.outer[0])
-            for point in rings.outer.dropFirst() { band.addLine(to: point) }
-            for point in rings.inner.reversed() { band.addLine(to: point) }
-            band.closeSubpath()
-            context.fill(band, with: .color(Theme.good.opacity(0.14)))
+        if rings.hasNominal {
+            if rings.hasYellowInner {
+                fillAnnulus(outer: rings.nominalInner, inner: rings.extInner, color: Theme.warn, opacity: 0.14, context: &context)
+                strokeRing(rings.extInner, color: Theme.warn, context: &context)
+            }
+            if rings.hasYellowOuter {
+                fillAnnulus(outer: rings.extOuter, inner: rings.nominalOuter, color: Theme.warn, opacity: 0.14, context: &context)
+                strokeRing(rings.extOuter, color: Theme.warn, context: &context)
+            }
+            fillAnnulus(outer: rings.nominalOuter, inner: rings.nominalInner, color: Theme.good, opacity: 0.15, context: &context)
+            strokeRing(rings.nominalOuter, color: Theme.good, context: &context)
+            strokeRing(rings.nominalInner, color: Theme.good, context: &context)
+        } else {
+            fillAnnulus(outer: rings.extOuter, inner: rings.extInner, color: Theme.warn, opacity: 0.15, context: &context)
+            strokeRing(rings.extOuter, color: Theme.warn, context: &context)
+            strokeRing(rings.extInner, color: Theme.warn, context: &context)
         }
-        let dash = StrokeStyle(lineWidth: 2, dash: [7, 5])
-        for ring in [rings.outer, rings.inner] where ring.count > 1 {
-            var path = Path()
-            path.move(to: ring[0])
-            for point in ring.dropFirst() { path.addLine(to: point) }
-            context.stroke(path, with: .color(Theme.good.opacity(0.95)), style: dash)
-        }
+
         if let base = rings.base {
+            let dotColor = rings.hasNominal ? Theme.good : Theme.warn
             context.fill(Path(ellipseIn: CGRect(x: base.x - 4, y: base.y - 4, width: 8, height: 8)),
-                         with: .color(Theme.good.opacity(0.95)))
+                         with: .color(dotColor.opacity(0.95)))
         }
         if let legend = model.reachLegend {
             let first = Text(legend.first).font(.system(size: 12.5, weight: .medium))
@@ -147,10 +194,17 @@ struct StageView: View {
             let rect = CGRect(x: box.left + 12, y: box.top + 12, width: width + 22, height: 46)
             let boxPath = Path(roundedRect: rect, cornerRadius: 9)
             context.fill(boxPath, with: .color(Color(red: 16 / 255, green: 20 / 255, blue: 26 / 255).opacity(0.86)))
-            context.stroke(boxPath, with: .color(Theme.good.opacity(0.5)), lineWidth: 1)
-            context.draw(first.foregroundColor(Color(red: 0xcf / 255, green: 0xe9 / 255, blue: 0xdd / 255)),
+            let borderColor = legend.isNominal ? Theme.good : Theme.warn
+            context.stroke(boxPath, with: .color(borderColor.opacity(0.5)), lineWidth: 1)
+            let firstColor = legend.isNominal
+                ? Color(red: 0xcf / 255, green: 0xe9 / 255, blue: 0xdd / 255)
+                : Color(red: 0xf7 / 255, green: 0xdc / 255, blue: 0x9c / 255)
+            let secondColor = legend.isNominal
+                ? Color(red: 0x95 / 255, green: 0xc9 / 255, blue: 0xb0 / 255)
+                : Color(red: 0xe3 / 255, green: 0xbe / 255, blue: 0x68 / 255)
+            context.draw(first.foregroundColor(firstColor),
                          at: CGPoint(x: rect.minX + 11, y: rect.minY + 8), anchor: .topLeading)
-            context.draw(second.foregroundColor(Color(red: 0x95 / 255, green: 0xc9 / 255, blue: 0xb0 / 255)),
+            context.draw(second.foregroundColor(secondColor),
                          at: CGPoint(x: rect.minX + 11, y: rect.minY + 26), anchor: .topLeading)
         }
     }
@@ -201,7 +255,7 @@ struct StageView: View {
                     if model.depthTapPending {
                         Task { await model.depthAnchorTap(at: start, stageSize: size) }
                     } else {
-                        Task { await model.addMarker(at: start, stageSize: size) }
+                        Task { await model.addTap(at: start, stageSize: size) }
                     }
                 } else if abs(model.height - dragStartHeight) > 1e-9 {
                     model.log("arm height \(model.heightLabel) above the worktop", .good)

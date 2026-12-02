@@ -22,6 +22,22 @@ struct LogLine: Identifiable {
     let kind: LogKind
 }
 
+struct ViaPoint: Identifiable {
+    let id = UUID()
+    var u: Double
+    var v: Double
+    var pixel: [Double]
+    var tip: [Double]
+}
+
+struct OriginalMarker {
+    var tip: [Double]
+    var pixel: [Double]
+    var u: Double
+    var v: Double
+    var radius: Double
+}
+
 struct SequenceMarker: Identifiable {
     let id = UUID()
     var u: Double
@@ -29,6 +45,9 @@ struct SequenceMarker: Identifiable {
     var pixel: [Double]
     var target: TipTarget
     var radius: Double
+    var vias: [ViaPoint] = []
+    var adjusted = false
+    var original: OriginalMarker?
 }
 
 @MainActor
@@ -41,8 +60,11 @@ final class AppModel: ObservableObject {
     @Published var health: Health?
     @Published var hostOK = false
     @Published var serverText = "connecting"
+    @Published var lastHealthError = ""
     var modeInitialized = false
     var rigFingerprint: String?
+    private var lastLoggedHealthError = ""
+    private var settingsProbeTask: Task<Void, Never>?
 
     // camera / mode
     @Published var cameraOn = false
@@ -54,17 +76,23 @@ final class AppModel: ObservableObject {
     @Published var anchor: Mat4?
     @Published var depthTapPending = false
     @Published var reanchoring = false
-    var reanchorTimer: Timer?
+    var reanchorTask: Task<Void, Never>?
+    var lastReanchorFrameTimestamp: TimeInterval = 0
     var anchorLogged = false
 
     // markers
     @Published var markers: [SequenceMarker] = []
     @Published var locating = false
+    @Published var viaMode = false
     var markerGeneration = 0
+    static let maxMarkers = 10
+    static let maxVias = 5
 
-    // height
-    @Published var height = 0.10
+    // height & gripper orientation
+    @Published var height = 0.04
     @Published var adjusting = false
+    @Published var topDown = false
+    var savedHeight: (horizontal: Double?, vertical: Double?) = (nil, nil)
     var heightMin = 0.0
     var heightMax = 0.60
     var heightTouched = false
@@ -77,6 +105,7 @@ final class AppModel: ObservableObject {
     @Published var calibCount = 0
     @Published var busy = false
     @Published var busyText = ""
+    @Published var busyAction = ""
 
     // reach
     @Published var reachOn = false
@@ -128,14 +157,28 @@ final class AppModel: ObservableObject {
     // MARK: settings / api
 
     private func settingsChanged() {
-        // objectWillChange fires before the value lands; rebuild next runloop.
+        // objectWillChange fires before the value lands; rebuild next runloop
+        // and re-probe /health after a short debounce so typing a URL settles.
         DispatchQueue.main.async { [self] in
             rebuildAPI()
             invalidateConfig()
             modeInitialized = false
             rigFingerprint = nil
             health = nil
+            lastLoggedHealthError = ""
+            settingsProbeTask?.cancel()
+            settingsProbeTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
+                await self?.healthTick()
+            }
         }
+    }
+
+    func probeHostNow() async {
+        settingsProbeTask?.cancel()
+        lastLoggedHealthError = ""
+        await healthTick()
     }
 
     private func rebuildAPI() {
@@ -155,6 +198,7 @@ final class AppModel: ObservableObject {
         guard let api else {
             hostOK = false
             serverText = "set the host"
+            lastHealthError = ""
             return
         }
         do {
@@ -172,17 +216,30 @@ final class AppModel: ObservableObject {
                 invalidateConfig()
                 if reachOn { Task { await applyReach() } }
             }
-            let minZ = data.minZ ?? data.hoverM ?? 0.10
             let planeZ = data.planeZ ?? 0
-            heightMin = max(0, minZ - planeZ)
-            heightMax = max(heightMin, 0.60)
-            applyHeight(height)
-            if let hover = data.hoverM { adoptHeight(hover) }
+            let defaultH = topDown
+                ? (data.verticalHoverM ?? 0.0)
+                : (data.hoverM ?? 0.04)
+            let minZ = topDown
+                ? (data.verticalMinZ ?? (planeZ + defaultH))
+                : (data.minZ ?? data.hoverM ?? 0.04)
+            setHeightRange(min: max(0, minZ - planeZ), max: 0.60)
+            adoptHeight(defaultH)
             hostOK = true
+            lastHealthError = ""
+            lastLoggedHealthError = ""
             serverText = "host ok" + (data.latest.map { " / " + String($0.suffix(6)) } ?? "")
         } catch {
+            // Ignore cancellation caused by rebuilding the API client mid-edit.
+            if let urlErr = error as? URLError, urlErr.code == .cancelled { return }
+            let reason = "\(error)"
             hostOK = false
-            serverText = "host unreachable"
+            lastHealthError = reason
+            serverText = reason.hasPrefix("TLS") ? "TLS untrusted" : "host unreachable"
+            if reason != lastLoggedHealthError {
+                lastLoggedHealthError = reason
+                log("host check: \(reason)", .warn)
+            }
         }
     }
 
@@ -191,6 +248,9 @@ final class AppModel: ObservableObject {
     func setCameraMode(_ mode: String, announce: Bool) {
         let fixed = mode == "fixed"
         cameraMode = fixed ? "fixed" : "handheld"
+        if cameraOn {
+            if fixed { stopReanchorLoop() } else { startReanchorLoop() }
+        }
         if reachOn { Task { await applyReach() } }
         guard announce else { return }
         log(fixed
@@ -252,7 +312,13 @@ final class AppModel: ObservableObject {
         return camera.trackingText(frame)
     }
 
-    // MARK: height
+    // MARK: height & gripper mode
+
+    func setHeightRange(min minimum: Double, max maximum: Double) {
+        if minimum.isFinite { heightMin = max(0.0, minimum) }
+        if maximum.isFinite { heightMax = max(heightMin, maximum) }
+        applyHeight(height)
+    }
 
     func applyHeight(_ value: Double) {
         guard value.isFinite else { return }
@@ -273,23 +339,144 @@ final class AppModel: ObservableObject {
     }
 
     var heightLabel: String {
-        let cm = (height * 1000).rounded() / 10
+        Self.formatHeight(height)
+    }
+
+    static func formatHeight(_ meters: Double) -> String {
+        let cm = (meters * 1000).rounded() / 10
         return (cm == cm.rounded() ? String(format: "%.0f", cm) : String(format: "%.1f", cm)) + " cm"
     }
 
-    // MARK: markers
+    @discardableResult
+    func setTopDownMode(_ nextTopDown: Bool, silent: Bool) -> Bool {
+        if topDown == nextTopDown { return false }
+        if topDown {
+            savedHeight.vertical = height
+        } else {
+            savedHeight.horizontal = height
+        }
+        topDown = nextTopDown
+        let planeZ = health?.planeZ ?? config?.planeZ ?? 0
+        let modeDefault = topDown
+            ? (health?.verticalHoverM ?? config?.verticalHoverM ?? 0.0)
+            : (health?.hoverM ?? config?.hoverM ?? 0.04)
+        let modeMinZ = topDown
+            ? (health?.verticalMinZ ?? config?.verticalMinZ ?? (planeZ + modeDefault))
+            : (health?.minZ ?? config?.minZ ?? (planeZ + modeDefault))
+        setHeightRange(min: max(0, modeMinZ - planeZ), max: 0.60)
+        let restored = topDown ? savedHeight.vertical : savedHeight.horizontal
+        setHeightLive(restored ?? modeDefault)
+        recomputeBandNow()
+        if !silent {
+            log(topDown
+                ? "gripper: top-down orientation with vertical descend (height \(heightLabel))"
+                : "gripper: horizontal orientation with front slide-in (height \(heightLabel))", .warn)
+        }
+        return true
+    }
+
+    func toggleGripperMode() {
+        guard !busy else { return log("wait for the sequence to finish", .warn) }
+        _ = setTopDownMode(!topDown, silent: false)
+    }
+
+    // MARK: markers & vias
+
+    func toggleViaMode() {
+        guard !busy else { return log("wait for the sequence to finish", .warn) }
+        viaMode.toggle()
+        log(viaMode
+            ? "via mode: taps add pass-through points on the way to the last marker"
+            : "via mode off: taps add markers again", .warn)
+    }
 
     func clearMarkers() {
         markerGeneration += 1
         markers.removeAll()
     }
 
-    @discardableResult
-    func clearLastMarker() -> Bool {
-        if locating || markers.isEmpty { return false }
+    /// Undo in reverse order: restore an auto-adjusted marker's original tap
+    /// first; otherwise remove the last via of the last marker, then the marker.
+    func clearLastMarker() -> String? {
+        if locating || markers.isEmpty { return nil }
         markerGeneration += 1
+        for i in stride(from: markers.count - 1, through: 0, by: -1) {
+            if markers[i].adjusted, let orig = markers[i].original {
+                markers[i].target.tip = orig.tip
+                markers[i].radius = orig.radius
+                markers[i].pixel = orig.pixel
+                markers[i].target.pixel = orig.pixel
+                markers[i].u = orig.u
+                markers[i].v = orig.v
+                markers[i].adjusted = false
+                markers[i].original = nil
+                return "adjustment on marker \(i + 1)"
+            }
+        }
+        let lastIdx = markers.count - 1
+        if !markers[lastIdx].vias.isEmpty {
+            let viaIndex = markers[lastIdx].vias.count - 1
+            markers[lastIdx].vias.removeLast()
+            if markers[lastIdx].vias.isEmpty {
+                markers[lastIdx].target.via = nil
+            } else {
+                markers[lastIdx].target.via = markers[lastIdx].vias.map(\.tip)
+            }
+            let letter = String(UnicodeScalar(97 + viaIndex)!)
+            return "via \(letter) of marker \(markers.count)"
+        }
         markers.removeLast()
-        return true
+        return "marker \(markers.count + 1)"
+    }
+
+    /// Snap a 1-based marker to a planner-verified reachable [x, y, z] tip,
+    /// preserving `original` so Clear marker restores the user's tap first.
+    func updateMarkerTip(_ markerNumber: Int, newTip: [Double]) -> (index: Int, tip: [Double])? {
+        let idx = markerNumber - 1
+        guard idx >= 0, idx < markers.count,
+              newTip.count == 3, newTip.allSatisfy(\.isFinite) else { return nil }
+        if markers[idx].original == nil {
+            markers[idx].original = OriginalMarker(
+                tip: markers[idx].target.tip,
+                pixel: markers[idx].pixel,
+                u: markers[idx].u,
+                v: markers[idx].v,
+                radius: markers[idx].radius)
+        }
+        markers[idx].target.tip = newTip
+        markers[idx].radius = hypot(newTip[0], newTip[1])
+        if let projected = projectImagePixel(newTip) {
+            markers[idx].pixel = projected
+            markers[idx].target.pixel = projected
+            markers[idx].u = projected[0]
+            markers[idx].v = projected[1]
+        }
+        markers[idx].adjusted = true
+        return (idx + 1, newTip)
+    }
+
+    /// Preview-only auto-snap for planner refusal advice; never auto-executes.
+    func applySequenceAdvice(_ advice: SequenceAdvice) -> String? {
+        if advice.kind == "tip", let tip = advice.tip, tip.count == 3 {
+            let markerIdx = advice.marker ?? 1
+            guard let updated = updateMarkerTip(markerIdx, newTip: tip) else { return nil }
+            var axisNote = ""
+            if advice.toolAxis == "x+" || advice.toolAxis == "z-" {
+                let wantTopDown = advice.toolAxis == "x+"
+                if setTopDownMode(wantTopDown, silent: true) {
+                    axisNote = " and switched to " + (wantTopDown ? "top-down" : "horizontal")
+                }
+            }
+            let pt = updated.tip.map { String(format: "%.3f", $0) }.joined(separator: ", ")
+            let dist = advice.distanceMm.map { $0.isFinite ? "\(Int($0.rounded())) mm " : "" } ?? ""
+            return "Adjusted marker \(updated.index) by \(dist)to nearest reachable point [\(pt)] m\(axisNote) — check the pin and tap Move arm to run (or Clear to revert)"
+        }
+        if advice.kind == "tool_axis", advice.toolAxis == "x+" || advice.toolAxis == "z-" {
+            let wantTopDown = advice.toolAxis == "x+"
+            guard setTopDownMode(wantTopDown, silent: true) else { return nil }
+            return "Switched gripper to \(wantTopDown ? "top-down" : "horizontal") (verified reachable for marker \(advice.marker ?? 1)) — tap Move arm to run"
+        }
+        return nil
     }
 
     // MARK: calibration mode
@@ -348,18 +535,36 @@ final class AppModel: ObservableObject {
         ]
     }
 
-    // MARK: move arm
+    // MARK: move arm / undo
 
     func moveArm() async {
+        await startSequence(reverse: false)
+    }
+
+    func undoSequence() async {
+        await startSequence(reverse: true)
+    }
+
+    func startSequence(reverse: Bool = false) async {
         guard !busy, cameraOn, !markers.isEmpty, let api else { return }
+        let targets = reverse
+            ? Locate.reverseTargets(markers.map(\.target))
+            : markers.map(\.target)
+        let options = topDown
+            ? SequenceOptions(toolAxis: "x+", entry: "vertical")
+            : SequenceOptions(toolAxis: "current", entry: "front")
+        let prefix = reverse ? "undo: " : ""
         busy = true
+        busyAction = reverse ? "undo" : "move"
         busyText = "Planning..."
-        defer { busy = false; busyText = "" }
+        defer { busy = false; busyAction = ""; busyText = "" }
         do {
-            let response = try await api.sequence(targets: markers.map { $0.target })
+            let response = try await api.sequence(targets: targets, options: options)
             let plan = response.plan
             let summary = plan?.summary
-            log("planned \(summary?.markers ?? markers.count) markers · \(summary?.waypoints ?? 0) waypoints · \(String(format: "%.1f", summary?.durationS ?? 0)) s", .good)
+            let count = summary?.markers ?? markers.count
+            let countLabel = reverse ? "\(count) markers in reverse" : "\(count) markers"
+            log("\(prefix)planned \(countLabel) · \(summary?.waypoints ?? 0) waypoints · \(String(format: "%.1f", summary?.durationS ?? 0)) s", .good)
             if response.execute != true {
                 log("execution is off on the host; the trajectory is written to out/ only", .warn)
                 return
@@ -368,11 +573,17 @@ final class AppModel: ObservableObject {
                 throw APIFailure(status: 0, message: "the plan has no id")
             }
             busyText = "Moving..."
-            log("starting \(planID) on the arm", .warn)
+            log("\(prefix)starting \(planID) on the arm", .warn)
             _ = try await api.execute(planID: planID)
-            log("arm finished: \(planID)", .good)
+            log((reverse ? "undo finished: " : "arm finished: ") + planID, .good)
+        } catch let failure as APIFailure {
+            if !reverse, let advice = failure.advice, let note = applySequenceAdvice(advice) {
+                log(note, .warn)
+                return
+            }
+            log((reverse ? "undo failed: " : "sequence failed: ") + failure.message, .bad)
         } catch {
-            log("sequence failed: \(error)", .bad)
+            log((reverse ? "undo failed: " : "sequence failed: ") + "\(error)", .bad)
         }
     }
 

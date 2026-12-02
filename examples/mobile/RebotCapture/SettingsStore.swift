@@ -37,16 +37,25 @@ final class SettingsStore: ObservableObject {
         return SecCertificateCreateWithData(nil, caDER as CFData)
     }
 
-    /// Accepts DER (.cer/.der) or PEM (.pem/.crt) certificate data.
+    /// Accepts DER (.cer/.der) or PEM (.pem/.crt) certificate data (including CRLF
+    /// line endings and multi-cert chains, preferring the root/CA certificate).
     func importCA(data: Data) -> Bool {
-        var der = data
-        if let text = String(data: data, encoding: .utf8), text.contains("-----BEGIN") {
-            let lines = text.split(separator: "\n").filter { !$0.hasPrefix("-----") }
-            guard let decoded = Data(base64Encoded: lines.joined()) else { return false }
-            der = decoded
+        if let text = String(data: data, encoding: .utf8), text.contains("-----BEGIN CERTIFICATE-----") {
+            var certs: [Data] = []
+            for chunk in text.components(separatedBy: "-----BEGIN CERTIFICATE-----").dropFirst() {
+                guard let body = chunk.components(separatedBy: "-----END CERTIFICATE-----").first else { continue }
+                if let der = Data(base64Encoded: body, options: .ignoreUnknownCharacters),
+                   SecCertificateCreateWithData(nil, der as CFData) != nil {
+                    certs.append(der)
+                }
+            }
+            // make_cert.py writes leaf + CA into cert.pem, while ca.pem has just the CA.
+            guard let chosen = certs.last else { return false }
+            caDER = chosen
+            return true
         }
-        guard SecCertificateCreateWithData(nil, der as CFData) != nil else { return false }
-        caDER = der
+        guard SecCertificateCreateWithData(nil, data as CFData) != nil else { return false }
+        caDER = data
         return true
     }
 }

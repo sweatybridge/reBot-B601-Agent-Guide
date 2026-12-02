@@ -181,7 +181,8 @@ final class ArmModelTests: XCTestCase {
             let planeZ = (dict["planeZ"] as! NSNumber).doubleValue
             let hoverM = (dict["hoverM"] as! NSNumber).doubleValue
             let tipM = (dict["tipM"] as! NSNumber).doubleValue
-            let band = ArmModel.computeReachBand(planeZ: planeZ, hoverM: hoverM, tipM: tipM)
+            let toolAxis = dict["toolAxis"] as? String
+            let band = ArmModel.computeReachBand(planeZ: planeZ, hoverM: hoverM, tipM: tipM, toolAxis: toolAxis)
             if dict["band"] is NSNull {
                 XCTAssertNil(band)
                 continue
@@ -196,8 +197,56 @@ final class ArmModelTests: XCTestCase {
             assertClose(band.sector, (expected["sector"] as! NSNumber).doubleValue, 1e-12, "band.sector")
             assertClose(band.tipHeight, (expected["tipHeight"] as! NSNumber).doubleValue, 1e-12, "band.tipHeight")
             assertClose(band.flangeZ, (expected["flangeZ"] as! NSNumber).doubleValue, 1e-12, "band.flangeZ")
-            print("band(\(planeZ), \(hoverM), \(tipM)): swift \(band.inner)-\(band.outer) vs js \(expected["inner"]!)-\(expected["outer"]!)")
+            XCTAssertEqual(band.toolAxis, expected["toolAxis"] as? String)
+            assertClose(band.nominalPitchDeg, (expected["nominalPitchDeg"] as! NSNumber).doubleValue, 1e-12, "band.nominalPitchDeg")
+            assertClose(band.extendedPitchDeg, (expected["extendedPitchDeg"] as! NSNumber).doubleValue, 1e-12, "band.extendedPitchDeg")
+            if expected["nominal"] is NSNull {
+                XCTAssertNil(band.nominal)
+            } else if let nom = expected["nominal"] as? [String: Any] {
+                XCTAssertNotNil(band.nominal)
+                assertClose(band.nominal!.inner, (nom["inner"] as! NSNumber).doubleValue, 0.0101, "band.nominal.inner")
+                assertClose(band.nominal!.outer, (nom["outer"] as! NSNumber).doubleValue, 0.0101, "band.nominal.outer")
+            }
+            print("band(\(planeZ), \(hoverM), \(tipM), \(toolAxis ?? "current")): swift \(band.inner)-\(band.outer) vs js \(expected["inner"]!)-\(expected["outer"]!)")
         }
+    }
+
+    func testReverseTargetsAndAPIModels() throws {
+        let fixture = fixtureJSON("arm")
+        let rev = fixture["reverseTargets"] as! [String: Any]
+        let inputData = try JSONSerialization.data(withJSONObject: rev["input"]!)
+        let expectedData = try JSONSerialization.data(withJSONObject: rev["output"]!)
+        let input = try JSONDecoder().decode([TipTarget].self, from: inputData)
+        let expected = try JSONDecoder().decode([TipTarget].self, from: expectedData)
+        let got = Locate.reverseTargets(input)
+        XCTAssertEqual(got, expected)
+
+        // Verify SequenceRequest encoding and SequenceResponse advice decoding.
+        let req = SequenceRequest(targets: got, options: SequenceOptions(toolAxis: "x+", entry: "vertical"))
+        let reqData = try JSONEncoder().encode(req)
+        let reqObj = try JSONSerialization.jsonObject(with: reqData) as! [String: Any]
+        let opts = reqObj["options"] as! [String: String]
+        XCTAssertEqual(opts["tool_axis"], "x+")
+        XCTAssertEqual(opts["entry"], "vertical")
+
+        let respJSON = """
+        {"ok":false,"error":"IK failed","advice":{"kind":"tip","marker":2,"tip":[0.32,0.11,0.04],"distance_mm":14.2,"tool_axis":"x+"}}
+        """.data(using: .utf8)!
+        let resp = try JSONDecoder().decode(SequenceResponse.self, from: respJSON)
+        XCTAssertEqual(resp.ok, false)
+        XCTAssertEqual(resp.advice?.kind, "tip")
+        XCTAssertEqual(resp.advice?.marker, 2)
+        XCTAssertEqual(resp.advice?.tip, [0.32, 0.11, 0.04])
+        XCTAssertEqual(resp.advice?.distanceMm, 14.2)
+        XCTAssertEqual(resp.advice?.toolAxis, "x+")
+
+        let healthJSON = """
+        {"ok":true,"plane_z":0.0,"hover_m":0.04,"min_z":0.04,"vertical_hover_m":0.0,"vertical_min_z":0.0}
+        """.data(using: .utf8)!
+        let health = try JSONDecoder().decode(Health.self, from: healthJSON)
+        XCTAssertEqual(health.hoverM, 0.04)
+        XCTAssertEqual(health.verticalHoverM, 0.0)
+        XCTAssertEqual(health.verticalMinZ, 0.0)
     }
 }
 
@@ -249,11 +298,11 @@ final class ArucoTests: XCTestCase {
         XCTAssertLessThan(dEye, 0.06, name + ": eye position error \(dEye) m")
         XCTAssertLessThan(eye.rmsPx, 1.0, name + ": eye rms")
 
-        // 5. locate: tipTarget through the JS pose, all four turns
+        // 5. locate: tipTarget through the JS pose, all four turns + resized + unknown turn
         let T = matrix(jsPose["T_base_cam"]!)
         for case_ in meta["locate"] as! [Any] {
             let dict = case_ as! [String: Any]
-            let turn = (dict["turn"] as! NSNumber).intValue
+            let turn = (dict["turn"] as? NSNumber)?.intValue
             let vw = (dict["vw"] as! NSNumber).intValue
             let vh = (dict["vh"] as! NSNumber).intValue
             let uv = doubles(dict["uv"]!)
@@ -270,7 +319,7 @@ final class ArucoTests: XCTestCase {
                                                    planeZ: 0, tapHeight: heightM,
                                                    videoWidth: vw, videoHeight: vh, turn: turn)
                 let tip = doubles(expected["tip"]!)
-                for i in 0..<3 { assertClose(target.tip[i], tip[i], 1e-9, name + " tip[\(i)] turn \(turn)") }
+                for i in 0..<3 { assertClose(target.tip[i], tip[i], 1e-9, name + " tip[\(i)] turn \(String(describing: turn))") }
                 XCTAssertEqual(target.turn, (expected["turn"] as! NSNumber).intValue)
             }
         }

@@ -24,10 +24,10 @@ bookkeeping:
   T_base_cam   = T_base_world × T_world_cam(live)      ← every frame
   ```
 
-  The tag may leave the view after anchoring; tracking carries the pose. A
-  re-anchor runs every 2 s while the tag is visible (and on demand via the
-  **Re-anchor** chip) to correct VIO drift. Taps are refused while tracking is
-  limited or before the first anchor.
+  The tag may leave the view after anchoring; tracking carries the pose. Tag
+  detection polls at ~10 Hz until locked and re-anchors at ~2 Hz while the tag
+  is visible (and on demand via the **Re-anchor** chip) to correct VIO drift.
+  Taps are refused while tracking is limited or before the first anchor.
 - **Intrinsics**: `ARCamera.intrinsics` is factory-calibrated per frame — no
   checkerboard ritual. Trade-off: pure pinhole, no Brown-Conrady distortion
   terms, so edge-of-frame accuracy can be a few pixels worse than a fitted
@@ -65,14 +65,15 @@ camera.
 | Checkerboard intrinsics per phone/zoom | `ARCamera.intrinsics` (pinhole); calibration mode kept as an option |
 | Pinned geometry + quarter turns + `/orientation` | `displayTransform`; orientation still published for the host |
 | `locate.js` ray ∩ (plane_z + height) tip solve | `RebotCore.Locate.tipTarget` with ARKit intrinsics, per-marker frozen height |
-| `arm-model.js` FK / DLS IK / reach band | `RebotCore.ArmModel`, same chain, seeds and gates |
-| `reach.js` band overlay | SwiftUI Canvas overlay following the live ARKit pose |
-| `markers.js` numbered pins, live reprojection | Amber odd / green even pins, red outline beyond 0.75 m, 10 max |
-| `height.js` tap-vs-drag, 5 mm steps, floor | Same slop (10 px), gain (1.5 mm/px), range from `/health` `min_z` |
+| `arm-model.js` FK / DLS IK / reach band | `RebotCore.ArmModel`, same chain, seeds, gates, horizontal + top-down pitched bands |
+| `reach.js` two-zone band overlay | SwiftUI Canvas overlay (green nominal + yellow pitched fallback) following ARKit pose |
+| `markers.js` numbered pins, vias, live reprojection | Amber odd / green even pins, dashed blue via pins (`1a`, `1b`, …, 5/marker), red >0.75 m & cyan adjusted outlines, 10 max |
+| `height.js` tap-vs-drag, 5 mm steps, per-mode floor | Same slop (10 px), gain (1.5 mm/px), 4 cm horizontal / 0 cm top-down defaults & per-mode `/health` floors |
+| Gripper mode chip horizontal ⇄ top-down | Same; saves per-mode height, sends `tool_axis`/`entry` in `/sequence`, updates reach band |
 | `/health` 5 s loop, mode seed, rig fingerprint | Same, including config invalidation on a new rig |
 | Camera chip handheld ⇄ fixed rig | Same; fixed uses `T_base_cam` from `/reach.json`, no anchor needed |
 | Calibration mode → `POST /capture` | Multipart meta + JPEG (0.95) from the ARKit frame |
-| Move arm → `/sequence` → `/execute` | Same flow, plan summary in the log, execution gate respected |
+| Move arm & Undo → `/sequence` → `/execute` | Same forward & reversed replay (including reversed vias), plan summary, execution gate, preview-only IK advice auto-snap |
 | WHIP live preview (`/whip`, DELETE on stop) | WebRTC (stasel/WebRTC SPM), ARKit frames with upright rotation |
 | Token in URL/localStorage | Settings sheet, persisted; `X-Rebot-Token` on every request |
 | Install `tls/ca.pem` as a profile | Import the CA in Settings; TLS evaluated against it in-app |
@@ -235,7 +236,7 @@ compile gate for that layer.
 
 - **Anchoring, not per-frame tags**: the page re-solves the tag for every
   marker; here one solve anchors ARKit's world and tracking carries the pose.
-  Re-anchors every 2 s bound the VIO drift (~1% of distance traveled).
+  Re-anchors at ~2 Hz bound the VIO drift (~1% of distance traveled).
 - **Pinhole intrinsics**: ARKit reports no distortion coefficients. If a wide
   lens shows edge bias, run the host's checkerboard calibration and compare;
   the ArUco anchor solve uses the same pinhole model, so anchor and taps stay

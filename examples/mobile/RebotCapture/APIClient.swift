@@ -12,11 +12,26 @@ import RebotCore
 struct APIFailure: Error, CustomStringConvertible {
     var status: Int
     var message: String
+    var advice: SequenceAdvice? = nil
     var description: String { message }
 }
 
 final class ServerTrustDelegate: NSObject, URLSessionDelegate {
     var caCertificate: SecCertificate?
+    private let lock = NSLock()
+    private var _lastTrustError: String?
+
+    var lastTrustError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastTrustError
+    }
+
+    private func setLastTrustError(_ message: String?) {
+        lock.lock()
+        _lastTrustError = message
+        lock.unlock()
+    }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -25,17 +40,26 @@ final class ServerTrustDelegate: NSObject, URLSessionDelegate {
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        if SecTrustEvaluateWithError(trust, nil) {
+        var systemError: CFError?
+        if SecTrustEvaluateWithError(trust, &systemError) {
+            setLastTrustError(nil)
             completionHandler(.useCredential, URLCredential(trust: trust))
             return
         }
         if let ca = caCertificate {
             SecTrustSetAnchorCertificates(trust, [ca] as CFArray)
             SecTrustSetAnchorCertificatesOnly(trust, true)
-            if SecTrustEvaluateWithError(trust, nil) {
+            var caError: CFError?
+            if SecTrustEvaluateWithError(trust, &caError) {
+                setLastTrustError(nil)
                 completionHandler(.useCredential, URLCredential(trust: trust))
                 return
             }
+            let detail = (caError as Error?)?.localizedDescription ?? "certificate rejected"
+            setLastTrustError("TLS error with imported CA: \(detail)")
+        } else {
+            let detail = (systemError as Error?)?.localizedDescription ?? "untrusted certificate"
+            setLastTrustError("TLS untrusted — import tls/ca.pem in Settings (\(detail))")
         }
         completionHandler(.cancelAuthenticationChallenge, nil)
     }
@@ -70,7 +94,19 @@ final class APIClient {
         if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         if let timeout { request.timeoutInterval = timeout }
         request.httpBody = body
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            if urlError.code == .cancelled {
+                if let trustError = trustDelegate.lastTrustError {
+                    throw APIFailure(status: 0, message: trustError)
+                }
+                throw urlError
+            }
+            throw APIFailure(status: 0, message: urlError.localizedDescription)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw APIFailure(status: 0, message: "no HTTP response")
         }
@@ -125,16 +161,17 @@ final class APIClient {
         try checkOK(data, http)
     }
 
-    func sequence(targets: [TipTarget]) async throws -> SequenceResponse {
-        let body = try JSONEncoder().encode(["targets": targets])
+    func sequence(targets: [TipTarget], options: SequenceOptions) async throws -> SequenceResponse {
+        let body = try JSONEncoder().encode(SequenceRequest(targets: targets, options: options))
         let (data, http) = try await request("sequence", method: "POST", contentType: "application/json", body: body, timeout: 320)
-        if let response = try? JSONDecoder().decode(SequenceResponse.self, from: data),
-           (200..<300).contains(http.statusCode), response.ok == true {
-            return response
+        let decoded = try? JSONDecoder().decode(SequenceResponse.self, from: data)
+        if let decoded, (200..<300).contains(http.statusCode), decoded.ok == true {
+            return decoded
         }
         let bodyError = try? JSONDecoder().decode(ServerError.self, from: data)
         throw APIFailure(status: http.statusCode,
-                         message: bodyError?.error ?? "sequence failed: \(http.statusCode)")
+                         message: decoded?.error ?? bodyError?.error ?? "sequence failed: \(http.statusCode)",
+                         advice: decoded?.advice)
     }
 
     func execute(planID: String) async throws -> ExecuteResponse {

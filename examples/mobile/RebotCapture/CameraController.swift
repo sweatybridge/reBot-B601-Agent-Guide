@@ -11,6 +11,7 @@
  * distortion terms), and VIO drifts until the next tag re-anchor.
  */
 import ARKit
+import Accelerate
 import CoreImage
 import ImageIO
 import SceneKit
@@ -202,40 +203,62 @@ final class CameraController: NSObject, ObservableObject, ARSessionDelegate {
         let height = CVPixelBufferGetHeight(buffer)
         let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+
+        if let maxDimension, max(width, height) > maxDimension {
+            let factor = Double(maxDimension) / Double(max(width, height))
+            let dw = max(1, Int((Double(width) * factor).rounded()))
+            let dh = max(1, Int((Double(height) * factor).rounded()))
+            var small = [UInt8](repeating: 0, count: dw * dh)
+            var src = vImage_Buffer(data: base,
+                                    height: vImagePixelCount(height),
+                                    width: vImagePixelCount(width),
+                                    rowBytes: stride)
+            let err: vImage_Error = small.withUnsafeMutableBytes { outBuf in
+                var dst = vImage_Buffer(data: outBuf.baseAddress,
+                                        height: vImagePixelCount(dh),
+                                        width: vImagePixelCount(dw),
+                                        rowBytes: dw)
+                return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
+            }
+            if err == kvImageNoError {
+                return GrayImage(data: small, width: dw, height: dh)
+            }
+        }
+
         var gray = [UInt8](repeating: 0, count: width * height)
-        gray.withUnsafeMutableBufferPointer { out in
-            for y in 0..<height {
-                let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
-                for x in 0..<width {
-                    out[y * width + x] = row[x]
+        gray.withUnsafeMutableBytes { outBuf in
+            guard let dstBase = outBuf.baseAddress else { return }
+            if stride == width {
+                memcpy(dstBase, base, width * height)
+            } else {
+                for y in 0..<height {
+                    memcpy(dstBase.advanced(by: y * width), base.advanced(by: y * stride), width)
                 }
             }
         }
-        guard let maxDimension, max(width, height) > maxDimension else {
-            return GrayImage(data: gray, width: width, height: height)
-        }
-        let factor = Double(maxDimension) / Double(max(width, height))
-        let dw = max(1, Int((Double(width) * factor).rounded()))
-        let dh = max(1, Int((Double(height) * factor).rounded()))
-        var small = [UInt8](repeating: 0, count: dw * dh)
-        let sx = Double(width) / Double(dw)
-        let sy = Double(height) / Double(dh)
-        for y in 0..<dh {
-            let fy = min(Double(height - 1), (Double(y) + 0.5) * sy - 0.5)
-            let y0 = max(0, Int(fy.rounded(.down)))
-            let y1 = min(height - 1, y0 + 1)
-            let wy = fy - Double(y0)
-            for x in 0..<dw {
-                let fx = min(Double(width - 1), (Double(x) + 0.5) * sx - 0.5)
-                let x0 = max(0, Int(fx.rounded(.down)))
-                let x1 = min(width - 1, x0 + 1)
-                let wx = fx - Double(x0)
-                let top = Double(gray[y0 * width + x0]) * (1 - wx) + Double(gray[y0 * width + x1]) * wx
-                let bottom = Double(gray[y1 * width + x0]) * (1 - wx) + Double(gray[y1 * width + x1]) * wx
-                small[y * dw + x] = UInt8(max(0, min(255, (top * (1 - wy) + bottom * wy).rounded())))
+        return GrayImage(data: gray, width: width, height: height)
+    }
+
+    /// Extract a full-resolution luma crop straight from the Y plane without copying the full frame.
+    func grayCrop(from buffer: CVPixelBuffer, x0: Int, y0: Int, width cropWidth: Int, height cropHeight: Int) -> GrayImage? {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        guard x0 >= 0, y0 >= 0, cropWidth > 0, cropHeight > 0,
+              x0 + cropWidth <= width, y0 + cropHeight <= height else { return nil }
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+        var crop = [UInt8](repeating: 0, count: cropWidth * cropHeight)
+        crop.withUnsafeMutableBytes { outBuf in
+            guard let dstBase = outBuf.baseAddress else { return }
+            for y in 0..<cropHeight {
+                memcpy(dstBase.advanced(by: y * cropWidth),
+                       base.advanced(by: (y0 + y) * stride + x0),
+                       cropWidth)
             }
         }
-        return GrayImage(data: small, width: dw, height: dh)
+        return GrayImage(data: crop, width: cropWidth, height: cropHeight)
     }
 
     func grabJPEG(quality: Double = 0.95) -> (data: Data, width: Int, height: Int)? {

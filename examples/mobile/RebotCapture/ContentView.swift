@@ -137,7 +137,17 @@ struct ContentView: View {
 
     private var shotTitle: String {
         if model.calib { return model.busy ? "Sending..." : "Capture" }
-        return model.busy ? (model.busyText.isEmpty ? "Planning..." : model.busyText) : "Move arm"
+        if model.busy && model.busyAction != "undo" {
+            return model.busyText.isEmpty ? "Planning..." : model.busyText
+        }
+        return "Move arm"
+    }
+
+    private var undoTitle: String {
+        if model.busy && model.busyAction == "undo" {
+            return model.busyText.isEmpty ? "Planning..." : model.busyText
+        }
+        return "Undo"
     }
 
     private var footer: some View {
@@ -174,18 +184,37 @@ struct ContentView: View {
                 }
                 .disabled(shotDisabled)
                 .opacity(shotDisabled ? 0.4 : 1)
+
+                if !model.calib {
+                    Button {
+                        Task { await model.undoSequence() }
+                    } label: {
+                        Text(undoTitle)
+                            .font(.system(size: 15, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 15)
+                            .frame(minWidth: 82)
+                            .background(Theme.chipBG)
+                            .foregroundColor(shotDisabled ? Theme.dim : Theme.ink)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
+                    }
+                    .disabled(shotDisabled)
+                    .opacity(shotDisabled ? 0.4 : 1)
+                }
             }
 
             FlowChips()
 
             DisclosureGroup(isExpanded: $showHelp) {
                 VStack(alignment: .leading, spacing: 4) {
-                    helpLine("1. Handheld (the default). Point the camera at the base tag once to anchor. ARKit tracking then carries the pose at frame rate — the tag may leave the view, and it is re-solved every 2 s when visible to correct drift. Tap the table to add a numbered marker, up to 10.")
-                    helpLine("2. Height. Drag up or down anywhere in the preview: the badge shows how far above the worktop the arm ends. Each marker keeps the height it was tapped at. The drag stops at the host's floor (10 cm by default).")
-                    helpLine("3. Move arm plans and runs the markers in order. Amber odd markers half-close the gripper; green even markers open it. The arm returns to where it began. Clear marker removes the last one.")
-                    helpLine("4. Taps are refused while ARKit tracking is limited or before the base is anchored. No tag in view? On LiDAR devices, Depth anchor fits the arm itself: tap the base, hold the arm still. It is coarse (~1-3 cm) and a tag re-anchor supersedes it. A fixed rig from /live needs no tag at all.")
-                    helpLine("5. Calibration mode turns Move arm into Capture for checkerboard shots — optional now that intrinsics come from ARKit (pinhole, no lens distortion).")
-                    helpLine("6. Reach paints the band of table markers can be planned in, at the current height, following the ARKit pose.")
+                    helpLine("1. Handheld (the default). Point the camera at the base tag once to anchor. ARKit tracking then carries the pose at frame rate — the tag may leave the view, and it re-anchors automatically (~2 Hz) when visible to correct drift. Tap the table to add a numbered marker, up to 10.")
+                    helpLine("2. Height & gripper. Drag up or down anywhere in the preview: the badge shows how far above the worktop the arm ends (4 cm by default horizontal, 0 cm top-down). Each marker keeps the height it was tapped at. Gripper switches between horizontal (front slide-in) and top-down (vertical descend).")
+                    helpLine("3. Move arm plans and runs the markers in order; Undo replays them in reverse. Amber odd markers close the gripper; green even markers open it, starting fully open. If IK refuses a point, the planner snaps the pin (cyan outline) to the nearest reachable point for review. Clear marker undoes adjustments and vias before removing the marker.")
+                    helpLine("4. Via turns taps into pass-through points on the way to the last marker (up to 5, dashed blue pins lettered 1a, 1b, ...). The arm passes through them without stopping or changing the gripper.")
+                    helpLine("5. Taps are refused while ARKit tracking is limited or before the base is anchored. No tag in view? On LiDAR devices, Depth anchor fits the arm itself: tap the base, hold the arm still. It is coarse (~1-3 cm) and a tag re-anchor supersedes it. A fixed rig from /live needs no tag at all.")
+                    helpLine("6. Calibration mode turns Move arm into Capture for checkerboard shots — optional now that intrinsics come from ARKit (pinhole, no lens distortion).")
+                    helpLine("7. Reach paints the reachable band at the current height (green nominal pitch, yellow pitched fallback), following the ARKit pose.")
                 }
                 .padding(.top, 6)
             } label: {
@@ -220,18 +249,25 @@ struct FlowChips: View {
                 }
             }
             Chip(text: "Reach: " + (model.reachOn ? "on" : "off"), on: model.reachOn) { model.toggleReach() }
+            Chip(text: "Gripper: " + (model.topDown ? "top-down" : "horizontal"), on: model.topDown) {
+                model.toggleGripperMode()
+            }
             Chip(text: "Calibration mode: " + (model.calib ? "on" : "off"), on: model.calib) { model.toggleCalibration() }
-            Chip(text: "Live preview: " + model.liveState,
+            let liveUnavailable = model.health?.whip == "" && model.liveState == "off"
+            Chip(text: "Live preview: " + (liveUnavailable ? "unavailable" : model.liveState),
                  on: model.liveState == "connected",
-                 disabled: model.health?.whip == "" && model.liveState == "off") {
+                 disabled: liveUnavailable) {
                 Task { await model.toggleLive() }
             }
             Chip(text: "Clear marker", disabled: model.busy) {
-                if model.clearLastMarker() {
-                    model.log("last marker cleared", .warn)
+                if let removed = model.clearLastMarker() {
+                    model.log("cleared \(removed)", .warn)
                 } else {
                     model.log(model.locating ? "still locating a marker" : "no markers to clear", .warn)
                 }
+            }
+            Chip(text: "Via: " + (model.viaMode ? "on" : "off"), on: model.viaMode) {
+                model.toggleViaMode()
             }
         }
     }

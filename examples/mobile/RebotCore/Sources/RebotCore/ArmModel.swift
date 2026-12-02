@@ -4,11 +4,39 @@
 import Foundation
 
 public struct ReachBand: Equatable {
+    public struct Range: Equatable {
+        public var inner: Double
+        public var outer: Double
+        public init(inner: Double, outer: Double) {
+            self.inner = inner
+            self.outer = outer
+        }
+    }
+
     public var inner: Double
     public var outer: Double
+    public var nominal: Range?
+    public var nominalPitchDeg: Double
+    public var extendedPitchDeg: Double
     public var sector: Double
     public var tipHeight: Double
     public var flangeZ: Double
+    public var toolAxis: String
+
+    public init(inner: Double, outer: Double, nominal: Range? = nil,
+                nominalPitchDeg: Double = 0, extendedPitchDeg: Double = 30,
+                sector: Double, tipHeight: Double, flangeZ: Double,
+                toolAxis: String = "current") {
+        self.inner = inner
+        self.outer = outer
+        self.nominal = nominal
+        self.nominalPitchDeg = nominalPitchDeg
+        self.extendedPitchDeg = extendedPitchDeg
+        self.sector = sector
+        self.tipHeight = tipHeight
+        self.flangeZ = flangeZ
+        self.toolAxis = toolAxis
+    }
 }
 
 public enum ArmModel {
@@ -301,8 +329,12 @@ public enum ArmModel {
         return ReachBand(
             inner: max(0, inner),
             outer: min(outer, maxReach),
+            nominal: nominal.map { ReachBand.Range(inner: $0.inner, outer: $0.outer) },
+            nominalPitchDeg: nominalPitch,
+            extendedPitchDeg: extPitch,
             sector: min(abs(limits[0].0), abs(limits[0].1)),
             tipHeight: planeZ + hoverM,
-            flangeZ: flangeZ)
+            flangeZ: flangeZ,
+            toolAxis: topDown ? "x+" : "current")
     }
 }

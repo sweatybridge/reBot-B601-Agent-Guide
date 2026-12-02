@@ -19,6 +19,7 @@ const G = require(path.join(WEB, "geometry.js"));
 const A = require(path.join(WEB, "arm-model.js"));
 const Ar = require(path.join(WEB, "aruco.js"));
 const L = require(path.join(WEB, "locate.js"));
+const M = require(path.join(WEB, "markers.js"));
 
 const OUT = process.argv[2];
 fs.mkdirSync(OUT, { recursive: true });
@@ -78,9 +79,27 @@ for (const q of [[0, 0, 0, 0, 0, 0], [0, 2.02, 0.52, 1.5, 0, 0], [0.5, 1.2, 0.8,
   const f = A.forward(q);
   arm.fk.push({ q, rotation: f.rotation, position: f.position });
 }
-for (const [planeZ, hoverM, tipM] of [[0, 0.10, 0.121], [0, 0.30, 0.121], [0.02, 0.05, 0.121], [0, 0.60, 0.121]]) {
-  arm.bands.push({ planeZ, hoverM, tipM, band: A.computeReachBand(planeZ, hoverM, tipM) });
+for (const [planeZ, hoverM, tipM, toolAxis] of [
+  [0, 0.04, 0.121, "current"],
+  [0, 0.10, 0.121, "current"],
+  [0, 0.30, 0.121, "current"],
+  [0.02, 0.05, 0.121, "current"],
+  [0, 0.60, 0.121, "current"],
+  [0, 0.0, 0.121, "x+"],
+  [0, 0.04, 0.121, "x+"],
+  [0, 0.20, 0.121, "x+"],
+]) {
+  arm.bands.push({ planeZ, hoverM, tipM, toolAxis, band: A.computeReachBand(planeZ, hoverM, tipM, toolAxis) });
 }
+const sampleTargets = [
+  { tip: [0.30, 0.10, 0.04], pixel: [100, 200], tap: { u: 100, v: 200 }, turn: 0, via: [[0.25, 0.05, 0.12]] },
+  { tip: [0.40, -0.10, 0.04], pixel: [300, 400], tap: { u: 300, v: 400 }, turn: 0, via: [[0.35, 0.02, 0.15], [0.38, -0.05, 0.14]] },
+  { tip: [0.35, 0.20, 0.06], pixel: [500, 600], tap: { u: 500, v: 600 }, turn: 0 },
+];
+arm.reverseTargets = {
+  input: sampleTargets,
+  output: M.reverseTargets(sampleTargets),
+};
 fs.writeFileSync(path.join(OUT, "arm.json"), JSON.stringify(arm, null, 1));
 
 /* ----------------------------------------------------------------- tag */
@@ -163,7 +182,7 @@ function fixtureFor(name, dist, height, merged) {
     detect_corners: found.corners,
     pose: pose,
   };
-  // locate cases through the solved pose, portrait + landscape turns
+  // locate cases through the solved pose, portrait + landscape turns (including resized + unknown turn)
   meta.locate = [];
   for (const turn of [0, 1, 2, 3]) {
     const vw = turn % 2 ? H : W;
@@ -174,6 +193,26 @@ function fixtureFor(name, dist, height, merged) {
       meta.locate.push({ turn, vw, vh, uv, height: 0.10, target });
     } catch (e) {
       meta.locate.push({ turn, vw, vh, uv, height: 0.10, error: e.message });
+    }
+  }
+  // Turned AND resized (half-resolution landscape)
+  {
+    const vw = H / 2, vh = W / 2, uv = [450, 150];
+    try {
+      const target = L.tipTarget(calib, pose.T_base_cam, uv[0], uv[1], 0, 0.10, vw, vh, 1);
+      meta.locate.push({ turn: 1, vw, vh, uv, height: 0.10, target });
+    } catch (e) {
+      meta.locate.push({ turn: 1, vw, vh, uv, height: 0.10, error: e.message });
+    }
+  }
+  // Unknown turn on ambiguous square frame must refuse
+  {
+    const vw = 1000, vh = 1000, uv = [500, 500];
+    try {
+      const target = L.tipTarget(calib, pose.T_base_cam, uv[0], uv[1], 0, 0.10, vw, vh, undefined);
+      meta.locate.push({ turn: null, vw, vh, uv, height: 0.10, target });
+    } catch (e) {
+      meta.locate.push({ turn: null, vw, vh, uv, height: 0.10, error: e.message });
     }
   }
   fs.writeFileSync(path.join(OUT, name + ".json"), JSON.stringify(meta, null, 1));

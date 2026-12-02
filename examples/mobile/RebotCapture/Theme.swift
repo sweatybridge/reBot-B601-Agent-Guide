@@ -11,6 +11,7 @@ enum Theme {
     static let good = Color(red: 0x45 / 255, green: 0xc9 / 255, blue: 0x8a / 255)
     static let warn = Color(red: 0xf0 / 255, green: 0xb4 / 255, blue: 0x29 / 255)
     static let bad = Color(red: 0xff / 255, green: 0x6b / 255, blue: 0x6b / 255)
+    static let adjusted = Color(red: 0x56 / 255, green: 0xd4 / 255, blue: 0xff / 255)
     static let chipBG = Color(red: 0x1b / 255, green: 0x20 / 255, blue: 0x27 / 255)
 }
 

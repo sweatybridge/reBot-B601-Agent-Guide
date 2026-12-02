@@ -51,11 +51,20 @@ struct SettingsView: View {
 
                 Section {
                     LabeledContent("Status", value: model.serverText)
+                    if !model.hostOK && !model.lastHealthError.isEmpty {
+                        Text(model.lastHealthError)
+                            .font(.footnote)
+                            .foregroundColor(Theme.warn)
+                    }
                     if let health = model.health {
                         LabeledContent("Mode", value: health.mode ?? "-")
                         LabeledContent("Rig", value: health.rig?.fingerprint ?? "none")
                         LabeledContent("Execute", value: (health.execute ?? false) ? "enabled" : "off")
                     }
+                    Button("Test connection") {
+                        Task { await model.probeHostNow() }
+                    }
+                    .disabled(settings.baseURL == nil)
                 } header: {
                     Text("Host")
                 }

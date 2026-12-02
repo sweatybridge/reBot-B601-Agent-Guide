@@ -16,8 +16,12 @@ public struct RigInfo: Codable, Equatable {
 public struct ReachConfig: Codable {
     public var ok: Bool?
     public var mode: String?
+    public var toolAxis: String?
     public var planeZ: Double
     public var hoverM: Double
+    public var verticalHoverM: Double?
+    public var minZ: Double?
+    public var verticalMinZ: Double?
     public var tipM: Double
     public var marker: MarkerConfig?
     public var calibration: Calibration
@@ -27,8 +31,12 @@ public struct ReachConfig: Codable {
 
     enum CodingKeys: String, CodingKey {
         case ok, mode
+        case toolAxis = "tool_axis"
         case planeZ = "plane_z"
         case hoverM = "hover_m"
+        case verticalHoverM = "vertical_hover_m"
+        case minZ = "min_z"
+        case verticalMinZ = "vertical_min_z"
         case tipM = "tip_m"
         case marker, calibration
         case streamTurn = "stream_turn"
@@ -46,7 +54,9 @@ public struct Health: Codable {
     public var rig: RigInfo?
     public var planeZ: Double?
     public var hoverM: Double?
+    public var verticalHoverM: Double?
     public var minZ: Double?
+    public var verticalMinZ: Double?
     public var execute: Bool?
     public var streamTurn: StreamTurn?
 
@@ -54,8 +64,64 @@ public struct Health: Codable {
         case ok, latest, whip, mode, rig, execute
         case planeZ = "plane_z"
         case hoverM = "hover_m"
+        case verticalHoverM = "vertical_hover_m"
         case minZ = "min_z"
+        case verticalMinZ = "vertical_min_z"
         case streamTurn = "stream_turn"
+    }
+}
+
+/// Options sent with POST /sequence.
+public struct SequenceOptions: Codable, Equatable {
+    public var toolAxis: String
+    public var entry: String
+
+    enum CodingKeys: String, CodingKey {
+        case toolAxis = "tool_axis"
+        case entry
+    }
+
+    public init(toolAxis: String, entry: String) {
+        self.toolAxis = toolAxis
+        self.entry = entry
+    }
+}
+
+/// Request body for POST /sequence.
+public struct SequenceRequest: Codable, Equatable {
+    public var targets: [TipTarget]
+    public var options: SequenceOptions
+
+    public init(targets: [TipTarget], options: SequenceOptions) {
+        self.targets = targets
+        self.options = options
+    }
+}
+
+/// Structured planner refusal advice for preview-only auto-snap.
+public struct SequenceAdvice: Codable, Equatable {
+    public var kind: String?
+    public var marker: Int?
+    public var tip: [Double]?
+    public var distanceMm: Double?
+    public var toolAxis: String?
+    public var yawDeg: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, marker, tip
+        case distanceMm = "distance_mm"
+        case toolAxis = "tool_axis"
+        case yawDeg = "yaw_deg"
+    }
+
+    public init(kind: String? = nil, marker: Int? = nil, tip: [Double]? = nil,
+                distanceMm: Double? = nil, toolAxis: String? = nil, yawDeg: Double? = nil) {
+        self.kind = kind
+        self.marker = marker
+        self.tip = tip
+        self.distanceMm = distanceMm
+        self.toolAxis = toolAxis
+        self.yawDeg = yawDeg
     }
 }
 
@@ -80,6 +146,7 @@ public struct SequenceResponse: Codable {
     public var execute: Bool?
     public var error: String?
     public var stage: String?
+    public var advice: SequenceAdvice?
 }
 
 /// POST /execute response.

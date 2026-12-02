@@ -55,25 +55,40 @@ public enum ArucoDetector {
         let radius = max(6, Int((Double(min(width, height)) / 24).rounded()))
         let stride = width + 1
         var sums = [UInt32](repeating: 0, count: stride * (height + 1))
-        for y in 0..<height {
-            var row: UInt32 = 0
-            for x in 0..<width {
-                row += UInt32(gray.data[y * width + x])
-                sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row
-            }
-        }
         var black = [UInt8](repeating: 0, count: width * height)
-        for y in 0..<height {
-            let y0 = max(0, y - radius)
-            let y1 = min(height, y + radius + 1)
-            for x in 0..<width {
-                let x0 = max(0, x - radius)
-                let x1 = min(width, x + radius + 1)
-                let area = UInt32((x1 - x0) * (y1 - y0))
-                let total = sums[y1 * stride + x1] &- sums[y0 * stride + x1]
-                    &- sums[y1 * stride + x0] &+ sums[y0 * stride + x0]
-                let mean = Double(total) / Double(area)
-                black[y * width + x] = Double(gray.data[y * width + x]) < mean - max(7, mean * 0.08) ? 1 : 0
+        gray.data.withUnsafeBufferPointer { src in
+            sums.withUnsafeMutableBufferPointer { sumBuf in
+                for y in 0..<height {
+                    var row: UInt32 = 0
+                    let srcRow = y * width
+                    let prevSumRow = y * stride
+                    let curSumRow = (y + 1) * stride
+                    for x in 0..<width {
+                        row &+= UInt32(src[srcRow + x])
+                        sumBuf[curSumRow + x + 1] = sumBuf[prevSumRow + x + 1] &+ row
+                    }
+                }
+                black.withUnsafeMutableBufferPointer { dst in
+                    for y in 0..<height {
+                        let y0 = max(0, y - radius)
+                        let y1 = min(height, y + radius + 1)
+                        let y0Row = y0 * stride
+                        let y1Row = y1 * stride
+                        let dy = y1 - y0
+                        let rowOffset = y * width
+                        for x in 0..<width {
+                            let x0 = max(0, x - radius)
+                            let x1 = min(width, x + radius + 1)
+                            let area = Double((x1 - x0) * dy)
+                            let total = sumBuf[y1Row + x1] &- sumBuf[y0Row + x1]
+                                &- sumBuf[y1Row + x0] &+ sumBuf[y0Row + x0]
+                            let mean = Double(total) / area
+                            let px = Double(src[rowOffset + x])
+                            let thresh = mean - (mean * 0.08 > 7.0 ? mean * 0.08 : 7.0)
+                            dst[rowOffset + x] = px < thresh ? 1 : 0
+                        }
+                    }
+                }
             }
         }
         return black

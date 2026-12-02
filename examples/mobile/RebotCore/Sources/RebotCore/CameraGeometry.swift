@@ -144,7 +144,7 @@ public enum CameraGeometry {
     /// `shapeTurn`: the correction guess from the frame shape. 3 means "assume
     /// one clockwise turn"; -1 means "not a quarter turn at all".
     public static func shapeTurn(calibrationSize: [Int]?, frameSize: [Int]?) -> Int {
-        guard let calibrationSize, let frameSize, calibrationSize.count == 2, frameSize.count == 2 else { return 0 }
+        guard let calibrationSize, let frameSize, calibrationSize.count == 2, frameSize.count == 2 else { return -1 }
         let cw = Double(calibrationSize[0]), ch = Double(calibrationSize[1])
         let fw = Double(frameSize[0]), fh = Double(frameSize[1])
         if !(cw > 0 && ch > 0 && fw > 0 && fh > 0) { return -1 }

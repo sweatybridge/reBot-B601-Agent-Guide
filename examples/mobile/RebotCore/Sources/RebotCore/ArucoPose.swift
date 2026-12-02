@@ -316,14 +316,33 @@ public enum ArucoEye {
     public static func detect(full: GrayImage, downscaled: GrayImage,
                               calibration: Calibration, marker: MarkerConfig,
                               planeZ: Double?) -> ArucoEyeResult? {
+        detect(downscaled: downscaled, fullWidth: full.width, fullHeight: full.height,
+               calibration: calibration, marker: marker, planeZ: planeZ) { x0, y0, w, h in
+            var crop = [UInt8](repeating: 0, count: w * h)
+            for y in 0..<h {
+                let sourceRow = (y0 + y) * full.width + x0
+                for x in 0..<w {
+                    crop[y * w + x] = full.data[sourceRow + x]
+                }
+            }
+            return GrayImage(data: crop, width: w, height: h)
+        }
+    }
+
+    /// Detect on `downscaled`, lazily extract only a tight full-resolution crop
+    /// around the tag when found, refine edges at full resolution, and solve pose.
+    public static func detect(downscaled: GrayImage, fullWidth: Int, fullHeight: Int,
+                              calibration: Calibration, marker: MarkerConfig,
+                              planeZ: Double?,
+                              cropProvider: (Int, Int, Int, Int) -> GrayImage?) -> ArucoEyeResult? {
         if let id = marker.id, id != 0 { return nil }
         guard let found = ArucoDetector.detectFrame(downscaled) else { return nil }
-        let sx = Double(full.width) / Double(downscaled.width)
-        let sy = Double(full.height) / Double(downscaled.height)
+        let sx = Double(fullWidth) / Double(downscaled.width)
+        let sy = Double(fullHeight) / Double(downscaled.height)
         var corners = found.corners.map { ($0.0 * sx, $0.1 * sy) }
 
         // Refine the four edges once at full resolution in a crop around the tag.
-        var minX = Double(full.width), maxX = 0.0, minY = Double(full.height), maxY = 0.0
+        var minX = Double(fullWidth), maxX = 0.0, minY = Double(fullHeight), maxY = 0.0
         for point in corners {
             minX = min(minX, point.0)
             maxX = max(maxX, point.0)
@@ -333,19 +352,12 @@ public enum ArucoEye {
         let pad = max(14, Int((max(maxX - minX, maxY - minY) * 0.6).rounded()))
         let x0 = max(0, Int(minX.rounded(.down)) - pad)
         let y0 = max(0, Int(minY.rounded(.down)) - pad)
-        let x1 = min(full.width, Int(maxX.rounded(.up)) + pad)
-        let y1 = min(full.height, Int(maxY.rounded(.up)) + pad)
+        let x1 = min(fullWidth, Int(maxX.rounded(.up)) + pad)
+        let y1 = min(fullHeight, Int(maxY.rounded(.up)) + pad)
         let cropWidth = x1 - x0
         let cropHeight = y1 - y0
-        if cropWidth > 8 && cropHeight > 8 {
-            var crop = [UInt8](repeating: 0, count: cropWidth * cropHeight)
-            for y in 0..<cropHeight {
-                let sourceRow = (y0 + y) * full.width + x0
-                for x in 0..<cropWidth {
-                    crop[y * cropWidth + x] = full.data[sourceRow + x]
-                }
-            }
-            let cropGray = GrayImage(data: crop, width: cropWidth, height: cropHeight)
+        if cropWidth > 8 && cropHeight > 8,
+           let cropGray = cropProvider(x0, y0, cropWidth, cropHeight) {
             let local = corners.map { ($0.0 - Double(x0), $0.1 - Double(y0)) }
             if let refined = ArucoDetector.refineQuad(cropGray, quad: local) {
                 corners = refined.map { ($0.0 + Double(x0), $0.1 + Double(y0)) }
@@ -354,8 +366,8 @@ public enum ArucoEye {
 
         // Corners are in the frame's pixels; K is for the calibration's size.
         let source = calibration.imageSize
-        let scaleX = Double(source[0]) / Double(full.width)
-        let scaleY = Double(source[1]) / Double(full.height)
+        let scaleX = Double(source[0]) / Double(fullWidth)
+        let scaleY = Double(source[1]) / Double(fullHeight)
         if abs(scaleX - scaleY) / max(scaleX, scaleY) > 0.01 { return nil }
         let poseCorners = corners.map { ($0.0 * scaleX, $0.1 * scaleY) }
         guard let pose = ArucoPose.poseFromCorners(corners: poseCorners, calibration: calibration,
