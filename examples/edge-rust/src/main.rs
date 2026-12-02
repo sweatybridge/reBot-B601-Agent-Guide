@@ -62,10 +62,26 @@ const GRIPPER_STALL_VELOCITY: f64 = 0.08; // rad/s below which the jaw is "not m
 const GRIPPER_STALL_MIN_S: f64 = 0.10;
 const GRIPPER_STALL_MAX_S: f64 = 5.0;
 // In `latch` mode, closing onto a rigid object clamps the jaw setpoint just
-// inside the measured contact angle (~2 mm preload) so the jaws keep a steady
-// grasp through lift & transfer instead of aborting or over-pressing.
-const GRIPPER_CONTACT_PRELOAD: f64 = 0.08; // rad (~1.9 mm) firm-grasp preload
+// inside the measured contact angle (~2 mm preload at kp=50 -> ~4 Nm) so the
+// jaws keep a steady grasp through lift & transfer instead of aborting or
+// over-pressing.
+const GRIPPER_CONTACT_PRELOAD: f64 = 0.08; // rad (~1.9 mm) nominal preload at kp=50
+const GRIPPER_PRELOAD_MIN_RAD: f64 = 0.04; // rad floor at high kp
+const GRIPPER_PRELOAD_MAX_RAD: f64 = 0.14; // rad ceiling at low kp
+const GRIPPER_NOMINAL_KP: f64 = 50.0;
 const GRIPPER_RELEASE_MARGIN: f64 = 0.15;  // rad above latched angle to unlatch on open
+// Motor-7 proprioceptive grasp verification (replaces camera-based mid-transit
+// guard): checks settled jaw compliance + hardware motor torque after close so
+// both soft compliant bodies and hard rigid objects pass while empty air aborts
+// before transit.
+const EXIT_GRASP_MISSED: i32 = 3;
+const GRASP_MIN_COMPLIANCE_RAD: f64 = 0.010; // rad at nominal kp=50 (~0.50 Nm)
+const GRASP_MIN_TORQUE_NM: f64 = 0.45;       // Nm hardware closing torque (-state.torque)
+const GRASP_TORQUE_MIN_DEFLECTION_RAD: f64 = 0.004; // rad deflection guard against zero-load torque noise
+const GRASP_CLOSED_STOP_FLOOR_RAD: f64 = 0.04; // rad (~1 mm); below this, jaws are on the mechanical stop
+const GRASP_SLIP_COMPLIANCE_RAD: f64 = 0.004;
+const GRASP_SLIP_TORQUE_NM: f64 = 0.20;
+const GRASP_SLIP_SUSTAIN_S: f64 = 0.20;
 // The return ramp. The duration follows the same rule as the way out -- the
 // cosine-calibrated peak-speed cap (peak = pi/2 x average) -- so a long way home
 // is not rushed, and a short nudge still takes long enough to have a beginning
@@ -216,7 +232,25 @@ struct TrajectoryFile {
     #[serde(default)]
     trim: Option<Correction>,
     #[serde(default)]
+    grasp_checks: Vec<GraspCheckSpec>,
+    #[serde(default)]
     waypoints: Vec<Waypoint>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GraspCheckSpec {
+    #[serde(default)]
+    marker: usize,
+    t_start: f64,
+    t_end: f64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    close_end_t: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    target_q: Option<f64>,
+    #[serde(default)]
+    min_meas_rad: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,6 +475,25 @@ fn parse_trajectory(path: &Path, text: &str) -> Result<Trajectory> {
     let duration_s = raw.duration_s.unwrap_or(last_t);
     if !duration_s.is_finite() {
         bail!("{}: 'duration_s' is not a finite number", path.display());
+    }
+
+    for (ci, gc) in raw.grasp_checks.iter().enumerate() {
+        if !gc.t_start.is_finite() || !gc.t_end.is_finite() || gc.t_end <= gc.t_start {
+            bail!(
+                "{}: grasp_checks[{ci}] has invalid window [{}, {}]",
+                path.display(),
+                gc.t_start,
+                gc.t_end
+            );
+        }
+        if let Some(m) = gc.min_meas_rad {
+            if !m.is_finite() || m < -0.1 {
+                bail!(
+                    "{}: grasp_checks[{ci}] has invalid min_meas_rad {m}",
+                    path.display()
+                );
+            }
+        }
     }
 
     Ok(Trajectory {
@@ -2233,6 +2286,7 @@ struct Args {
     max_follow_error: f64,
     gripper_stall: f64,
     gripper_stall_mode: GripperStallMode,
+    grasp_check: bool,
     can_watchdog_ms: u32,
     watchdog_ms: u32,
     feedback_timeout: f64,
@@ -2261,6 +2315,7 @@ impl Default for Args {
             max_follow_error: 0.0,
             gripper_stall: 0.0,
             gripper_stall_mode: GripperStallMode::Latch,
+            grasp_check: true,
             can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
             watchdog_ms: DEFAULT_HOST_WATCHDOG_MS,
             feedback_timeout: DEFAULT_FEEDBACK_TIMEOUT_S,
@@ -2306,6 +2361,7 @@ struct ServeArgs {
     ramp: f64,
     gripper_stall: f64,
     gripper_stall_mode: GripperStallMode,
+    grasp_check: bool,
     can_watchdog_ms: u32,
     watchdog_ms: u32,
     feedback_timeout: f64,
@@ -2331,6 +2387,7 @@ impl Default for ServeArgs {
             ramp: 2.0,
             gripper_stall: 0.0,
             gripper_stall_mode: GripperStallMode::Latch,
+            grasp_check: true,
             can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
             watchdog_ms: DEFAULT_HOST_WATCHDOG_MS,
             feedback_timeout: DEFAULT_FEEDBACK_TIMEOUT_S,
@@ -2456,6 +2513,7 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
             "--stay-enabled" => args.stay_enabled = true,
             "--active-report" => args.active_report = true,
             "--track" => args.track = true,
+            "--no-grasp-check" => args.grasp_check = false,
             "--allow-kp-mismatch" => args.allow_kp_mismatch = true,
             "--check" => args.check = true,
             "--fast-frames" => {}
@@ -2653,6 +2711,7 @@ fn parse_serve_args(argv: Vec<String>) -> Result<Command> {
             }
             "--stay-enabled" => serve.stay_enabled = true,
             "--track" => serve.track = true,
+            "--no-grasp-check" => serve.grasp_check = false,
             _ => bail!("unknown serve option '{flag}' (try --help)"),
         }
     }
@@ -2945,6 +3004,9 @@ struct LogSample {
     /// Hardware-decoded per-motor velocity (rad/s) from CAN status frames.
     #[serde(skip_serializing_if = "Option::is_none")]
     vel: Option<Vec<f64>>,
+    /// Hardware-decoded per-motor torque (Nm) from CAN status frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tau: Option<Vec<f64>>,
     /// Per-motor CAN status RX timestamp (seconds since playback start `t0`),
     /// allowing downstream smoothness metrics to separate mechanical impacts
     /// from ~6 ms single-core CAN read phase jitter (Issue #16 P2).
@@ -2980,6 +3042,10 @@ struct LogNotes {
     gripper_stall: Option<LogGripperStall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     gripper_contacts: Vec<LogGripperContact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grasp_checks: Vec<LogGraspCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grasp_slips: Vec<LogGraspSlip>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tick: Option<LogTick>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3009,6 +3075,31 @@ struct LogGripperContact {
     latched: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct LogGraspCheck {
+    marker: usize,
+    t: f64,
+    commanded: f64,
+    measured: f64,
+    compliance: f64,
+    torque: f64,
+    kp: f64,
+    latched: bool,
+    grasped: bool,
+    object_type: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LogGraspSlip {
+    marker: usize,
+    t: f64,
+    commanded: f64,
+    measured: f64,
+    compliance: f64,
+    torque: f64,
+}
+
 #[derive(Serialize)]
 struct LogTick {
     mean_ms: f64,
@@ -3030,6 +3121,8 @@ fn log_has_evidence(samples: &[LogSample], notes: &LogNotes) -> bool {
         || notes.abort.is_some()
         || notes.gripper_stall.is_some()
         || !notes.gripper_contacts.is_empty()
+        || !notes.grasp_checks.is_empty()
+        || !notes.grasp_slips.is_empty()
 }
 
 fn write_log(
@@ -3119,6 +3212,96 @@ fn can_is_up(channel: &str) -> bool {
 fn gripper_stall_condition(target: f64, measured: f64, velocity: f64) -> bool {
     (target - measured).abs() > GRIPPER_STALL_ERROR
         && velocity.abs() < GRIPPER_STALL_VELOCITY
+}
+
+/// Gain-normalized firm-grasp preload for hard/rigid objects in `latch` mode.
+/// Keeps holding torque near ~3.5-4.0 Nm across different motor-7 `kp` values
+/// (0.08 rad at nominal kp=50) so rigid objects neither crush at high kp nor
+/// slip at low kp.
+fn gripper_contact_preload(kp: f64) -> f64 {
+    if kp.is_finite() && kp > 0.0 {
+        (GRIPPER_CONTACT_PRELOAD * (GRIPPER_NOMINAL_KP / kp))
+            .clamp(GRIPPER_PRELOAD_MIN_RAD, GRIPPER_PRELOAD_MAX_RAD)
+    } else {
+        GRIPPER_CONTACT_PRELOAD
+    }
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    }
+}
+
+/// Evaluate settled motor-7 proprioception for both soft compliant bodies and
+/// hard rigid objects (latched or unlatched), while rejecting air grips —
+/// including full-close (`-0.015` rad) against the mechanical closed stop.
+fn evaluate_grasp_check(
+    marker: usize,
+    t: f64,
+    commanded: f64,
+    measured: f64,
+    torque: f64,
+    kp: f64,
+    latched: bool,
+    min_meas_rad: f64,
+) -> LogGraspCheck {
+    let compliance = measured - commanded;
+    let kp_eff = if kp.is_finite() && kp > 0.0 {
+        kp
+    } else {
+        GRIPPER_NOMINAL_KP
+    };
+    let implied_torque = compliance * kp_eff;
+    let compliance_ok = implied_torque >= GRASP_MIN_COMPLIANCE_RAD * GRIPPER_NOMINAL_KP;
+    let torque_ok =
+        (-torque) >= GRASP_MIN_TORQUE_NM && compliance >= GRASP_TORQUE_MIN_DEFLECTION_RAD;
+
+    let (grasped, object_type, reason) = if !latched
+        && commanded <= min_meas_rad
+        && measured <= min_meas_rad
+    {
+        // Jaws closed all the way onto their own mechanical stop (~0 rad):
+        // positive `meas - cmd` here is hard-stop pushback, not an object.
+        (false, "none", "closed_to_stop")
+    } else if latched {
+        if compliance_ok || torque_ok {
+            (true, "hard", "hard_latch")
+        } else {
+            (false, "none", "slipped_after_latch")
+        }
+    } else if compliance_ok || torque_ok {
+        let obj = if compliance >= 0.075 || implied_torque >= 3.75 {
+            "firm"
+        } else {
+            "soft"
+        };
+        let why = if compliance_ok { "compliance" } else { "torque" };
+        (true, obj, why)
+    } else {
+        (false, "none", "no_contact")
+    };
+
+    LogGraspCheck {
+        marker,
+        t: round4(t),
+        commanded: round4(commanded),
+        measured: round4(measured),
+        compliance: round4(compliance),
+        torque: round4(torque),
+        kp: round4(kp_eff),
+        latched,
+        grasped,
+        object_type: object_type.to_string(),
+        reason: reason.to_string(),
+    }
 }
 
 fn read_drift<T: Transport>(arm: &mut Arm<T>, trajectory: &Trajectory) -> Result<f64> {
@@ -3312,10 +3495,12 @@ fn play_with_stop<T: Transport>(
         let total = trajectory.last_t / speed;
         let mut next_follow_check = 0.5_f64;
         let mut abort_reason: Option<String> = None;
+        let mut grasp_missed = false;
         let mut stamps: Vec<Instant> = Vec::with_capacity(trajectory.raw.waypoints.len());
         let mut coalesced_ticks: usize = 0;
         let mut held = arm.start.clone();
         let mut held_velocity = vec![0.0_f64; arm.ids.len()];
+        let mut held_torque = vec![0.0_f64; arm.ids.len()];
         let mut rx_seq = vec![0u64; arm.ids.len()];
         let mut rx_at = vec![t0; arm.ids.len()];
         let eff_fb_timeout_s = if args.feedback_timeout > 0.0 {
@@ -3326,6 +3511,20 @@ fn play_with_stop<T: Transport>(
         let gripper = arm.ids.iter().position(|id| *id == GRIPPER_ID);
         let mut gripper_stall_since: Option<Instant> = None;
         let mut latched_gripper: Option<f64> = None;
+        // Motor-7 proprioceptive grasp verification state (soft + hard objects).
+        let grasp_specs: Vec<GraspCheckSpec> = if args.grasp_check && gripper.is_some() {
+            trajectory.raw.grasp_checks.clone()
+        } else {
+            Vec::new()
+        };
+        let mut grasp_next_idx: usize = 0;
+        let mut grasp_cmd_samples: Vec<f64> = Vec::new();
+        let mut grasp_meas_samples: Vec<f64> = Vec::new();
+        let mut grasp_tau_samples: Vec<f64> = Vec::new();
+        // Active confirmed grasp for post-grasp transit slip monitoring.
+        let mut active_grasp: Option<(usize, f64)> = None; // (marker, grasp_cmd)
+        let mut slip_since: Option<Instant> = None;
+        let mut slip_logged = false;
         let logging = args.log.is_some();
 
         // Host supervisory watchdog (~5 ms poll): trips if command completion
@@ -3386,8 +3585,13 @@ fn play_with_stop<T: Transport>(
 
             // Coalesce overdue interior motion ticks so a late tick never
             // blasts back-to-back CAN frames into the MCP2515 TX buffer.
+            // Never coalesce ticks inside an active motor-7 grasp check window.
             let now_s = t0.elapsed().as_secs_f64();
             while can_coalesce_waypoint(waypoints, index, gripper, &sample_at)
+                && !grasp_specs.get(grasp_next_idx).map_or(false, |gc| {
+                    let wt = waypoints[index].t;
+                    wt >= gc.t_start - 0.05 && wt <= gc.t_end + 0.05
+                })
                 && now_s > waypoints[index + 1].t / speed
             {
                 index += 1;
@@ -3408,6 +3612,7 @@ fn play_with_stop<T: Transport>(
                         if let Some(state) = snap.states[joint] {
                             held[joint] = state.position;
                             held_velocity[joint] = state.velocity;
+                            held_torque[joint] = state.torque;
                         }
                         if snap.rx_seq[joint] > rx_seq[joint] {
                             rx_seq[joint] = snap.rx_seq[joint];
@@ -3422,6 +3627,7 @@ fn play_with_stop<T: Transport>(
                         if let Some(state) = state {
                             held[joint] = state.position;
                             held_velocity[joint] = state.velocity;
+                            held_torque[joint] = state.torque;
                             rx_seq[joint] = rx_seq[joint].saturating_add(1);
                             rx_at[joint] = now_rx;
                         }
@@ -3434,6 +3640,7 @@ fn play_with_stop<T: Transport>(
                     if let Some(state) = state {
                         held[joint] = state.position;
                         held_velocity[joint] = state.velocity;
+                        held_torque[joint] = state.torque;
                         rx_seq[joint] = rx_seq[joint].saturating_add(1);
                         rx_at[joint] = now_rx;
                     }
@@ -3488,9 +3695,10 @@ fn play_with_stop<T: Transport>(
                         let closing = targets[gripper] < held[gripper] - GRIPPER_STALL_ERROR;
                         if closing && args.gripper_stall_mode == GripperStallMode::Latch {
                             // Rigid-object contact while closing: latch just inside
-                            // the measured opening (~2 mm preload) and continue lift/place.
-                            let latched_q =
-                                (held[gripper] - GRIPPER_CONTACT_PRELOAD).max(targets[gripper]);
+                            // the measured opening (~3.5-4.0 Nm gain-normalized preload)
+                            // and continue lift/place.
+                            let preload = gripper_contact_preload(arm.kp[gripper]);
+                            let latched_q = (held[gripper] - preload).max(targets[gripper]);
                             notes.gripper_contacts.push(LogGripperContact {
                                 t: round4(elapsed),
                                 commanded: round4(targets[gripper]),
@@ -3557,13 +3765,124 @@ fn play_with_stop<T: Transport>(
                     })
                     .collect();
                 let vel: Vec<f64> = held_velocity.iter().map(|&v| round4(v)).collect();
+                let tau: Vec<f64> = held_torque.iter().map(|&v| round4(v)).collect();
                 logged.push(LogSample {
                     t: round4(elapsed),
                     cmd: targets.clone(),
                     meas: held.clone(),
                     vel: Some(vel),
+                    tau: Some(tau),
                     rx_t: Some(rx_t),
                 });
+            }
+
+            // Motor-7 proprioceptive grasp verification (soft & hard objects)
+            // + post-grasp transit slip monitor.
+            if let Some(gripper) = gripper {
+                if let Some((marker, grasp_cmd)) = active_grasp {
+                    if targets[gripper] > grasp_cmd + GRIPPER_RELEASE_MARGIN {
+                        // Release leg started: disarm slip monitor.
+                        active_grasp = None;
+                        slip_since = None;
+                        slip_logged = false;
+                    } else if !slip_logged {
+                        let comp = held[gripper] - targets[gripper];
+                        if comp < GRASP_SLIP_COMPLIANCE_RAD
+                            && (-held_torque[gripper]) < GRASP_SLIP_TORQUE_NM
+                        {
+                            let since = *slip_since.get_or_insert_with(Instant::now);
+                            if since.elapsed().as_secs_f64() >= GRASP_SLIP_SUSTAIN_S {
+                                let slip = LogGraspSlip {
+                                    marker,
+                                    t: round4(elapsed),
+                                    commanded: round4(targets[gripper]),
+                                    measured: round4(held[gripper]),
+                                    compliance: round4(comp),
+                                    torque: round4(held_torque[gripper]),
+                                };
+                                println!(
+                                    "  grasp slip detected at t={elapsed:.2}s (marker {marker}): \
+                                     cmd={:+.3} meas={:+.3} comp={:+.4} tau={:+.3} Nm",
+                                    slip.commanded, slip.measured, slip.compliance, slip.torque
+                                );
+                                notes.grasp_slips.push(slip);
+                                slip_logged = true;
+                            }
+                        } else {
+                            slip_since = None;
+                        }
+                    }
+                }
+
+                if let Some(spec) = grasp_specs.get(grasp_next_idx).cloned() {
+                    let wt = waypoint.t;
+                    if wt >= spec.t_start - 1e-6 && wt <= spec.t_end + 1e-6 {
+                        grasp_cmd_samples.push(targets[gripper]);
+                        grasp_meas_samples.push(held[gripper]);
+                        grasp_tau_samples.push(held_torque[gripper]);
+                    }
+                    if wt >= spec.t_end - 1e-6 || index + 1 == waypoints.len() {
+                        if grasp_cmd_samples.is_empty() {
+                            grasp_cmd_samples.push(targets[gripper]);
+                            grasp_meas_samples.push(held[gripper]);
+                            grasp_tau_samples.push(held_torque[gripper]);
+                        }
+                        let med_cmd = median_f64(&mut grasp_cmd_samples);
+                        let med_meas = median_f64(&mut grasp_meas_samples);
+                        let med_tau = median_f64(&mut grasp_tau_samples);
+                        let min_meas = spec.min_meas_rad.unwrap_or(GRASP_CLOSED_STOP_FLOOR_RAD);
+                        let check = evaluate_grasp_check(
+                            spec.marker,
+                            elapsed,
+                            med_cmd,
+                            med_meas,
+                            med_tau,
+                            arm.kp[gripper],
+                            latched_gripper.is_some(),
+                            min_meas,
+                        );
+                        grasp_cmd_samples.clear();
+                        grasp_meas_samples.clear();
+                        grasp_tau_samples.clear();
+                        grasp_next_idx += 1;
+
+                        println!(
+                            "  grasp check marker {} at t={elapsed:.2}s: grasped={} ({}/{}) \
+                             cmd={:+.3} meas={:+.3} comp={:+.4} rad tau={:+.2} Nm latched={}",
+                            check.marker,
+                            check.grasped,
+                            check.object_type,
+                            check.reason,
+                            check.commanded,
+                            check.measured,
+                            check.compliance,
+                            check.torque,
+                            check.latched
+                        );
+                        let passed = check.grasped;
+                        let reason_str = check.reason.clone();
+                        let comp = check.compliance;
+                        let tau_val = check.torque;
+                        let cmd_val = check.commanded;
+                        let meas_val = check.measured;
+                        notes.grasp_checks.push(check);
+
+                        if passed {
+                            active_grasp = Some((spec.marker, cmd_val));
+                            slip_since = None;
+                            slip_logged = false;
+                        } else {
+                            latched_gripper = None;
+                            grasp_missed = true;
+                            abort_reason = Some(format!(
+                                "grasp missed at marker {} ({reason_str}): motor 7 cmd={cmd_val:+.3} \
+                                 meas={meas_val:+.3} compliance={comp:+.4} rad tau={tau_val:+.2} Nm",
+                                spec.marker
+                            ));
+                            break;
+                        }
+                    }
+                }
             }
 
             if check_due {
@@ -3646,7 +3965,11 @@ fn play_with_stop<T: Transport>(
                 t: last_elapsed,
                 reason: reason.clone(),
             });
-            1
+            if grasp_missed {
+                EXIT_GRASP_MISSED
+            } else {
+                1
+            }
         } else {
             println!(
                 "  played in {:.2} s (planned {:.2} s)",
@@ -4288,6 +4611,14 @@ fn run_child(
             .unwrap_or(state.args.gripper_stall_mode.as_str());
         command.arg(format!("--gripper-stall-mode={mode}"));
     }
+    let disable_grasp_check = !state.args.grasp_check
+        || matches!(
+            request.query.get("grasp_check").map(String::as_str),
+            Some("0" | "false" | "off" | "no")
+        );
+    if disable_grasp_check {
+        command.arg("--no-grasp-check");
+    }
     if state.args.stay_enabled {
         command.arg("--stay-enabled");
     }
@@ -4359,6 +4690,23 @@ fn run_child(
             "stopped": true,
             "output": stdout,
             "note": "SIGTERM sent: the player ramps home and drops torque",
+        }))
+    } else if output.status.code() == Some(EXIT_GRASP_MISSED) {
+        let reason = telemetry
+            .as_ref()
+            .and_then(|t| t.get("abort"))
+            .and_then(|a| a.get("reason"))
+            .and_then(|r| r.as_str())
+            .unwrap_or("grasp missed (motor-7 proprioception)")
+            .to_string();
+        println!("grasp missed (exit {EXIT_GRASP_MISSED}): {reason}");
+        (200, serde_json::json!({
+            "ok": false,
+            "executed": false,
+            "stopped": true,
+            "grasp_missed": true,
+            "error": reason,
+            "output": stdout,
         }))
     } else if output.status.success() {
         (200, serde_json::json!({
@@ -5070,12 +5418,15 @@ mod tests {
             cmd: vec![0.0],
             meas: vec![0.0],
             vel: None,
+            tau: None,
             rx_t: None,
         }];
         let notes = LogNotes {
             abort: Some(LogAbort { t: 0.1, reason: "motor 1 is not following".into() }),
             gripper_stall: Some(LogGripperStall { t: 0.1, commanded: 0.5, measured: 0.1 }),
             gripper_contacts: Vec::new(),
+            grasp_checks: Vec::new(),
+            grasp_slips: Vec::new(),
             tick: Some(LogTick { mean_ms: 33.3, p95_ms: 35.0, max_ms: 40.0 }),
             coalesced_ticks: None,
             follow_error_max: Some(LogFollowError { motor: 1, rad: 0.42 }),
@@ -6113,6 +6464,7 @@ mod tests {
             cmd: vec![0.0],
             meas: vec![0.0],
             vel: None,
+            tau: None,
             rx_t: None,
         };
         assert!(log_has_evidence(&[sample], &notes), "samples are evidence");
@@ -6858,10 +7210,11 @@ mod tests {
             cmd: vec![0.0],
             meas: vec![0.0],
             vel: None,
+            tau: None,
             rx_t: None,
         };
         let encoded = serde_json::to_string(&legacy).unwrap();
-        assert!(!encoded.contains("rx_t") && !encoded.contains("vel"), "{encoded}");
+        assert!(!encoded.contains("rx_t") && !encoded.contains("vel") && !encoded.contains("tau"), "{encoded}");
     }
 
     #[test]
@@ -6923,5 +7276,144 @@ mod tests {
             arm.start[6]
         );
         arm.shut_down(false, false).unwrap();
+    }
+
+    #[test]
+    fn evaluate_grasp_check_handles_soft_hard_air_and_closed_stop() {
+        // 1. Soft plush body: settled compliance +0.027 rad at kp=50 -> pass as soft.
+        let soft = evaluate_grasp_check(1, 13.2, 0.809, 0.836, -1.35, 50.0, false, 0.04);
+        assert!(soft.grasped);
+        assert_eq!(soft.object_type, "soft");
+        assert_eq!(soft.reason, "compliance");
+
+        // 2. Hard rigid object via stall latch -> pass as hard.
+        let hard = evaluate_grasp_check(1, 13.2, 1.92, 2.00, -4.0, 50.0, true, 0.04);
+        assert!(hard.grasped);
+        assert_eq!(hard.object_type, "hard");
+        assert_eq!(hard.reason, "hard_latch");
+
+        // 3. Hard object that latched then slipped out -> fail as slipped_after_latch.
+        let slipped = evaluate_grasp_check(1, 13.2, 1.92, 1.922, -0.05, 50.0, true, 0.04);
+        assert!(!slipped.grasped);
+        assert_eq!(slipped.reason, "slipped_after_latch");
+
+        // 4. Missed grasp gripping empty air at 0.809 rad -> fail as no_contact.
+        let air = evaluate_grasp_check(1, 13.2, 0.809, 0.812, -0.05, 50.0, false, 0.04);
+        assert!(!air.grasped);
+        assert_eq!(air.reason, "no_contact");
+
+        // 5. Full-close (-0.015) on empty air hits mechanical stop (~0.000 rad):
+        //    meas - cmd = +0.015 rad, MUST be rejected as closed_to_stop!
+        let stop = evaluate_grasp_check(1, 13.2, -0.015, 0.000, -0.75, 50.0, false, 0.04);
+        assert!(!stop.grasped);
+        assert_eq!(stop.reason, "closed_to_stop");
+
+        // 6. Gain-normalized preload & torque check across kp=25 and kp=100.
+        assert!((gripper_contact_preload(50.0) - 0.08).abs() < 1e-9);
+        assert!((gripper_contact_preload(100.0) - 0.04).abs() < 1e-9);
+        assert!((gripper_contact_preload(25.0) - 0.14).abs() < 1e-9);
+        let low_kp_soft = evaluate_grasp_check(1, 13.2, 0.809, 0.831, -0.55, 25.0, false, 0.04);
+        assert!(low_kp_soft.grasped);
+        let high_kp_hard = evaluate_grasp_check(1, 13.2, 0.809, 0.815, -0.60, 100.0, false, 0.04);
+        assert!(high_kp_hard.grasped);
+    }
+
+    #[test]
+    fn motor7_proprioception_aborts_air_and_passes_soft_and_hard_grasps() {
+        // Shared pick-and-place trajectory with a grasp_check window at [0.40, 0.55].
+        let mut waypoints = Vec::new();
+        for step in 0..=10 {
+            let t = f64::from(step) * 0.02;
+            let q7 = 2.50 - (2.50 - 0.809) * (f64::from(step) / 10.0);
+            waypoints.push(format!("{{\"t\":{t:.3},\"q\":[0.0,{q7:.4}]}}"));
+        }
+        // Hold + lift + transit to place (0.22..1.00)
+        for step in 11..=50 {
+            let t = f64::from(step) * 0.02;
+            let j1 = 0.4 * ((f64::from(step) - 10.0) / 40.0);
+            waypoints.push(format!("{{\"t\":{t:.3},\"q\":[{j1:.4},0.8090]}}"));
+        }
+        let text = format!(
+            "{{\"format\":\"{TRAJECTORY_FORMAT}\",\"ids\":[1,7],\"control_hz\":50,\
+              \"grasp_checks\":[{{\"marker\":1,\"t_start\":0.40,\"t_end\":0.56,\"target_q\":0.809}}],\
+              \"waypoints\":[{}]}}",
+            waypoints.join(",")
+        );
+        let traj = parse_trajectory(Path::new("grasp_prop.json"), &text).unwrap();
+
+        // Case A: Air grip -> aborts immediately at t=0.56 with EXIT_GRASP_MISSED (3).
+        {
+            let mock = MockBus::new(&[(1, 0.0), (7, 2.50)]);
+            let mut arm = Arm::new(
+                mock, traj.ids.clone(),
+                vec![model("rs-00"), model("rs-00")],
+                vec![50.0, 50.0], vec![3.0, 4.0], traj.hz,
+            );
+            let mut args = Args::default();
+            args.execute = true;
+            args.tx_pace_us = 0;
+            args.gripper_stall = 0.2;
+            args.log = Some(PathBuf::from("air.json"));
+            let mut logged = Vec::new();
+            let mut notes = LogNotes::default();
+            let code = play(&mut arm, &traj, &args, &mut logged, &mut notes).unwrap();
+            assert_eq!(code, EXIT_GRASP_MISSED, "empty air must exit with EXIT_GRASP_MISSED");
+            assert!(notes.abort.is_some());
+            assert_eq!(notes.grasp_checks.len(), 1);
+            assert!(!notes.grasp_checks[0].grasped);
+            assert_eq!(notes.grasp_checks[0].reason, "no_contact");
+            // Aborted before completing place transit (j1 < 0.35).
+            assert!(arm.last[0] < 0.30, "should abort before transit, got j1={}", arm.last[0]);
+            assert!(logged.iter().all(|s| s.tau.is_some()), "LogSample.tau should be populated");
+        }
+
+        // Case B: Soft plush body holding +0.028 rad compliance -> passes and finishes transit.
+        {
+            let mock = MockBus::new(&[(1, 0.0), (7, 2.50)]).blocked(7, 0.837);
+            let mut arm = Arm::new(
+                mock, traj.ids.clone(),
+                vec![model("rs-00"), model("rs-00")],
+                vec![50.0, 50.0], vec![3.0, 4.0], traj.hz,
+            );
+            let mut args = Args::default();
+            args.execute = true;
+            args.tx_pace_us = 0;
+            args.gripper_stall = 0.2;
+            let mut logged = Vec::new();
+            let mut notes = LogNotes::default();
+            let code = play(&mut arm, &traj, &args, &mut logged, &mut notes).unwrap();
+            assert_eq!(code, 0, "soft plush compliance grasp must complete playback");
+            assert!(notes.abort.is_none());
+            assert_eq!(notes.grasp_checks.len(), 1);
+            assert!(notes.grasp_checks[0].grasped);
+            assert_eq!(notes.grasp_checks[0].object_type, "soft");
+            assert!((arm.last[0] - 0.40).abs() < 1e-2);
+        }
+
+        // Case C: Hard rigid object blocked at 1.60 rad -> latches and passes as hard_latch.
+        {
+            let mock = MockBus::new(&[(1, 0.0), (7, 2.50)]).blocked(7, 1.60);
+            let mut arm = Arm::new(
+                mock, traj.ids.clone(),
+                vec![model("rs-00"), model("rs-00")],
+                vec![50.0, 50.0], vec![3.0, 4.0], traj.hz,
+            );
+            let mut args = Args::default();
+            args.execute = true;
+            args.tx_pace_us = 0;
+            args.gripper_stall = 0.15;
+            args.gripper_stall_mode = GripperStallMode::Latch;
+            let mut logged = Vec::new();
+            let mut notes = LogNotes::default();
+            let code = play(&mut arm, &traj, &args, &mut logged, &mut notes).unwrap();
+            assert_eq!(code, 0, "hard rigid object latch grasp must complete playback");
+            assert!(notes.abort.is_none());
+            assert_eq!(notes.gripper_contacts.len(), 1);
+            assert_eq!(notes.grasp_checks.len(), 1);
+            assert!(notes.grasp_checks[0].grasped);
+            assert_eq!(notes.grasp_checks[0].object_type, "hard");
+            assert_eq!(notes.grasp_checks[0].reason, "hard_latch");
+            assert!((arm.last[0] - 0.40).abs() < 1e-2);
+        }
     }
 }

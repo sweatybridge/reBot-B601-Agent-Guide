@@ -52,7 +52,11 @@ RECORDINGS = Path(os.environ.get("REBOT_RECORDINGS", str(ROOT / "work" / "record
 CAMERA = os.environ.get("REBOT_CAMERA", "rtsp://mediamtx:8554/phone")
 DRY = os.environ.get("REBOT_WORKFLOW_DRY", "0") == "1"
 EXECUTE = os.environ.get("REBOT_EXECUTE", "0") == "1"
+# Post-park visual grasp verification in detect() remains enabled by default;
+# the live mid-transit RTSP visual abort is replaced by motor-7 proprioception
+# on rebot-edge (opt-in only via REBOT_VISUAL_GRASP_GUARD=1).
 GRASP_VERIFY = os.environ.get("REBOT_GRASP_VERIFY", "1") == "1"
+VISUAL_GRASP_GUARD = os.environ.get("REBOT_VISUAL_GRASP_GUARD", "0") == "1"
 KP = os.environ.get("REBOT_KP", "50,2:150,3:150")
 KD = os.environ.get("REBOT_KD", "3,2:10,3:10,4:5,5:4,6:4,7:4")
 PLAY_TIMEOUT = int(float(os.environ.get("REBOT_PLAY_TIMEOUT", "900")))
@@ -190,8 +194,8 @@ def _first_grasp_release_pair(targets: list) -> tuple[dict | None, dict | None]:
 
 
 def _plan_grasp_check_spec(plan_id: str, workspace: str) -> dict | None:
-    """Inspect a pick-and-place plan + active rig to schedule a post-retract grasp check."""
-    if STORE is None or not GRASP_VERIFY or not CAMERA:
+    """Inspect a pick-and-place plan + active rig to schedule an optional live RTSP grasp guard."""
+    if STORE is None or not GRASP_VERIFY or not VISUAL_GRASP_GUARD or not CAMERA:
         return None
     try:
         raw = STORE.read_plan_blob(plan_id)
@@ -415,7 +419,13 @@ def execute(exec_id: str) -> dict:
             has_recording = isinstance(recording, dict) and int(recording.get("segments") or 0) > 0
 
             aborted_by_guard = bool(guard_result.get("aborted_transit"))
-            stopped_early = bool(payload.get("stopped")) or aborted_by_guard
+            grasp_missed = bool(payload.get("grasp_missed"))
+            stopped_early = bool(payload.get("stopped")) or aborted_by_guard or grasp_missed
+            tel_payload = payload.get("telemetry")
+            edge_checks = (
+                tel_payload.get("grasp_checks")
+                if isinstance(tel_payload, dict) else None
+            )
             if (status != 200 or not payload.get("ok") or payload.get("executed") is not True
                     or stopped_early):
                 err_msg = (
@@ -425,14 +435,15 @@ def execute(exec_id: str) -> dict:
                 )
                 return {"ok": False, "claimed": True, "executed": False,
                         "stopped": stopped_early,
+                        "grasp_missed": grasp_missed,
                         "error": err_msg,
-                        "telemetry": payload.get("telemetry"),
-                        "grasp_check": guard_result or None,
+                        "telemetry": tel_payload,
+                        "grasp_check": guard_result or (edge_checks[-1] if edge_checks else None),
                         "recording": recording, "recording_error": recording_error,
                         "no_recording": not has_recording}
             return {"ok": True, "claimed": True, "executed": True,
-                    "exec_id": exec_id, "telemetry": payload.get("telemetry"),
-                    "grasp_check": guard_result or None,
+                    "exec_id": exec_id, "telemetry": tel_payload,
+                    "grasp_check": guard_result or (edge_checks[-1] if edge_checks else None),
                     "recording": recording, "recording_error": recording_error,
                     "no_recording": not has_recording}
         except Exception as exc:
@@ -657,7 +668,31 @@ def detect(exec_id: str) -> dict:
     # occlusion is eliminated); fall back to Hold 3 if no post-park still exists.
     grasp_verification = None
     targets = req.get("targets") or []
-    if not DRY and req.get("sequence") and targets and 1 in upright_by_index:
+    edge_checks = req.get("grasp_checks") if isinstance(req.get("grasp_checks"), list) else []
+    edge_slips = req.get("grasp_slips") if isinstance(req.get("grasp_slips"), list) else []
+    failed_edge_check = next(
+        (gc for gc in edge_checks if isinstance(gc, dict) and gc.get("grasped") is False),
+        None,
+    )
+    tel_end_t = (
+        float(req["telemetry_end_t"])
+        if req.get("telemetry_end_t") is not None
+        else None
+    )
+    if failed_edge_check is not None:
+        grasp_verification = {
+            "grasped": False,
+            "confidence": "high",
+            "reason": "proprioception_" + str(failed_edge_check.get("reason") or "no_contact"),
+            "source": "motor7_proprioception",
+            "place_arrived": False,
+            "grasp_check": failed_edge_check,
+            "telemetry_end_t": tel_end_t,
+            "motor7_grasp_checks": edge_checks,
+        }
+        if edge_slips:
+            grasp_verification["motor7_grasp_slips"] = edge_slips
+    elif not DRY and req.get("sequence") and targets and 1 in upright_by_index:
         pick_tgt, place_tgt = _first_grasp_release_pair(targets)
         pick_pt = pick_tgt.get("point") if isinstance(pick_tgt, dict) else None
         place_pt = place_tgt.get("point") if isinstance(place_tgt, dict) else None
@@ -685,11 +720,6 @@ def detect(exec_id: str) -> dict:
             place_hold_start = (
                 float(place_tgt["hold_t_start"])
                 if isinstance(place_tgt, dict) and place_tgt.get("hold_t_start") is not None
-                else None
-            )
-            tel_end_t = (
-                float(req["telemetry_end_t"])
-                if req.get("telemetry_end_t") is not None
                 else None
             )
             aborted_before_place = bool(req.get("aborted")) or (
@@ -720,6 +750,10 @@ def detect(exec_id: str) -> dict:
                     post_q6=q6_by_index.get(3), K=K_use, dist=dist, T_base_cam=T,
                     place_uv=place_uv)
                 grasp_verification["source"] = "hold_3"
+            if grasp_verification is not None and edge_checks:
+                grasp_verification["motor7_grasp_checks"] = edge_checks
+            if grasp_verification is not None and edge_slips:
+                grasp_verification["motor7_grasp_slips"] = edge_slips
 
     out = {"detections": detections}
     if grasp_verification is not None:

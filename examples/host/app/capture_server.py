@@ -2603,6 +2603,7 @@ async def oracle_finish(app, prep, sid):
         if telemetry:
             doc["telemetry"] = {key: telemetry.get(key) for key in
                                 ("version", "abort", "gripper_stall", "gripper_contacts",
+                                 "grasp_checks", "grasp_slips",
                                  "tick", "follow_error_max", "kp", "kd")}
         samples = (telemetry or {}).get("samples") or []
 

@@ -273,10 +273,10 @@ BEGIN
   IF ex.hold_windows IS NULL OR jsonb_typeof(ex.hold_windows) <> 'array' OR ex.hold_windows = '[]'::jsonb THEN
     RETURN true;
   END IF;
-  -- Aborted plays with telemetry are ready to finalize immediately if no recording arrived
-  -- (or if recording already arrived), so the oracle can attribute the execution fault.
-  IF ex.error IS NOT NULL AND ex.status = 'played'
-     AND NOT EXISTS (SELECT 1 FROM evidence.media_fragment WHERE episode_id = ex.episode_id) THEN
+  -- Aborted plays with telemetry are ready to finalize immediately (recording
+  -- segments are already ingested before execution_after_play runs, and skipped
+  -- downstream hold windows will never arrive).
+  IF ex.error IS NOT NULL AND ex.status = 'played' THEN
     RETURN true;
   END IF;
   -- If no recording arrived by record_deadline (e.g. phone Live preview is off and
@@ -925,6 +925,8 @@ BEGIN
        WHERE st.episode_id = ex.episode_id AND st.purpose = 'post_exec'
        ORDER BY st.id DESC LIMIT 1),
     'aborted', (ex.error IS NOT NULL OR (tel->'abort') IS NOT NULL),
+    'grasp_checks', COALESCE(tel->'grasp_checks', '[]'::jsonb),
+    'grasp_slips', COALESCE(tel->'grasp_slips', '[]'::jsonb),
     'telemetry_end_t', (
       SELECT max((smp->>'t')::float8) FROM jsonb_array_elements(samples_arr) smp),
     'plan_duration_s', NULLIF(plan_json->>'duration_s', '')::float8,
@@ -1018,10 +1020,12 @@ BEGIN
   kp := _kp_key_from_tel(tel);
   det := CASE WHEN jsonb_typeof(p_detections->'detections') = 'object' THEN p_detections->'detections' ELSE '{}'::jsonb END;
 
-  -- Forward execution fault metadata + non-fatal gripper contact evidence.
+  -- Forward execution fault metadata + non-fatal gripper contact & proprioception evidence.
   tel_meta := jsonb_strip_nulls(jsonb_build_object(
     'version', tel->'version', 'abort', tel->'abort', 'gripper_stall', tel->'gripper_stall',
     'gripper_contacts', tel->'gripper_contacts',
+    'grasp_checks', tel->'grasp_checks',
+    'grasp_slips', tel->'grasp_slips',
     'tick', tel->'tick', 'follow_error_max', tel->'follow_error_max',
     'kp', tel->'kp', 'kd', tel->'kd'));
 
@@ -1050,7 +1054,24 @@ BEGIN
   doc := (res->'doc') || jsonb_build_object('verdict', res->'verdict');
   IF jsonb_typeof(p_detections->'grasp_verification') = 'object'
      AND (p_detections->'grasp_verification'->>'grasped') = 'false' THEN
-    IF (p_detections->'grasp_verification'->>'reason') = 'aborted_before_place' THEN
+    IF (p_detections->'grasp_verification'->>'source') = 'motor7_proprioception' THEN
+      doc := jsonb_set(
+        doc,
+        '{verdict,problems}',
+        COALESCE(doc->'verdict'->'problems', '[]'::jsonb) || jsonb_build_array(jsonb_build_object(
+          'kind', 'empty-grasp',
+          'layer', 'grasp',
+          'detail', format('motor-7 proprioception detected empty grasp (%s: cmd=%s meas=%s compliance=%s rad tau=%s Nm)',
+                           COALESCE(p_detections->'grasp_verification'->'grasp_check'->>'reason',
+                                    p_detections->'grasp_verification'->>'reason', 'no_contact'),
+                           COALESCE(p_detections->'grasp_verification'->'grasp_check'->>'commanded', 'null'),
+                           COALESCE(p_detections->'grasp_verification'->'grasp_check'->>'measured', 'null'),
+                           COALESCE(p_detections->'grasp_verification'->'grasp_check'->>'compliance', 'null'),
+                           COALESCE(p_detections->'grasp_verification'->'grasp_check'->>'torque', 'null')))));
+      IF COALESCE(doc->'verdict'->>'layer', 'none') = 'none' THEN
+        doc := jsonb_set(doc, '{verdict,layer}', '"grasp"'::jsonb);
+      END IF;
+    ELSIF (p_detections->'grasp_verification'->>'reason') = 'aborted_before_place' THEN
       doc := jsonb_set(
         doc,
         '{verdict,problems}',

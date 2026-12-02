@@ -1210,6 +1210,8 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     # windows to targets by these times -- exact, where joint proximity would
     # confuse a marker near the park pose with the start hold.
     marker_holds = []
+    grasp_raw = []
+    open_starts = []
     odd_close = close_angle(options, options.grasp_q)
 
     def _try_ik_pair(place_p, rot_m, primary_s, fallback_s, lbl):
@@ -1356,6 +1358,8 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         elif action == "grasp" and abs(MOTOR7_OPEN - gripper) > 1e-6:
             # Ensure open jaws at the stage point before sliding/descending in
             # (e.g., if the previous marker was a closed-gripper press).
+            if MOTOR7_OPEN > gripper + 1e-6:
+                open_starts.append(float(state["t"]))
             gripper_leg(MOTOR7_OPEN, max(0.8, options.hold_s))
             gripper = MOTOR7_OPEN
             hold(0.25, gripper)
@@ -1383,7 +1387,11 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
             else:
                 next_gripper = gripper
             if abs(next_gripper - gripper) > 1e-6:
+                if next_gripper > gripper + 1e-6:
+                    open_starts.append(float(state["t"]))
                 gripper_leg(next_gripper, max(0.8, options.hold_s))
+                if action == "grasp" and next_gripper < gripper - 1e-6:
+                    grasp_raw.append((index, float(state["t"]), float(next_gripper)))
             gripper = next_gripper
             hold(0.25, gripper)
         marker_holds.append((hold_t0, state["t"]))
@@ -1481,22 +1489,41 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
     waypoints = compensate_waypoints(waypoints, options, model, n_arm, lower, upper,
                                      dyn_data=dyn_data,
                                      vertical_entry=vertical_entry)
+    total_t = float(state["t"])
+    grasp_checks = []
+    for marker, close_end_t, target_q in grasp_raw:
+        limit_t = next((t for t in open_starts if t > close_end_t + 1e-6), total_t)
+        t_start = close_end_t + 0.60
+        t_end = min(close_end_t + 0.85, limit_t - 0.10)
+        if t_end < t_start + 0.08:
+            t_start = max(close_end_t + 0.15, t_end - 0.25)
+        if t_end > t_start + 0.04:
+            grasp_checks.append({
+                "marker": int(marker),
+                "t_start": round(t_start, 3),
+                "t_end": round(t_end, 3),
+                "close_end_t": round(close_end_t, 3),
+                "target_q": round(target_q, 4),
+            })
+    extra = {
+        "capture": provenance,
+        "tool_axis": sequence_axis,
+        "entry": effective_entry,
+        "yaw_deg": options.yaw,
+        "marker_yaw_deg": yaw_degrees,
+        "marker_pitch_deg": pitch_degrees,
+        "dynamics": {
+            "source": "reBotArm_control_py.compute_generalized_gravity (Pinocchio RNEA)",
+            "tau": "gravity torque of the planned pose, per waypoint",
+        },
+    }
+    if grasp_checks:
+        extra["grasp_checks"] = grasp_checks
     payload = traj.build(
         waypoints, options.hz,
         [[float(lo), float(hi)] for lo, hi in zip(lower, upper)] + [[-0.1, 5.0]],
         steps,
-        extra={
-            "capture": provenance,
-            "tool_axis": sequence_axis,
-            "entry": effective_entry,
-            "yaw_deg": options.yaw,
-            "marker_yaw_deg": yaw_degrees,
-            "marker_pitch_deg": pitch_degrees,
-            "dynamics": {
-                "source": "reBotArm_control_py.compute_generalized_gravity (Pinocchio RNEA)",
-                "tau": "gravity torque of the planned pose, per waypoint",
-            },
-        },
+        extra=extra,
     )
     stats = traj.validate(payload)
     summary = {

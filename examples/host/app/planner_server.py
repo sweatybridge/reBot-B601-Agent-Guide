@@ -352,6 +352,8 @@ def save_telemetry(entry_id, telemetry):
                 summary={"abort": telemetry.get("abort"),
                          "gripper_stall": telemetry.get("gripper_stall"),
                          "gripper_contacts": telemetry.get("gripper_contacts"),
+                         "grasp_checks": telemetry.get("grasp_checks"),
+                         "grasp_slips": telemetry.get("grasp_slips"),
                          "tick": telemetry.get("tick")})
             return entry_id
         except Exception as exc:  # noqa: BLE001 - never fail a move (§8.4)
@@ -929,21 +931,28 @@ def execute_one(body):
         raise GatewayError(payload.get("error", "the edge refused the trajectory"), 502)
 
     stopped = bool(payload.get("stopped"))
-    logging.info("edge played %s: executed=%s stopped=%s",
-                 plan_id, payload.get("executed"), stopped)
+    grasp_missed = bool(payload.get("grasp_missed"))
+    aborted = stopped or grasp_missed
+    logging.info("edge played %s: executed=%s stopped=%s grasp_missed=%s",
+                 plan_id, payload.get("executed"), stopped, grasp_missed)
     # The full log as the edge sent it goes to disk for the oracle; the same
     # (already downsampled) block rides in the response next to executed/log.
     telemetry = payload.get("telemetry")
     save_telemetry(plan_id, telemetry)
     answer = {
-        "ok": not stopped,
+        "ok": not aborted,
         "id": plan_id,
-        "executed": False if stopped else bool(payload.get("executed", True)),
+        "executed": False if aborted else bool(payload.get("executed", True)),
         "stopped": stopped,
+        "grasp_missed": grasp_missed,
         "log": str(payload.get("output", ""))[-4000:],
     }
-    if stopped:
-        answer["error"] = str(payload.get("note") or "playback stopped early via /stop")
+    if aborted:
+        answer["error"] = str(
+            payload.get("error")
+            or payload.get("note")
+            or ("grasp missed (motor-7 proprioception)" if grasp_missed else "playback stopped early via /stop")
+        )
     if telemetry is not None:
         answer["telemetry"] = telemetry
     return answer

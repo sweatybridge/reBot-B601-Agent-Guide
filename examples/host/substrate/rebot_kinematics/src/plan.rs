@@ -2298,6 +2298,8 @@ fn rebot_plan_sequence(
     let mut marker_q_ik: Vec<[f64; 6]> = Vec::with_capacity(points.len());
     let mut via_q_ik: Vec<Vec<[f64; 6]>> = vec![Vec::new(); points.len()];
     let mut marker_holds: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+    let mut grasp_raw: Vec<(usize, f64, f64)> = Vec::new();
+    let mut open_starts: Vec<f64> = Vec::new();
     let mut yaw_degrees: Vec<f64> = Vec::with_capacity(points.len());
     let mut pitch_degrees: Vec<f64> = Vec::with_capacity(points.len());
     let mut marker_actions: Vec<&'static str> = Vec::with_capacity(points.len());
@@ -2488,6 +2490,9 @@ fn rebot_plan_sequence(
                 pl.hold_g(0.25, gripper);
             }
         } else if action == "grasp" && (cfg.motor7_open - gripper).abs() > 1e-6 {
+            if cfg.motor7_open > gripper + 1e-6 {
+                open_starts.push(pl.t);
+            }
             pl.gripper_leg(cfg.motor7_open, 0.8_f64.max(hold_s));
             gripper = cfg.motor7_open;
             pl.hold_g(0.25, gripper);
@@ -2522,7 +2527,13 @@ fn rebot_plan_sequence(
                 _ => gripper,
             };
             if (next_gripper - gripper).abs() > 1e-6 {
+                if next_gripper > gripper + 1e-6 {
+                    open_starts.push(pl.t);
+                }
                 pl.gripper_leg(next_gripper, 0.8_f64.max(hold_s));
+                if action == "grasp" && next_gripper < gripper - 1e-6 {
+                    grasp_raw.push((index, pl.t, next_gripper));
+                }
             }
             gripper = next_gripper;
             pl.hold_g(0.25, gripper);
@@ -2653,7 +2664,34 @@ fn rebot_plan_sequence(
     if total_vias > 0 {
         provenance["via_corner_radius_rad"] = json!(cfg.corner_radius_rad);
     }
-    let extra = json!({
+    let total_t = pl.t;
+    let mut grasp_checks: Vec<Value> = Vec::new();
+    for (marker, close_end_t, target_q) in grasp_raw {
+        let limit_t = open_starts
+            .iter()
+            .copied()
+            .find(|&t| t > close_end_t + 1e-6)
+            .unwrap_or(total_t);
+        // Sample motor-7 compliance 0.60..0.85 s after the close ramp ends so
+        // kd/kp viscous lag on empty air has decayed to <= 0.003 rad while the
+        // arm is still barely off the pick surface (never enters transit).
+        let mut t_start = close_end_t + 0.60;
+        let t_end = (close_end_t + 0.85).min(limit_t - 0.10);
+        if t_end < t_start + 0.08 {
+            t_start = (close_end_t + 0.15).max(t_end - 0.25);
+        }
+        if t_end > t_start + 0.04 {
+            grasp_checks.push(json!({
+                "marker": marker,
+                "t_start": (t_start * 1000.0).round() / 1000.0,
+                "t_end": (t_end * 1000.0).round() / 1000.0,
+                "close_end_t": (close_end_t * 1000.0).round() / 1000.0,
+                "target_q": (target_q * 10000.0).round() / 10000.0,
+            }));
+        }
+    }
+
+    let mut extra = json!({
         "capture": provenance,
         "tool_axis": sequence_axis,
         "entry": effective_entry,
@@ -2665,6 +2703,9 @@ fn rebot_plan_sequence(
             "tau": "gravity torque of the planned pose, per waypoint",
         },
     });
+    if !grasp_checks.is_empty() {
+        extra["grasp_checks"] = Value::Array(grasp_checks);
+    }
     let (payload, stats) = build_payload(
         &compensated,
         hz,
