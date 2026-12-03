@@ -1131,6 +1131,126 @@ def _is_vertical_request(app, body) -> bool:
     return axis == "x+" or entry == "vertical"
 
 
+async def _auto_orient_grasp_targets(app, planner_targets, raw_targets, sid=""):
+    """Auto-align un-oriented grasp markers to the object's narrower side via CV.
+
+    Best-effort: runs only when an active rig and camera are configured, skips
+    any marker that already supplies an explicit `yaw_deg`, and never fails a
+    plan if the camera or segmentation cannot isolate the object.
+    """
+    rig = app.get("rig")
+    if rig is None or not app.get("camera"):
+        return []
+    candidates = []
+    for idx, (pt, raw) in enumerate(zip(planner_targets, raw_targets), start=1):
+        if _resolved_marker_action(raw, idx) == "grasp" and pt.get("yaw_deg") is None:
+            candidates.append((idx, pt))
+    if not candidates:
+        return []
+
+    try:
+        import cv2
+        calib_path = resolve_calibration(app)
+        calibration = calib_mod.load(calib_path)
+    except Exception as exc:  # noqa: BLE001
+        logging.debug("auto-orient skipped (calibration): %s", exc)
+        return []
+
+    try:
+        frame = await asyncio.to_thread(_oracle_grab_frame, app)
+    except Exception as exc:  # noqa: BLE001
+        logging.debug("auto-orient skipped (camera grab): %s", exc)
+        return []
+    if frame is None:
+        return []
+
+    orig_h, orig_w = int(frame.shape[0]), int(frame.shape[1])
+    st = stream_turn(app, calibration, (orig_w, orig_h))
+    if st is not None:
+        turns = int(st) % 4
+    elif calib_mod.swapped_shape(calibration.image_size, (orig_w, orig_h)):
+        turns = 1
+    else:
+        turns = 0
+    if turns == 1:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    elif turns == 2:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_180)
+    elif turns == 3:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    else:
+        work_frame = frame
+
+    work_h, work_w = int(work_frame.shape[0]), int(work_frame.shape[1])
+    K_raw = np.asarray(calibration.K, dtype=float)
+    dist = np.asarray(calibration.dist, dtype=float).reshape(-1)
+    calib_size = calibration.image_size
+    K = K_raw
+    if calib_size and len(calib_size) >= 2 and (
+        work_w != int(calib_size[0]) or work_h != int(calib_size[1])
+    ):
+        K = calib_mod.scale_K(
+            K_raw, (int(calib_size[0]), int(calib_size[1])), (work_w, work_h))
+    T_base_cam = np.asarray(rig.T_base_cam, dtype=float)
+    plane_z = float(app.get("plane_z", 0.0))
+
+    arm_mask_img = None
+    try:
+        p_status, p_body = await planner_call(app, "/pose", {}, timeout=3, method="GET", sid=sid)
+        if p_status == 200 and isinstance((p_body.get("pose") or {}).get("q"), list):
+            arm_mask_img = witness.arm_mask((work_w, work_h), rig, p_body["pose"]["q"][:6], K, dist)
+    except Exception:  # noqa: BLE001
+        pass
+
+    wit = app.get("witness")
+    bg_img = wit.gray if (wit is not None and getattr(wit, "gray", None) is not None) else None
+
+    applied = []
+    for idx, pt in candidates:
+        uv = oracle_vision._project_point(pt["tip"], K, dist, T_base_cam)
+        if uv is None:
+            continue
+        u, v = float(uv[0]), float(uv[1])
+        if not (0.0 <= u < work_w and 0.0 <= v < work_h):
+            continue
+        height_m = max(0.0, float(pt["tip"][2]) - plane_z)
+        try:
+            measured = await asyncio.to_thread(
+                oracle_vision.measure_object,
+                work_frame, (u, v),
+                background=bg_img, arm_mask=arm_mask_img,
+                K=K, dist=dist, T_base_cam=T_base_cam,
+                plane_z=plane_z, height_m=height_m,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logging.debug("auto-orient marker %d failed: %s", idx, exc)
+            continue
+        if (measured.get("found") and measured.get("elongated")
+                and not measured.get("ambiguous")
+                and measured.get("grasp_yaw_deg") is not None):
+            yaw = float(measured["grasp_yaw_deg"])
+            pt["yaw_deg"] = yaw
+            info = {
+                "marker": idx,
+                "yaw_deg": yaw,
+                "minor_axis_yaw_deg": measured.get("minor_axis_yaw_deg"),
+                "radial_yaw_deg": measured.get("radial_yaw_deg"),
+                "major_length_mm": measured.get("major_length_mm"),
+                "minor_width_mm": measured.get("minor_width_mm"),
+                "suggested_close_width_mm": measured.get("suggested_close_width_mm"),
+                "parallax_corrected": measured.get("parallax_corrected"),
+                "method": measured.get("method"),
+            }
+            applied.append(info)
+            logging.info(
+                "auto-orient marker %d: major=%.1fmm minor=%.1fmm yaw=%.1f deg (radial=%.1f deg)",
+                idx, float(measured.get("major_length_mm") or 0.0),
+                float(measured.get("minor_width_mm") or 0.0),
+                yaw, float(measured.get("radial_yaw_deg") or 0.0),
+            )
+    return applied
+
+
 async def handle_sequence(request: web.Request) -> web.Response:
     """Plan one pass through the compact tip targets the phone collected.
 
@@ -1235,6 +1355,9 @@ async def handle_sequence(request: web.Request) -> web.Response:
                 ]
 
     sid = request.headers.get("X-Rebot-Session", "")
+    auto_oriented = []
+    if body.get("auto_orient", True) is not False and _is_vertical_request(app, body):
+        auto_oriented = await _auto_orient_grasp_targets(app, planner_targets, targets, sid=sid)
     status, payload = await planner_call(app, "/plan", {
         "targets": planner_targets,
         "tip_offset_m": float(app["tip_m"]),
@@ -1272,12 +1395,15 @@ async def handle_sequence(request: web.Request) -> web.Response:
         existing = payload["summary"].get("warnings")
         payload["summary"]["warnings"] = (list(existing) if isinstance(existing, list)
                                           else []) + warnings
-    return web.json_response({
+    resp = {
         "ok": True,
         "plan": payload,
         # Both gates must agree: the host's --execute and the gateway's.
         "execute": bool(app["execute"] and payload.get("execute", True)),
-    })
+    }
+    if auto_oriented:
+        resp["auto_orient"] = auto_oriented
+    return web.json_response(resp)
 
 
 async def handle_plan(request: web.Request) -> web.Response:
@@ -2311,8 +2437,30 @@ async def handle_measure_object(request: web.Request) -> web.Response:
             status=503)
 
     orig_h, orig_w = int(frame.shape[0]), int(frame.shape[1])
+
+    calibration = None
+    rig = app.get("rig")
+    plane_z = float(app.get("plane_z", 0.0))
+    if rig is not None:
+        try:
+            calib_path = resolve_calibration(app)
+            calibration = calib_mod.load(calib_path)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("measure_object calibration load failed: %s", exc)
+
     raw_turn = body.get("turn")
-    turns = int(raw_turn) % 4 if raw_turn is not None else 0
+    if raw_turn is not None:
+        turns = int(raw_turn) % 4
+    elif calibration is not None:
+        st = stream_turn(app, calibration, (orig_w, orig_h))
+        if st is not None:
+            turns = int(st) % 4
+        elif calib_mod.swapped_shape(calibration.image_size, (orig_w, orig_h)):
+            turns = 1
+        else:
+            turns = 0
+    else:
+        turns = 0
 
     # Orient frame to calibration grid if rotated, tracking pixel inverse transform.
     work_frame = frame
@@ -2330,12 +2478,11 @@ async def handle_measure_object(request: web.Request) -> web.Response:
     work_h, work_w = int(work_frame.shape[0]), int(work_frame.shape[1])
 
     K = dist = T_base_cam = arm_mask_img = bg_img = None
-    rig = app.get("rig")
-    plane_z = float(app.get("plane_z", 0.0))
-    if rig is not None:
+    if rig is not None and calibration is not None:
         try:
-            calib_path = resolve_calibration(app)
-            K_raw, dist, calib_size = calib_mod.load(calib_path)
+            K_raw = np.asarray(calibration.K, dtype=float)
+            dist = np.asarray(calibration.dist, dtype=float).reshape(-1)
+            calib_size = calibration.image_size
             K = K_raw
             if calib_size and len(calib_size) >= 2 and (
                 work_w != int(calib_size[0]) or work_h != int(calib_size[1])
@@ -2352,7 +2499,7 @@ async def handle_measure_object(request: web.Request) -> web.Response:
             except Exception:  # noqa: BLE001 - arm mask is best-effort
                 pass
         except Exception as exc:  # noqa: BLE001
-            logging.warning("measure_object calibration load failed: %s", exc)
+            logging.warning("measure_object calibration prep failed: %s", exc)
 
     wit = app.get("witness")
     if wit is not None and getattr(wit, "gray", None) is not None:

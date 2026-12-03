@@ -229,6 +229,28 @@ def roty(deg):
     return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
 
 
+def rotx(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def marker_orientation(R0, axis, radial_yaw_deg, yaw_deg, delta):
+    """Build marker orientation at pitch delta `delta`.
+
+    For top-down (`x+`), apply radial pitch tilt in the arm's vertical plane
+    first and then roll the wrist (`j6`) around `tool +X` by
+    `-(yaw_deg - radial_yaw_deg)`, preserving full reachability and `j5 ~ 0`
+    for any ±90 deg narrow-side jaw alignment.
+    """
+    if axis == "x+":
+        R_radial = work_orientation(R0, axis, radial_yaw_deg)
+        R_tilted = R_radial if abs(delta) < 1e-9 else (R_radial @ roty(delta))
+        yaw_delta = yaw_deg - radial_yaw_deg
+        return R_tilted if abs(yaw_delta) < 1e-9 else (R_tilted @ rotx(-yaw_delta))
+    R_nom = work_orientation(R0, axis, yaw_deg)
+    return R_nom if abs(delta) < 1e-9 else (R_nom @ roty(delta))
+
+
 def pitch_deltas(axis):
     """Automatic pitch-delta candidates (degrees around tool +y) tried in order:
     nominal first (0 deg), then progressively wider pitch up to 30 deg downward
@@ -1235,7 +1257,6 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         radial_yaw_deg = math.degrees(math.atan2(float(point[1]), float(point[0])))
         yaw_deg = resolve_marker_yaw(target_meta, radial_yaw_deg, action, index)
         yaw_degrees.append(round(yaw_deg, 3))
-        R_marker_nom = work_orientation(R0, sequence_axis, yaw_deg)
         use_above = (action == "press") or (vertical_entry and action != "slide_to")
         use_front = (not vertical_entry) and (action == "grasp")
         needs_stage = use_above or use_front
@@ -1262,7 +1283,7 @@ def plan_sequence(dump, targets, options: Options, log: Callable[[str], None] = 
         chosen_pitch = nominal_pitch_deg(sequence_axis)
         first_err = None
         for delta in pitch_deltas(sequence_axis):
-            R_try = R_marker_nom if abs(delta) < 1e-9 else (R_marker_nom @ roty(delta))
+            R_try = marker_orientation(R0, sequence_axis, radial_yaw_deg, yaw_deg, delta)
             prev_worst = dict(worst)
             try:
                 tq = _try_ik_pair(place, R_try, seed, start_seed, "marker %d" % index)

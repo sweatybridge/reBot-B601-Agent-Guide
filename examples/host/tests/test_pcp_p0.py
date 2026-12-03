@@ -259,6 +259,159 @@ class TestMeasureObject(unittest.TestCase):
             self.assertAlmostEqual(res["centroid_uv"][0], 320.0, delta=2.0)
             self.assertAlmostEqual(res["centroid_uv"][1], 240.0, delta=2.0)
 
+    def test_rotating_calipers_and_auto_orient_grasp_targets(self):
+        import tempfile
+        import types
+        K, dist, T = _synthetic_camera(640, 480)
+        bg = np.full((480, 640, 3), (210, 210, 210), dtype=np.uint8)
+        frame = bg.copy()
+        # Draw a rotated elongated bar (120x36 px = ~160x48 mm) oriented 30 deg from image X.
+        box = cv2.boxPoints(((320.0, 240.0), (120.0, 36.0), 30.0))
+        cv2.fillConvexPoly(frame, np.int32(np.round(box)), (35, 50, 195))
+
+        bg_gray = cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY)
+        res = oracle_vision.measure_object(
+            frame, (320, 240), background=bg_gray, K=K, dist=dist, T_base_cam=T, plane_z=0.0,
+        )
+        self.assertTrue(res["found"] and res["elongated"])
+        self.assertAlmostEqual(res["major_length_mm"], 160.0, delta=8.0)
+        self.assertAlmostEqual(res["minor_width_mm"], 48.0, delta=6.0)
+        self.assertIn("minor_axis_yaw_deg", res)
+        # In _synthetic_camera, image +X -> base +Y (+90 deg), image +Y -> base +X (0 deg).
+        # A +30 deg rotation in image (+X toward +Y) maps to +60 deg in base XY.
+        self.assertAlmostEqual(res["grasp_yaw_deg"], 60.0, delta=4.0)
+
+        # Verify handle_measure_object loads Calib dataclass cleanly & auto-detects swapped turn!
+        with tempfile.TemporaryDirectory() as td:
+            cal_path = Path(td) / "cal.json"
+            cal_path.write_text(json.dumps({
+                "K": K.tolist(), "dist": dist.tolist(), "image_size": [640, 480],
+            }), encoding="utf-8")
+            rig = types.SimpleNamespace(T_base_cam=T.tolist())
+            wit = types.SimpleNamespace(gray=bg_gray)
+            app = {
+                "rig": rig, "witness": wit, "plane_z": 0.0, "hover_m": 0.0,
+                "camera": "synthetic://cam", "calib_file": str(cal_path),
+                "calib": Path(td), "calib_dir": Path(td),
+                "measured_turn": {"turns": 1},
+            }
+            # Rotate frame 90 CCW so 1 CW quarter-turn restores upright 640x480
+            rot_frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            ok_enc, buf = cv2.imencode(".jpg", rot_frame)
+            self.assertTrue(ok_enc)
+            b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+            # Seed (320, 240) in upright 640x480 maps to (240, 320) in 480x640 CCW frame
+            class FakeReq:
+                def __init__(self, body):
+                    self.app = app
+                    self._body = body
+                async def json(self):
+                    return self._body
+            resp = asyncio.run(capture_server.handle_measure_object(
+                FakeReq({"u": 240.0, "v": 320.0, "frame_b64": b64})
+            ))
+            self.assertEqual(resp.status, 200)
+            meas_http = json.loads(resp.text)
+            self.assertTrue(meas_http["found"] and meas_http["elongated"])
+            self.assertAlmostEqual(meas_http["grasp_yaw_deg"], 60.0, delta=4.0)
+
+            # Verify _auto_orient_grasp_targets populates yaw_deg for un-oriented grasp
+            # while leaving an explicit caller yaw_deg untouched.
+            saved_grab = capture_server._oracle_grab_frame
+            try:
+                capture_server._oracle_grab_frame = lambda _app: rot_frame
+                pts = [
+                    {"tip": [0.35, 0.0, 0.0]},
+                    {"tip": [0.35, 0.0, 0.0], "action": "grasp", "yaw_deg": -25.0},
+                    {"tip": [0.35, 0.15, 0.0], "action": "release"},
+                ]
+                applied = asyncio.run(capture_server._auto_orient_grasp_targets(app, pts, pts))
+                self.assertEqual(len(applied), 1)
+                self.assertEqual(applied[0]["marker"], 1)
+                self.assertAlmostEqual(pts[0]["yaw_deg"], 60.0, delta=4.0)
+                self.assertAlmostEqual(pts[1]["yaw_deg"], -25.0, places=3)
+                self.assertNotIn("yaw_deg", pts[2])
+            finally:
+                capture_server._oracle_grab_frame = saved_grab
+
+    def test_x_plus_marker_orientation_uses_pure_j6_wrist_roll(self):
+        # Verify marker_orientation for x+ tilts in the radial plane first and rolls j6
+        # around tool +X, matching rebot_ik.forward with j5 = 0 at 80 deg pitch (e23598 M1).
+        q_base = np.array([0.198, 2.229, 1.873, -1.04, 0.0, 0.0])
+        R0 = rebot_ik.forward(np.array([0.0, math.radians(25.0), math.radians(25.0), 0.0, 0.0, 0.0]))[:3, :3]
+        radial = -11.365
+        if HAS_PINOCCHIO:
+            for yaw_delta in (-45.0, 0.0, 30.0, 90.0):
+                R_tgt = plan_to_target.marker_orientation(R0, "x+", radial, radial + yaw_delta, -10.0)
+                q_roll = q_base.copy()
+                q_roll[5] = math.radians(yaw_delta)
+                R_fk = rebot_ik.forward(q_roll)[:3, :3]
+                self.assertLess(float(np.max(np.abs(R_tgt - R_fk))), 0.01)
+
+    def test_local_contrast_multimodal_surface_and_oblique_parallax(self):
+        # 1) Two-tone desk mat (beige + dark-grey stripe) without a witness PNG:
+        # K<=3 Lab border-ring model must isolate the red object cleanly without
+        # absorbing the dark-grey stripe into a huge elongated component.
+        K, dist, T = _synthetic_camera()
+        frame = np.full((480, 640, 3), (185, 200, 215), dtype=np.uint8)  # warm beige
+        frame[:, 240:380] = (55, 58, 62)  # dark-grey stripe under object
+        cv2.rectangle(frame, (295, 215), (345, 265), (40, 45, 210), -1)  # compact red object
+        res_stripe = oracle_vision.measure_object(
+            frame, (320.0, 240.0), background=None, K=K, dist=dist, T_base_cam=T, plane_z=0.0,
+        )
+        self.assertTrue(res_stripe["found"])
+        self.assertEqual(res_stripe["method"], "local_contrast")
+        self.assertLess(res_stripe["bbox_uv"][2], 70)
+        self.assertLess(res_stripe["bbox_uv"][3], 70)
+        self.assertFalse(res_stripe["parallax_corrected"])
+
+        # 2) Low oblique (~26 deg) camera viewing a tall 3D block (140mm wide x 40mm
+        # deep x 150mm tall) whose front table-contact edge runs along +25 deg yaw.
+        # Full-silhouette projection stretches along the view ray (-70 deg), so the
+        # oblique parallax guard must fit the zero-parallax table-contact edge.
+        cam_pos = np.array([0.08, 0.95, 0.54], dtype=float)
+        target = np.array([0.44, -0.09, 0.0], dtype=float)
+        z_cam = target - cam_pos
+        z_cam /= np.linalg.norm(z_cam)
+        x_cam = np.cross(z_cam, np.array([0.0, 0.0, 1.0]))
+        x_cam /= np.linalg.norm(x_cam)
+        y_cam = np.cross(z_cam, x_cam)
+        T_ob = np.eye(4, dtype=float)
+        T_ob[:3, 0] = x_cam
+        T_ob[:3, 1] = y_cam
+        T_ob[:3, 2] = z_cam
+        T_ob[:3, 3] = cam_pos
+        K_ob = np.array([[900.0, 0.0, 540.0], [0.0, 900.0, 960.0], [0.0, 0.0, 1.0]], dtype=float)
+        dist_ob = np.zeros(5, dtype=float)
+
+        yaw_true = math.radians(25.0)
+        u_dir = np.array([math.cos(yaw_true), math.sin(yaw_true), 0.0])
+        v_dir = np.array([-math.sin(yaw_true), math.cos(yaw_true), 0.0])
+        corners_3d = []
+        for s_u in (-0.070, 0.070):
+            for s_v in (-0.020, 0.020):
+                for z_h in (0.0, 0.150):
+                    corners_3d.append(target + s_u * u_dir + s_v * v_dir + np.array([0.0, 0.0, z_h]))
+        pts_uv = np.array([
+            oracle_vision._project_point(p, K_ob, dist_ob, T_ob) for p in corners_3d
+        ], dtype=np.float32)
+        hull_uv = cv2.convexHull(pts_uv.reshape(-1, 1, 2)).astype(np.int32)
+        ob_frame = np.full((1920, 1080, 3), (185, 200, 215), dtype=np.uint8)
+        cv2.fillConvexPoly(ob_frame, hull_uv, (40, 45, 210))
+        seed_uv = oracle_vision._project_point(target, K_ob, dist_ob, T_ob)
+
+        res_ob = oracle_vision.measure_object(
+            ob_frame, seed_uv, background=None, K=K_ob, dist=dist_ob,
+            T_base_cam=T_ob, plane_z=0.0, search_radius_px=200,
+        )
+        self.assertTrue(res_ob["found"])
+        self.assertTrue(res_ob["parallax_corrected"])
+        self.assertLess(res_ob["camera_elevation_deg"], 35.0)
+        self.assertAlmostEqual(res_ob["grasp_yaw_deg"], 25.0, delta=6.0)
+        self.assertIsNone(res_ob["minor_width_mm"])
+        self.assertIsNone(res_ob["suggested_close_width_mm"])
+        self.assertFalse(res_ob["exceeds_jaw_max"])
+
 
 class TestClosedLoopEffect(unittest.TestCase):
     def test_summarize_effect_states(self):

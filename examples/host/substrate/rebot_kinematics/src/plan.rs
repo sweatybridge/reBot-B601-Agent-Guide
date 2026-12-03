@@ -64,6 +64,47 @@ fn roty(deg: f64) -> M3 {
     M3::new(c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c)
 }
 
+fn rotx(deg: f64) -> M3 {
+    let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
+    M3::new(1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c)
+}
+
+/// Build the marker orientation at pitch delta `delta`. For top-down (`x+`),
+/// tilt in the arm's radial vertical plane (`radial_yaw_deg`) FIRST and then
+/// roll the wrist (`j6`) around `tool +X` by `-(yaw_deg - radial_yaw_deg)`.
+/// At `delta = 0` this equals `work_orientation(r0, "x+", yaw_deg)`, while at
+/// `delta != 0` (e.g. 80 deg pitch) it keeps `j5 ~ 0` and preserves full
+/// reachability for any ±90 deg narrow-side jaw alignment.
+fn marker_orientation(
+    r0: &M3,
+    axis: &str,
+    radial_yaw_deg: f64,
+    yaw_deg: f64,
+    delta: f64,
+) -> M3 {
+    if axis == "x+" {
+        let r_radial = work_orientation(r0, axis, radial_yaw_deg);
+        let r_tilted = if delta.abs() < 1e-9 {
+            r_radial
+        } else {
+            r_radial * roty(delta)
+        };
+        let yaw_delta = yaw_deg - radial_yaw_deg;
+        if yaw_delta.abs() < 1e-9 {
+            r_tilted
+        } else {
+            r_tilted * rotx(-yaw_delta)
+        }
+    } else {
+        let r_nom = work_orientation(r0, axis, yaw_deg);
+        if delta.abs() < 1e-9 {
+            r_nom
+        } else {
+            r_nom * roty(delta)
+        }
+    }
+}
+
 /// Automatic pitch-delta candidates (degrees around tool +y) tried in order:
 /// nominal first (0 deg delta), then progressively wider pitch up to 30 deg
 /// downward for horizontal (`z-`) or down to 60 deg for top-down (`x+`).
@@ -2329,7 +2370,6 @@ fn rebot_plan_sequence(
         let radial_yaw_deg = point.y.atan2(point.x).to_degrees();
         let yaw_deg = resolve_marker_yaw(&tarr[i], radial_yaw_deg, action, index);
         yaw_degrees.push((yaw_deg * 1000.0).round_ties_even() / 1000.0);
-        let r_marker_nom = work_orientation(&r0, &sequence_axis, yaw_deg);
         let label = format!("marker {index}");
         let use_above = (action == "press") || (vertical_entry && action != "slide_to");
         let use_front = !vertical_entry && action == "grasp";
@@ -2358,11 +2398,7 @@ fn rebot_plan_sequence(
         let mut solved: Option<([f64; 6], [f64; 6], Vec<[f64; 6]>, f64)> = None;
         let mut first_err: Option<String> = None;
         for &delta in pitch_deltas(&sequence_axis) {
-            let r_try = if delta.abs() < 1e-9 {
-                r_marker_nom
-            } else {
-                r_marker_nom * roty(delta)
-            };
+            let r_try = marker_orientation(&r0, &sequence_axis, radial_yaw_deg, yaw_deg, delta);
             let prev_worst = pl.worst_residual;
             let prev_where = pl.worst_where.clone();
             let attempt = (|| -> Result<([f64; 6], [f64; 6], Vec<[f64; 6]>), String> {

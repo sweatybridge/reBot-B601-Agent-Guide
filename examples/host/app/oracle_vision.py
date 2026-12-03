@@ -719,8 +719,9 @@ def measure_object(
         if best is not None:
             method = "background_diff"
 
-    # Tier 2: Local CIE Lab border-ring contrast fallback (works even without a background
-    # frame or when the object was already on the bench during calibration).
+    # Tier 2: Multi-modal CIE Lab border-ring contrast fallback (works without a
+    # background frame and handles two-tone/patterned desk mats via K<=3 border
+    # clusters so dark mat stripes never merge into the foreground object).
     if best is None:
         lab_roi = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
         ring = np.zeros((rh, rw), dtype=bool)
@@ -731,13 +732,27 @@ def measure_object(
         ring[:, -bw_ring:] = True
         ring &= (roi_valid > 0)
         if int(np.count_nonzero(ring)) >= 20:
-            bg_samples = lab_roi[ring]
+            bg_samples = lab_roi[ring].astype(np.float32)
             bg_med = np.median(bg_samples, axis=0)
-            ring_de = np.linalg.norm(bg_samples - bg_med[None, :], axis=1)
+            ring_spread = float(np.percentile(np.linalg.norm(bg_samples - bg_med[None, :], axis=1), 90))
+            if len(bg_samples) >= 60 and ring_spread >= 14.0:
+                # Two-tone / patterned surface: cluster the border ring into up
+                # to 3 Lab modes and measure distance to the nearest mode.
+                n_k = min(3, max(2, len(bg_samples) // 40))
+                criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
+                _ret, _lbls, centers = cv2.kmeans(
+                    bg_samples, n_k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+                de_map = np.min(
+                    np.stack([np.linalg.norm(lab_roi - c[None, None, :], axis=2) for c in centers], axis=0),
+                    axis=0,
+                )
+                ring_de = de_map[ring]
+            else:
+                de_map = np.linalg.norm(lab_roi - bg_med[None, None, :], axis=2)
+                ring_de = de_map[ring]
             med_de = float(np.median(ring_de))
             mad_de = float(np.median(np.abs(ring_de - med_de))) * 1.4826
             thresh = max(14.0, med_de + 3.5 * max(mad_de, 2.5))
-            de_map = np.linalg.norm(lab_roi - bg_med[None, None, :], axis=2)
             local_mask = (de_map >= thresh).astype(np.uint8) * 255
             best, ambiguity, n_cand = _pick_component(local_mask)
             if best is not None:
@@ -806,22 +821,91 @@ def measure_object(
         lt_xy = _ray_plane_xy(np.array([[lt_u, lt_v]], dtype=np.float64), K, dist, T_base_cam, target_z)
         if len(xy) >= 3:
             mean_xy = xy.mean(axis=0)
-            centered = xy - mean_xy
-            cov = (centered.T @ centered) / max(len(xy) - 1, 1)
-            evals, evecs = np.linalg.eigh(cov)
-            v_minor = evecs[:, 0]
-            v_major = evecs[:, 1]
-            proj_major = centered @ v_major
-            proj_minor = centered @ v_minor
-            major_mm = float(np.ptp(proj_major) * 1000.0)
-            minor_mm = float(np.ptp(proj_minor) * 1000.0)
+            # Minimum-area enclosing rectangle (rotating calipers) in base XY
+            # minimizes the actual parallel-jaw span, avoiding the curved-vertex
+            # density bias of vertex-weighted PCA on convex hulls.
+            xy_mm = (xy * 1000.0).astype(np.float32).reshape(-1, 1, 2)
+            rect_xy = cv2.minAreaRect(xy_mm)
+            box_mm = cv2.boxPoints(rect_xy).astype(np.float64)
+            e0 = box_mm[1] - box_mm[0]
+            e1 = box_mm[2] - box_mm[1]
+            len0 = float(np.linalg.norm(e0))
+            len1 = float(np.linalg.norm(e1))
+            if len0 >= len1 and len0 > 1e-6:
+                major_mm, minor_mm = len0, len1
+                v_major = e0 / len0
+            elif len1 > 1e-6:
+                major_mm, minor_mm = len1, len0
+                v_major = e1 / len1
+            else:
+                centered = xy - mean_xy
+                cov = (centered.T @ centered) / max(len(xy) - 1, 1)
+                _evals, evecs = np.linalg.eigh(cov)
+                v_major = evecs[:, 1]
+                v_minor = evecs[:, 0]
+                major_mm = float(np.ptp(centered @ v_major) * 1000.0)
+                minor_mm = float(np.ptp(centered @ v_minor) * 1000.0)
             elongation = major_mm / max(minor_mm, 1.0)
             ref_xy = lt_xy[0] if len(lt_xy) else mean_xy
             radial_yaw_deg = float(np.degrees(np.arctan2(ref_xy[1], ref_xy[0])))
             axis_yaw_deg = float(np.degrees(np.arctan2(v_major[1], v_major[0])))
-            # B601 jaws open along local +/-Y, so aligning tool yaw with the
-            # object's major axis places the parallel jaws across the minor width.
-            elongated = bool(elongation >= 1.25 and major_mm >= 12.0)
+
+            # Oblique-camera height-parallax guard: when the camera sits at a
+            # low elevation (< 50 deg), a tall 3D object's top pixels project
+            # `H * cot(elev)` behind its base along the viewing ray, creating
+            # fake elongation along `ray_yaw_deg`. When the full-hull major axis
+            # aligns with the viewing ray on a low oblique camera, extract the
+            # zero-parallax table-contact bottom edge (lowest pixel along image
+            # +Z per cross-camera column) to recover the true ground orientation.
+            cam_pos = np.asarray(T_base_cam, dtype=float)[:3, 3]
+            obj_3d = np.array([float(ref_xy[0]), float(ref_xy[1]), float(target_z)], dtype=float)
+            ray_vec = obj_3d - cam_pos
+            horiz_dist = float(np.hypot(ray_vec[0], ray_vec[1]))
+            cam_elev_deg = float(np.degrees(np.arctan2(-ray_vec[2], max(horiz_dist, 1e-6))))
+            ray_yaw_deg = float(np.degrees(np.arctan2(ray_vec[1], ray_vec[0])))
+            ray_diff_deg = abs(_wrap_yaw_near(axis_yaw_deg, ray_yaw_deg, 180.0) - ray_yaw_deg)
+            parallax_corrected = False
+            if cam_elev_deg < 50.0 and ray_diff_deg < 20.0 and elongation >= 1.15:
+                uv_base = _project_point(obj_3d, K, dist, T_base_cam)
+                uv_up = _project_point(obj_3d + np.array([0.0, 0.0, 0.05]), K, dist, T_base_cam)
+                if uv_base is not None and uv_up is not None:
+                    dz_uv = np.asarray(uv_up, float) - np.asarray(uv_base, float)
+                    dz_norm = float(np.linalg.norm(dz_uv))
+                    if dz_norm > 1.0:
+                        dz_hat = dz_uv / dz_norm
+                        dx_hat = np.array([-dz_hat[1], dz_hat[0]], dtype=float)
+                        pts_uv = np.column_stack([xs_l + x0, ys_l + y0]).astype(np.float64)
+                        h_proj = (pts_uv - uv_base[None, :]) @ dz_hat
+                        c_proj = (pts_uv - uv_base[None, :]) @ dx_hat
+                        bins = np.floor(c_proj / 2.0).astype(int)
+                        contact_uv = []
+                        for bn in np.unique(bins):
+                            idx_b = np.where(bins == bn)[0]
+                            contact_uv.append(pts_uv[idx_b[int(np.argmin(h_proj[idx_b]))]])
+                        if len(contact_uv) >= 6:
+                            c_uv_arr = np.asarray(contact_uv, dtype=np.float64)
+                            c_xy_all = _ray_plane_xy(c_uv_arr, K, dist, T_base_cam, target_z)
+                            if len(c_xy_all) >= 6:
+                                lo_c, hi_c = np.percentile(c_proj, [10, 90])
+                                c_proj_b = (c_uv_arr - uv_base[None, :]) @ dx_hat
+                                mid_sel = (c_proj_b >= lo_c) & (c_proj_b <= hi_c)
+                                c_fit = c_xy_all[mid_sel] if int(np.count_nonzero(mid_sel)) >= 5 else c_xy_all
+                                c_cent = c_fit - c_fit.mean(axis=0)
+                                _u, _s, vt = np.linalg.svd(c_cent, full_matrices=False)
+                                v_contact = vt[0]
+                                span_mm = float(np.ptp(c_xy_all @ v_contact) * 1000.0)
+                                if span_mm >= 12.0:
+                                    axis_yaw_deg = float(np.degrees(np.arctan2(v_contact[1], v_contact[0])))
+                                    major_mm = span_mm
+                                    # Keep minor_mm bounded by un-distorted cross-camera span
+                                    minor_mm = min(minor_mm, span_mm)
+                                    elongation = max(elongation, 1.25)
+                                    parallax_corrected = True
+
+            # B601 jaws open along local +/-Y (yaw_deg + 90 deg in base XY),
+            # so aligning tool yaw with the object's major axis places the
+            # parallel jaw faces along the long side and closes across minor_mm.
+            elongated = bool(elongation >= 1.15 and major_mm >= 12.0)
             grasp_yaw_deg = (
                 _wrap_yaw_near(axis_yaw_deg, radial_yaw_deg, 180.0)
                 if elongated else radial_yaw_deg
@@ -830,17 +914,25 @@ def measure_object(
                 (rebot_ik.GRIPPER["motor7_open"] - rebot_ik.GRIPPER["motor7_closed"])
                 / rebot_ik.GRIPPER["rad_per_mm"]
             )
-            exceeds = bool(minor_mm > max_jaw_mm)
+            exceeds = False if parallax_corrected else bool(minor_mm > max_jaw_mm)
             # Target slightly tighter than measured minor width so compliance grips firmly;
-            # the edge stall guard stops cleanly on contact.
-            suggested_close = round(max(0.0, min(max_jaw_mm, minor_mm - 8.0)), 1)
+            # the edge stall guard stops cleanly on contact. When oblique parallax
+            # occluded the depth dimension, leave minor width & close width unset
+            # rather than returning the un-occluded front-face span.
+            suggested_close = (
+                None if parallax_corrected
+                else round(max(0.0, min(max_jaw_mm, minor_mm - 8.0)), 1)
+            )
             result.update({
                 "major_length_mm": round(major_mm, 1),
-                "minor_width_mm": round(minor_mm, 1),
+                "minor_width_mm": None if parallax_corrected else round(minor_mm, 1),
                 "elongated": elongated,
                 "axis_yaw_deg": round(_wrap_yaw_near(axis_yaw_deg, 0.0, 180.0), 1),
+                "minor_axis_yaw_deg": round(_wrap_yaw_near(axis_yaw_deg + 90.0, 0.0, 180.0), 1),
                 "radial_yaw_deg": round(radial_yaw_deg, 1),
                 "grasp_yaw_deg": round(grasp_yaw_deg, 1),
+                "camera_elevation_deg": round(cam_elev_deg, 1),
+                "parallax_corrected": parallax_corrected,
                 "suggested_close_width_mm": suggested_close,
                 "exceeds_jaw_max": exceeds,
                 "max_jaw_width_mm": round(max_jaw_mm, 1),
