@@ -19,15 +19,25 @@
   const configStore = (typeof window !== "undefined" && window.RebotConfig) || null;
   const videoTools = (typeof window !== "undefined" && window.RebotVideo) || null;
 
-  // `turn` is the correction (see geometry.js's shapeTurn / the host's
-  // /reach.json `stream_turn`): the quarter turns to apply to the delivered
-  // frame to reach the calibration grid. The tap is moved by the same number.
-  function tipTarget(calibration, T, u, v, planeZ, tapHeight, videoWidth, videoHeight, turn) {
+  function normalizeMarkers(markerOrMarkers) {
+    if (!markerOrMarkers) return [];
+    if (Array.isArray(markerOrMarkers)) {
+      return markerOrMarkers.filter((m) => m && Array.isArray(m.at));
+    }
+    return Array.isArray(markerOrMarkers.at) ? [markerOrMarkers] : [];
+  }
+
+  function cameraData(data, cameraKey) {
+    if (!data) return null;
+    if (cameraKey && data.cameras && data.cameras[cameraKey]) {
+      return Object.assign({}, data, data.cameras[cameraKey]);
+    }
+    return data;
+  }
+
+  function prepareCameraAndPixel(calibration, u, v, videoWidth, videoHeight, turn) {
     const width = videoWidth || calibration.image_size[0];
     const heightPx = videoHeight || calibration.image_size[1];
-    const height = Number(tapHeight);
-    if (!Number.isFinite(height)) throw new Error("the tap height is not a number");
-
     const applied = Number.isFinite(Number(turn))
       ? ((Math.round(Number(turn)) % 4) + 4) % 4
       : G.shapeTurn(calibration.image_size, [width, heightPx]);
@@ -53,12 +63,48 @@
       at = [u, v];
       camera = makeCamera(calibration, width, heightPx);
     }
+    return { at: at, camera: camera, applied: applied };
+  }
+
+  // `turn` is the correction (see geometry.js's shapeTurn / the host's
+  // /reach.json `stream_turn`): the quarter turns to apply to the delivered
+  // frame to reach the calibration grid. The tap is moved by the same number.
+  function tipTarget(calibration, T, u, v, planeZ, tapHeight, videoWidth, videoHeight, turn) {
+    const height = Number(tapHeight);
+    if (!Number.isFinite(height)) throw new Error("the tap height is not a number");
+    const prep = prepareCameraAndPixel(calibration, u, v, videoWidth, videoHeight, turn);
 
     // Direct intersection with the raised plane: the tip is the point under the
     // tapped pixel at that height, so its x/y move along the ray as the height
     // changes. This is not the same as lifting the worktop point vertically.
-    const tip = rayPlane(camera, T, at[0], at[1], Number(planeZ) + height).point;
-    return { tip: tip, pixel: [u, v], tap: { u: u, v: v }, turn: applied };
+    const tip = rayPlane(prep.camera, T, prep.at[0], prep.at[1], Number(planeZ) + height).point;
+    return { tip: tip, pixel: [u, v], tap: { u: u, v: v }, turn: prep.applied };
+  }
+
+  function triangulateTips(
+    cal1, T1, u1, v1, w1, h1, turn1,
+    cal2, T2, u2, v2, w2, h2, turn2,
+    planeZ
+  ) {
+    if (typeof G.triangulateRays !== "function") {
+      throw new Error("ray triangulation is not loaded");
+    }
+    const p1 = prepareCameraAndPixel(cal1, u1, v1, w1, h1, turn1);
+    const p2 = prepareCameraAndPixel(cal2, u2, v2, w2, h2, turn2);
+    const res = G.triangulateRays(p1.camera, T1, p1.at[0], p1.at[1],
+      p2.camera, T2, p2.at[0], p2.at[1]);
+    const pz = Number.isFinite(Number(planeZ)) ? Number(planeZ) : 0;
+    return {
+      tip: res.point,
+      height_m: res.point[2] - pz,
+      skew_m: res.skew_m,
+      skew_mm: res.skew_mm,
+      angle_deg: res.angle_deg,
+      depth1_m: res.depth1_m,
+      depth2_m: res.depth2_m,
+      pixel1: [u1, v1],
+      pixel2: [u2, v2],
+    };
   }
 
   function rotateFrame(pixels, width, height, turns) {
@@ -90,44 +136,65 @@
     return { data: src.getContext("2d").getImageData(0, 0, w, h).data, width: w, height: h };
   }
 
-  function solveTag(pixels, width, height, calibration, marker, planeZ, turn) {
+  function solveTagDetailed(pixels, width, height, calibration, markerOrMarkers, planeZ, turn) {
     if (!window.ArucoPose) throw new Error("the browser ArUco detector is not loaded");
+    const markers = normalizeMarkers(markerOrMarkers);
+    if (!markers.length) throw new Error("no base tag is configured");
     let applied = Number.isFinite(Number(turn))
       ? ((Math.round(Number(turn)) % 4) + 4) % 4
       : G.shapeTurn(calibration.image_size, [width, height]);
     if (!(applied >= 0)) applied = 0;
     const frame = applied ? rotateFrame(pixels, width, height, applied)
       : { data: pixels, width: width, height: height };
-    const found = window.ArucoPose.detectFrame(frame.data, frame.width, frame.height);
+    const allowedIds = markers.map((m) => Number(m.id || 0));
+    const found = window.ArucoPose.detectFrame(frame.data, frame.width, frame.height, null, allowedIds);
     if (!found || !found.corners) {
       throw new Error("the base tag is not in the tapped frame");
     }
+    const matched = markers.find((m) => Number(m.id || 0) === found.id) || markers[0];
     const scaled = scaleCalibration(calibration, frame.width, frame.height);
-    const pose = window.ArucoPose.poseFromCorners(found.corners, scaled, marker, planeZ);
+    const pose = window.ArucoPose.poseFromCorners(found.corners, scaled, matched, planeZ);
     if (!pose || !pose.T_base_cam) {
       throw new Error("the base tag pose could not be solved");
     }
-    return pose.T_base_cam;
+    return {
+      T_base_cam: pose.T_base_cam,
+      id: found.id,
+      mode: matched.mode || "vertical",
+      rms: pose.rms,
+    };
+  }
+
+  function solveTag(pixels, width, height, calibration, markerOrMarkers, planeZ, turn) {
+    return solveTagDetailed(pixels, width, height, calibration, markerOrMarkers, planeZ, turn).T_base_cam;
   }
 
   function create(options) {
     const video = options.video;
     const token = options.token || (() => "");
     const mode = options.mode || (() => "handheld");
+    const cameraKey = typeof options.cameraKey === "function"
+      ? options.cameraKey
+      : () => (options.cameraKey || "cam1");
     // The correction this page must apply: /reach.json's `stream_turn.turns`.
     // Left out, the frame shape decides.
     const turn = options.turn || (() => undefined);
+    const livePose = typeof options.livePose === "function" ? options.livePose : null;
     const status = options.onStatus || function () {};
 
     async function locate(tap, tapHeight) {
       if (!configStore) throw new Error("the reach config loader is not loaded");
       const data = await configStore.load(token);
+      const camKey = cameraKey();
+      const cam = cameraData(data, camKey);
+      const calibration = cam.calibration || data.calibration;
       let T = null;
       if (mode() === "fixed") {
-        T = data.T_base_cam;
-        if (!T) throw new Error("fixed camera mode needs a fitted rig");
+        T = cam.T_base_cam;
+        if (!T) throw new Error("fixed camera mode needs a fitted rig (" + camKey + ")");
       } else {
-        if (!data.marker) {
+        const markers = normalizeMarkers(data.markers || cam.markers || data.marker);
+        if (!markers.length) {
           throw new Error("handheld mode needs the base tag; fit a rig or switch camera mode");
         }
         status("locating the base tag in this frame", "");
@@ -135,13 +202,19 @@
         const frame = videoTools.grabImageData(video);
         // Prefer the host-measured turn (its sign is resolved from the tag);
         // fall back to the page's turn() and then the frame shape.
-        const measured = data.stream_turn && Number.isFinite(Number(data.stream_turn.turns))
-          ? ((Math.round(Number(data.stream_turn.turns)) % 4) + 4) % 4
+        const measured = cam.stream_turn && Number.isFinite(Number(cam.stream_turn.turns))
+          ? ((Math.round(Number(cam.stream_turn.turns)) % 4) + 4) % 4
           : turn();
-        T = solveTag(frame.data, frame.width, frame.height,
-          data.calibration, data.marker, data.plane_z, measured);
+        try {
+          T = solveTag(frame.data, frame.width, frame.height,
+            calibration, markers, data.plane_z, measured);
+        } catch (err) {
+          const fallback = livePose ? livePose() : null;
+          if (!fallback) throw err;
+          T = fallback;
+        }
       }
-      return tipTarget(data.calibration, T, tap.u, tap.v, data.plane_z, tapHeight,
+      return tipTarget(calibration, T, tap.u, tap.v, data.plane_z, tapHeight,
         video.videoWidth, video.videoHeight, turn());
     }
 
@@ -154,9 +227,12 @@
       makeCamera: makeCamera,
       rayPlane: rayPlane,
       tipTarget: tipTarget,
+      triangulateTips: triangulateTips,
       solveTag: solveTag,
+      solveTagDetailed: solveTagDetailed,
       rotateFrame: rotateFrame,
       scaleCalibration: scaleCalibration,
+      cameraData: cameraData,
     };
   }
 
@@ -166,7 +242,10 @@
       undistort: undistort,
       rayPlane: rayPlane,
       tipTarget: tipTarget,
+      triangulateTips: triangulateTips,
       scaleCalibration: scaleCalibration,
+      cameraData: cameraData,
+      normalizeMarkers: normalizeMarkers,
     };
   }
 })();

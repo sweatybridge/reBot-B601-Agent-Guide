@@ -29,16 +29,43 @@
 (function () {
   "use strict";
 
-  // 4x4_50, id 0: six modules across, including the one-module black border.
-  // 1 is black. Kept in step with `base_marker.marker_grid()`.
-  const TAG_BITS = [
-    [1, 1, 1, 1, 1, 1],
-    [1, 0, 1, 0, 0, 1],
-    [1, 1, 0, 1, 0, 1],
-    [1, 1, 1, 0, 0, 1],
-    [1, 1, 1, 0, 1, 1],
-    [1, 1, 1, 1, 1, 1],
-  ];
+  // 4x4_50 bitmaps for IDs 0..7: six modules across, including the one-module
+  // black border (1 is black). Extracted from OpenCV `base_marker.marker_grid()`.
+  const TAG_BITS_BY_ID = {
+    0: [
+      [1, 1, 1, 1, 1, 1], [1, 0, 1, 0, 0, 1], [1, 1, 0, 1, 0, 1],
+      [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+    ],
+    1: [
+      [1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1], [1, 0, 0, 0, 0, 1],
+      [1, 0, 1, 1, 0, 1], [1, 0, 1, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+    ],
+    2: [
+      [1, 1, 1, 1, 1, 1], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1],
+      [1, 1, 1, 0, 1, 1], [1, 0, 0, 1, 0, 1], [1, 1, 1, 1, 1, 1],
+    ],
+    3: [
+      [1, 1, 1, 1, 1, 1], [1, 0, 1, 1, 0, 1], [1, 0, 1, 1, 0, 1],
+      [1, 1, 0, 1, 1, 1], [1, 1, 0, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+    ],
+    4: [
+      [1, 1, 1, 1, 1, 1], [1, 1, 0, 1, 0, 1], [1, 1, 0, 1, 1, 1],
+      [1, 0, 1, 1, 0, 1], [1, 0, 0, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+    ],
+    5: [
+      [1, 1, 1, 1, 1, 1], [1, 1, 0, 0, 0, 1], [1, 0, 1, 1, 0, 1],
+      [1, 0, 0, 1, 1, 1], [1, 0, 0, 1, 0, 1], [1, 1, 1, 1, 1, 1],
+    ],
+    6: [
+      [1, 1, 1, 1, 1, 1], [1, 0, 1, 1, 0, 1], [1, 0, 0, 0, 1, 1],
+      [1, 1, 1, 0, 1, 1], [1, 0, 0, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+    ],
+    7: [
+      [1, 1, 1, 1, 1, 1], [1, 0, 0, 1, 1, 1], [1, 1, 0, 1, 1, 1],
+      [1, 0, 0, 0, 0, 1], [1, 1, 1, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+    ],
+  };
+  const TAG_BITS = TAG_BITS_BY_ID[0];
   const MODULES = TAG_BITS.length;
 
   /* --------------------------------------------------------------- vectors */
@@ -371,7 +398,11 @@
     return top * (1 - fy) + bottom * fy;
   }
 
-  function decodeQuad(gray, width, height, quad) {
+  function decodeQuad(gray, width, height, quad, allowedIds) {
+    const ids = (Array.isArray(allowedIds) && allowedIds.length)
+      ? allowedIds.filter((id) => TAG_BITS_BY_ID[id])
+      : [0, 1];
+    let best = null;
     for (let shift = 0; shift < 4; shift += 1) {
       const corners = [quad[shift % 4], quad[(shift + 1) % 4],
         quad[(shift + 2) % 4], quad[(shift + 3) % 4]];
@@ -392,24 +423,32 @@
       }
       if (high - low < 35) continue;
       const threshold = (low + high) / 2;
-      let errors = 0;
       let borderErrors = 0;
       for (let row = 0; row < MODULES; row += 1) {
         for (let column = 0; column < MODULES; column += 1) {
-          const black = values[row * MODULES + column] < threshold ? 1 : 0;
           const border = row === 0 || row === MODULES - 1 || column === 0 || column === MODULES - 1;
-          if (border) {
-            if (!black) borderErrors += 1;
-          } else if (black !== TAG_BITS[row][column]) {
-            errors += 1;
+          if (border && !(values[row * MODULES + column] < threshold)) borderErrors += 1;
+        }
+      }
+      if (borderErrors !== 0) continue;
+      for (const id of ids) {
+        const pattern = TAG_BITS_BY_ID[id];
+        let errors = 0;
+        for (let row = 1; row < MODULES - 1; row += 1) {
+          for (let column = 1; column < MODULES - 1; column += 1) {
+            const black = values[row * MODULES + column] < threshold ? 1 : 0;
+            if (black !== pattern[row][column]) errors += 1;
+          }
+        }
+        if (errors <= 1) {
+          if (!best || errors < best.errors) {
+            best = { id: Number(id), corners: corners, errors: errors, shift: shift, contrast: high - low };
+            if (errors === 0) return best;
           }
         }
       }
-      if (borderErrors === 0 && errors <= 1) {
-        return { corners: corners, errors: errors, shift: shift, contrast: high - low };
-      }
     }
-    return null;
+    return best;
   }
 
   function fitLine(points) {
@@ -536,7 +575,7 @@
     return refined;
   }
 
-  function detectGray(gray, width, height, debug, erodePixels) {
+  function detectGray(gray, width, height, debug, erodePixels, allowedIds) {
     const mask = blackMask(gray, width, height);
     const black = erodePixels ? erode(mask, width, height, erodePixels) : mask;
     const candidates = components(black, width, height);
@@ -569,31 +608,38 @@
         });
       }
       if (!quad) continue;
-      const decoded = decodeQuad(gray, width, height, quad);
+      const decoded = decodeQuad(gray, width, height, quad, allowedIds);
       if (debug && debug.considered.length) {
         debug.considered[debug.considered.length - 1].decoded = Boolean(decoded);
       }
       if (!decoded) continue;
       // No subpixel work at this scale: `create().detect()` refines the edges
       // once at full resolution, where the black/white step is sharp.
-      const score = decoded.contrast + item.area * 0.01;
+      const score = decoded.contrast + item.area * 0.01 - decoded.errors * 30;
       if (!best || score > best.score) {
-        best = { corners: decoded.corners, errors: decoded.errors, area: item.area, score: score };
+        best = {
+          id: decoded.id, corners: decoded.corners, errors: decoded.errors,
+          area: item.area, score: score,
+        };
       }
     }
     // The tag's black border can touch the black base at the paper edge; a
     // one-pixel erosion cuts that bridge. Try the clean image first because
     // eroding a well-separated tag only shrinks its hull.
     if (!best && !erodePixels) {
-      const retry = detectGray(gray, width, height, debug, 1);
+      const retry = detectGray(gray, width, height, debug, 1, allowedIds);
       if (retry) return retry;
     }
     return best;
   }
 
-  function detectFrame(pixels, width, height, debug) {
+  function detectFrame(pixels, width, height, debug, allowedIds) {
+    if (Array.isArray(debug) && allowedIds === undefined) {
+      allowedIds = debug;
+      debug = null;
+    }
     const gray = grayscale(pixels, width, height);
-    return detectGray(gray, width, height, debug, 0);
+    return detectGray(gray, width, height, debug, 0, allowedIds);
   }
 
   /* ------------------------------------------------------------------ pose */
@@ -764,13 +810,23 @@
 
   function baseFromMarker(marker) {
     const yaw = (marker.yaw_deg || 0) * Math.PI / 180;
-    const normal = [Math.cos(yaw), Math.sin(yaw), 0];
-    const up = [0, 0, 1];
-    // right = up x normal, the same convention as base_marker.base_from_marker.
-    const right = cross(up, normal);
-    const rotation = [[right[0], up[0], normal[0]],
-      [right[1], up[1], normal[1]],
-      [right[2], up[2], normal[2]]];
+    const mode = String(marker.mode || "vertical").toLowerCase();
+    let rotation;
+    if (mode === "flat") {
+      // Face-up tag lying on the plate/table: +z out of printed face = base +z.
+      const c = Math.cos(yaw);
+      const s = Math.sin(yaw);
+      rotation = [[c, -s, 0], [s, c, 0], [0, 0, 1]];
+    } else {
+      // Vertical tag on side of base column: normal horizontal at heading `yaw`, +y = base +z.
+      const normal = [Math.cos(yaw), Math.sin(yaw), 0];
+      const up = [0, 0, 1];
+      // right = up x normal, the same convention as base_marker.base_from_marker.
+      const right = cross(up, normal);
+      rotation = [[right[0], up[0], normal[0]],
+        [right[1], up[1], normal[1]],
+        [right[2], up[2], normal[2]]];
+    }
     return { rotation: rotation, translation: marker.at.slice() };
   }
 
@@ -808,33 +864,40 @@
     [base.rotation[1][0], base.rotation[1][1], base.rotation[1][2], base.translation[1]],
     [base.rotation[2][0], base.rotation[2][1], base.rotation[2][2], base.translation[2]],
     [0, 0, 0, 1]];
-    for (const distance of [0.5, 0.8, 1.2, 1.6]) {
-      for (const height of [0.2, 0.45, 0.75]) {
-        const position = [
-          marker.at[0] + normal[0] * distance,
-          marker.at[1] + normal[1] * distance,
-          marker.at[2] + height,
-        ];
-        const forward = unit(sub(marker.at, position));
-        const right = unit(cross(forward, [0, 0, 1]));
-        const down = cross(forward, right);
-        const R_base_cam = [[right[0], down[0], forward[0]],
-          [right[1], down[1], forward[1]],
-          [right[2], down[2], forward[2]]];
-        const T_base_cam = [[R_base_cam[0][0], R_base_cam[0][1], R_base_cam[0][2], position[0]],
-          [R_base_cam[1][0], R_base_cam[1][1], R_base_cam[1][2], position[1]],
-          [R_base_cam[2][0], R_base_cam[2][1], R_base_cam[2][2], position[2]],
-          [0, 0, 0, 1]];
-        // T_cam_marker = inverse(T_base_cam) * T_base_marker
-        const T_inverse = invert4(T_base_cam);
-        const T_cam_marker = multiply4(T_inverse, T_base_marker);
-        candidates.push({
-          rotation: [[T_cam_marker[0][0], T_cam_marker[0][1], T_cam_marker[0][2]],
-            [T_cam_marker[1][0], T_cam_marker[1][1], T_cam_marker[1][2]],
-            [T_cam_marker[2][0], T_cam_marker[2][1], T_cam_marker[2][2]]],
-          translation: [T_cam_marker[0][3], T_cam_marker[1][3], T_cam_marker[2][3]],
-          lookAt: true,
-        });
+    const isFlat = String(marker.mode || "vertical").toLowerCase() === "flat";
+    const lookDirs = isFlat
+      ? [[1, 0], [-1, 0], [0, 1], [0, -1]]
+      : [[normal[0], normal[1]]];
+    for (const dir of lookDirs) {
+      for (const distance of (isFlat ? [0.45, 0.85, 1.3] : [0.5, 0.8, 1.2, 1.6])) {
+        for (const height of [0.2, 0.45, 0.75]) {
+          const position = [
+            marker.at[0] + dir[0] * distance,
+            marker.at[1] + dir[1] * distance,
+            marker.at[2] + height,
+          ];
+          const forward = unit(sub(marker.at, position));
+          const right = unit(cross(forward, [0, 0, 1]));
+          if (norm(right) < 1e-6) continue;
+          const down = cross(forward, right);
+          const R_base_cam = [[right[0], down[0], forward[0]],
+            [right[1], down[1], forward[1]],
+            [right[2], down[2], forward[2]]];
+          const T_base_cam = [[R_base_cam[0][0], R_base_cam[0][1], R_base_cam[0][2], position[0]],
+            [R_base_cam[1][0], R_base_cam[1][1], R_base_cam[1][2], position[1]],
+            [R_base_cam[2][0], R_base_cam[2][1], R_base_cam[2][2], position[2]],
+            [0, 0, 0, 1]];
+          // T_cam_marker = inverse(T_base_cam) * T_base_marker
+          const T_inverse = invert4(T_base_cam);
+          const T_cam_marker = multiply4(T_inverse, T_base_marker);
+          candidates.push({
+            rotation: [[T_cam_marker[0][0], T_cam_marker[0][1], T_cam_marker[0][2]],
+              [T_cam_marker[1][0], T_cam_marker[1][1], T_cam_marker[1][2]],
+              [T_cam_marker[2][0], T_cam_marker[2][1], T_cam_marker[2][2]]],
+            translation: [T_cam_marker[0][3], T_cam_marker[1][3], T_cam_marker[2][3]],
+            lookAt: true,
+          });
+        }
       }
     }
 
@@ -940,10 +1003,21 @@
     return out;
   }
 
+  function normalizeMarkerList(marker, markers) {
+    const raw = (Array.isArray(markers) && markers.length)
+      ? markers : (marker ? [marker] : []);
+    return raw.filter((m) => m && Array.isArray(m.at) && m.at.length === 3
+      && TAG_BITS_BY_ID[m.id == null ? 0 : Number(m.id)]);
+  }
+
   /* ------------------------------------------------------------------- API */
   function create(options) {
     const video = options.video;
-    const marker = options.marker;
+    const markerList = normalizeMarkerList(options.marker, options.markers);
+    const byId = new Map();
+    markerList.forEach((m) => byId.set(m.id == null ? 0 : Number(m.id), m));
+    const allowedIds = Array.from(byId.keys());
+    const marker = markerList[0] || options.marker || null;
     const calibration = options.calibration;
     const maxDimension = options.maxDimension || 1440;
     const canvas = document.createElement("canvas");
@@ -970,13 +1044,15 @@
     }
 
     function detect() {
-      if (!marker || marker.id != null && marker.id !== 0) return null;
+      if (!allowedIds.length) return null;
       if (!resize()) return null;
       const started = performance.now();
       context.drawImage(video, 0, 0, width, height);
       const frame = context.getImageData(0, 0, width, height);
-      const found = detectFrame(frame.data, width, height);
+      const found = detectFrame(frame.data, width, height, null, allowedIds);
       if (!found) return null;
+      const matchedMarker = byId.get(found.id) || marker;
+      if (!matchedMarker) return null;
       const sx = video.videoWidth / width;
       const sy = video.videoHeight / height;
       let corners = found.corners.map((point) => [point[0] * sx, point[1] * sy]);
@@ -1025,16 +1101,17 @@
       const scaleY = source[1] / video.videoHeight;
       if (Math.abs(scaleX - scaleY) / Math.max(scaleX, scaleY) > 0.01) return null;
       const poseCorners = corners.map((point) => [point[0] * scaleX, point[1] * scaleY]);
-      const pose = poseFromCorners(poseCorners, calibration, marker, options.planeZ);
+      const pose = poseFromCorners(poseCorners, calibration, matchedMarker, options.planeZ);
       if (!pose) return null;
       return {
-        ok: true, T_base_cam: pose.T_base_cam, corners: corners,
+        ok: true, id: found.id, mode: matchedMarker.mode || "vertical",
+        T_base_cam: pose.T_base_cam, corners: corners,
         rms_px: pose.rms, ms: performance.now() - started,
         detection_size: [width, height],
       };
     }
 
-    return { detect: detect, marker: marker };
+    return { detect: detect, marker: marker, markers: markerList };
   }
 
   if (typeof window !== "undefined") {
@@ -1042,10 +1119,12 @@
       create: create,
       detectFrame: detectFrame,
       poseFromCorners: poseFromCorners,
+      baseFromMarker: baseFromMarker,
       refineQuad: refineQuad,
       decodeQuad: decodeQuad,
       grayscale: grayscale,
       TAG_BITS: TAG_BITS,
+      TAG_BITS_BY_ID: TAG_BITS_BY_ID,
     };
   }
   if (typeof module !== "undefined" && module.exports) {
@@ -1053,6 +1132,7 @@
       create: create,
       detectFrame: detectFrame,
       poseFromCorners: poseFromCorners,
+      baseFromMarker: baseFromMarker,
       poseFromHomography: poseFromHomography,
       refinePose: refinePose,
       refineQuad: refineQuad,
@@ -1063,6 +1143,7 @@
       rodrigues: rodrigues,
       rotationToVector: rotationToVector,
       TAG_BITS: TAG_BITS,
+      TAG_BITS_BY_ID: TAG_BITS_BY_ID,
     };
   }
 })();

@@ -30,15 +30,45 @@
   .height-badge.adjusting { background: #f0b429; transform: scale(1.06); }
   #state { color: #9aa4b2; margin-left: auto; font-variant-numeric: tabular-nums;
     font-size: 13px; white-space: nowrap; }
-  main { flex: 1 1 auto; min-height: 0; background: #000; position: relative;
-    touch-action: none; user-select: none; -webkit-user-select: none; }
-  main.adjusting { cursor: ns-resize; }
+  #stages { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 1fr;
+    gap: 2px; background: #1d232b; }
+  #stages.dual { grid-template-columns: 1fr 1fr; }
+  #stages.with-fused { grid-template-rows: 1fr 1fr; }
+  #stages:not(.dual) #stage2 { display: none; }
+  #stages:not(.with-fused) #fusedStage { display: none; }
+  #fusedStage { grid-column: 1 / -1; position: relative; min-width: 0; min-height: 0;
+    background: #0b0e13; overflow: hidden; touch-action: none; user-select: none; }
+  #fusedCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  #fusedCanvas:active { cursor: grabbing; }
+  .fused-bar {
+    position: absolute; top: 8px; left: 8px; z-index: 9;
+    display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  }
+  .fused-pill {
+    font: inherit; font-size: 11px; font-weight: 600; color: #cfd8e3;
+    background: rgba(16, 20, 26, 0.86); border: 1px solid #2b333e; border-radius: 999px;
+    padding: 3px 9px; cursor: pointer;
+  }
+  .fused-pill.on { border-color: #4ea1ff; color: #4ea1ff; }
+  .cam-stage { min-width: 0; min-height: 0; background: #000; position: relative;
+    overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .cam-stage.adjusting { cursor: ns-resize; }
+  .cam-badge {
+    position: absolute; top: 8px; right: 8px; z-index: 8; pointer-events: none;
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    background: rgba(16, 20, 26, 0.82); border: 1px solid #2b333e; color: #cfd8e3;
+    font-variant-numeric: tabular-nums;
+  }
+  .cam-badge .cam-dot { width: 7px; height: 7px; border-radius: 50%; background: #626d7d; }
+  .cam-badge .cam-dot.ok { background: #45c98a; }
+  .cam-badge .cam-dot.wait { background: #f0b429; }
   video { width: 100%; height: 100%; object-fit: contain; display: block; }
-  #reachCanvas { position: absolute; inset: 0; width: 100%; height: 100%; display: none;
+  .reach-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: none;
     pointer-events: none; z-index: 5; }
-  #reachCanvas.on { display: block; }
-  #markers { position: absolute; inset: 0; pointer-events: none; z-index: 6; }
-  #markers.disabled { opacity: .5; }
+  .reach-canvas.on { display: block; }
+  .markers-layer { position: absolute; inset: 0; pointer-events: none; z-index: 6; }
+  .markers-layer.disabled { opacity: .5; }
   .seq-pin {
     position: absolute; width: 30px; height: 30px; margin: -15px 0 0 -15px;
     border: 2px solid #45c98a; border-radius: 50%;
@@ -53,11 +83,15 @@
   .seq-pin.adjusted { outline: 2px solid #56d4ff; outline-offset: 2px; }
   .seq-pin.via { border-color: #4ea1ff; color: #4ea1ff; border-style: dashed;
     width: 26px; height: 26px; margin: -13px 0 0 -13px; font-size: 11px; }
-  #hint { position: absolute; inset: 0; display: flex; align-items: center;
-    justify-content: center; color: #9aa4b2; text-align: center; padding: 24px;
-    pointer-events: none; }
-  #hint > span { max-width: 620px; }
-  #hint[hidden] { display: none; }
+  .stage-hint { position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; color: #9aa4b2; text-align: center; padding: 20px;
+    pointer-events: none; font-size: 13.5px; }
+  .stage-hint > span { max-width: 520px; }
+  .stage-hint[hidden] { display: none; }
+  @media (max-width: 1180px) {
+    #stages.dual { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+    #stages.dual.with-fused { grid-template-rows: 1fr 1fr 1.15fr; }
+  }
   #tapStatus { min-height: 18px; padding: 0 14px; color: #9aa4b2; font-size: 12.5px; }
   footer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid #262c34;
     background: #14181d; flex-wrap: wrap; }
@@ -152,6 +186,14 @@
   <span class="chips">
     <span class="height-badge" id="heightBadge"
           title="Drag up or down in the preview to set the arm height">4 cm</span>
+    <button class="chip on" id="viewMode" type="button"
+            title="Show both Cam 1 and Cam 2 side-by-side, or Cam 1 only">View: Dual</button>
+    <button class="chip on" id="fusedMode" type="button"
+            title="Cycle fused workbench view: Top-down BEV -> 3D Orbit -> Off">Fused: 3D</button>
+    <button class="chip on" id="cam1Mode" type="button"
+            title="Toggle Cam 1 between fixed rig and live handheld base-tag tracking">Cam 1: fixed</button>
+    <button class="chip" id="cam2Mode" type="button"
+            title="Toggle Cam 2 between fixed rig and live handheld base-tag tracking">Cam 2: handheld</button>
     <button class="chip" id="reach" type="button">Reach: off</button>
     <button class="chip" id="gripperMode" type="button">Gripper: horizontal</button>
     <button class="chip on" id="gripWidth" type="button"
@@ -163,19 +205,37 @@
   <span id="state">idle</span>
 </header>
   <div id="viewer">
-    <main id="stage">
-      <video id="video" autoplay muted playsinline></video>
-      <canvas id="reachCanvas" aria-hidden="true"></canvas>
-      <div id="markers" aria-hidden="true"></div>
-      <div id="hint"><span>Start the camera and "Live preview" on the phone, then connect.
-        This page plans through the fitted rig: tap the image to plan one point, or switch to
-        <b>Tap: markers</b> to collect several and run them in one pass. Drag up or down to
-        set the arm's height, or ask the agent in the chat.</span></div>
-    </main>
+    <div id="stages" class="dual with-fused">
+      <main id="stage" class="cam-stage">
+        <video id="video" autoplay muted playsinline></video>
+        <canvas id="reachCanvas" class="reach-canvas" aria-hidden="true"></canvas>
+        <div id="markers" class="markers-layer" aria-hidden="true"></div>
+        <div class="cam-badge" id="cam1Badge"><span class="cam-dot" id="cam1Dot"></span><span id="cam1Label">Cam 1 · fixed</span></div>
+        <div id="hint" class="stage-hint"><span><b>Cam 1</b> — Start the camera and "Live preview" on phone 1 (Stream: Cam 1), then press <b>Connect</b>. Supports fixed rig or live handheld base-tag tracking.</span></div>
+      </main>
+      <section id="stage2" class="cam-stage" aria-label="Camera 2 preview">
+        <video id="video2" autoplay muted playsinline></video>
+        <canvas id="reachCanvas2" class="reach-canvas" aria-hidden="true"></canvas>
+        <div id="markers2" class="markers-layer" aria-hidden="true"></div>
+        <div class="cam-badge" id="cam2Badge"><span class="cam-dot" id="cam2Dot"></span><span id="cam2Label">Cam 2 · handheld</span></div>
+        <div id="hint2" class="stage-hint"><span><b>Cam 2</b> — Open the capture page on phone 2 with <code>?cam=cam2</code> (or tap <b>Stream: Cam 2</b>) and enable "Live preview". Works as a second fixed camera (<b>Fit Cam 2 rig</b>) or handheld tag camera.</span></div>
+      </section>
+      <section id="fusedStage" aria-label="Fused top-down and 3D workbench view">
+        <canvas id="fusedCanvas"></canvas>
+        <div class="fused-bar">
+          <button class="fused-pill" id="fusedTopBtn" type="button">Top-down</button>
+          <button class="fused-pill on" id="fused3dBtn" type="button">3D Orbit</button>
+          <button class="fused-pill on" id="fusedSrcBtn" type="button" title="Toggle fused source: Fused (Cam 1+2) -> Cam 1 -> Cam 2">Source: Fused</button>
+          <button class="fused-pill" id="fusedResetBtn" type="button">Reset view</button>
+        </div>
+      </section>
+    </div>
     <div id="tapStatus" aria-live="polite"></div>
   </div>
 <footer>
   <button class="primary" id="connect" type="button">Connect</button>
+  <button id="connect2" type="button" title="Connect or reconnect Cam 2 (/whep2) independently">Cam 2</button>
+  <button id="fitCam2" type="button" title="Fit Cam 2 fixed rig from the base tag visible in Cam 2">Fit Cam 2 rig</button>
   <button id="disconnect" type="button" disabled>Disconnect</button>
   <button id="move" type="button" hidden>Move arm</button>
   <button id="undo" type="button" hidden>Undo</button>
@@ -198,6 +258,7 @@
 <script src="/stream.js"></script>
 <script src="/video.js"></script>
 <script src="/viewer.js"></script>
+<script src="/aruco.js"></script>
 <script src="/geometry.js"></script>
 <script src="/arm-model.js"></script>
 <script src="/reach-config.js"></script>
@@ -205,19 +266,35 @@
 <script src="/locate.js"></script>
 <script src="/height.js"></script>
 <script src="/markers.js"></script>
+<script src="/fused-view.js"></script>
 <script>
 "use strict";
 const $ = (selector) => document.querySelector(selector);
+const stagesBox = $("#stages");
 const video = $("#video");
+const video2 = $("#video2");
 const stage = $("#stage");
+const stage2 = $("#stage2");
 const hint = $("#hint");
+const hint2 = $("#hint2");
 const dot = $("#dot");
 const stateText = $("#state");
 const tapStatus = $("#tapStatus");
 const connectButton = $("#connect");
+const connect2Button = $("#connect2");
+const fitCam2Button = $("#fitCam2");
 const disconnectButton = $("#disconnect");
 const moveButton = $("#move");
 const undoButton = $("#undo");
+const viewModeButton = $("#viewMode");
+const fusedModeButton = $("#fusedMode");
+const fusedCanvas = $("#fusedCanvas");
+const fusedTopBtn = $("#fusedTopBtn");
+const fused3dBtn = $("#fused3dBtn");
+const fusedSrcBtn = $("#fusedSrcBtn");
+const fusedResetBtn = $("#fusedResetBtn");
+const cam1ModeButton = $("#cam1Mode");
+const cam2ModeButton = $("#cam2Mode");
 const reachButton = $("#reach");
 const gripperModeButton = $("#gripperMode");
 const gripWidthButton = $("#gripWidth");
@@ -225,7 +302,13 @@ const tapModeButton = $("#tapMode");
 const viaModeButton = $("#viaMode");
 const clearButton = $("#clear");
 const reachCanvas = $("#reachCanvas");
+const reachCanvas2 = $("#reachCanvas2");
 const markersContainer = $("#markers");
+const markersContainer2 = $("#markers2");
+const cam1Dot = $("#cam1Dot");
+const cam1Label = $("#cam1Label");
+const cam2Dot = $("#cam2Dot");
+const cam2Label = $("#cam2Label");
 const heightBadge = $("#heightBadge");
 const chatLog = $("#chatLog");
 const chatText = $("#chatText");
@@ -236,11 +319,19 @@ const chatModel = $("#chatModel");
 // disabled message and back, so a host restarted with --no-whip (or without it)
 // does not leave stale advice on screen.
 const HINT_START_HTML = hint.innerHTML;
+const HINT2_START_HTML = hint2.innerHTML;
 const HINT_DISABLED = "live preview is disabled on the host (--no-whip)";
 
 const state = {
   token: "",
   health: null,
+  dualView: true,           // show both Cam 1 and Cam 2 side-by-side by default
+  fusedMode: "3d",          // "3d" | "topdown" | "off"
+  armPoseQ: null,           // latest [q1..q6] from /pose for live 3D arm rendering
+  cam1Mode: "fixed",        // "fixed" | "handheld"
+  cam2Mode: "handheld",     // "fixed" | "handheld"
+  cam1ModeInit: false,
+  cam2ModeInit: false,
   tapMode: "plan",          // "plan": one tap plans one point; "markers": taps queue up
   topDown: false,           // false: horizontal + front entry; true: top-down (x+) + vertical descend
   snugGrip: true,           // true: close_width_mm=20 (plush/small); false: wide default (grasp_q=2.0)
@@ -261,6 +352,8 @@ function gripperPlanOptions() {
 }
 let pc = null;
 let sessionUrl = null;
+let pc2 = null;
+let sessionUrl2 = null;
 
 /* ------------------------------------------------------------------ utils */
 
@@ -312,6 +405,17 @@ async function healthLoop() {
     if (!response.ok) throw new Error("health " + response.status);
     const data = await response.json();
     state.health = data;
+    const cams = data.cameras || {};
+    if (!state.cam1ModeInit) {
+      state.cam1ModeInit = true;
+      const m1 = (cams.cam1 && cams.cam1.mode) || data.mode || (data.rig ? "fixed" : "handheld");
+      setCamMode("cam1", m1, false);
+    }
+    if (!state.cam2ModeInit) {
+      state.cam2ModeInit = true;
+      const m2 = (cams.cam2 && cams.cam2.mode) || (data.rig2 ? "fixed" : "handheld");
+      setCamMode("cam2", m2, false);
+    }
     const agent = data.agent || {};
     CHAT.contextTokens = Number(agent.context_tokens) || 0;
     CHAT.maxTokens = Number(agent.max_tokens) || 0;
@@ -326,26 +430,87 @@ async function healthLoop() {
       : Number(data.hover_m ?? 0.04);
     heightControl.setRange(Math.max(0, minZ - planeZ), window.HeightControl.MAX);
     heightControl.adoptHeight(defaultH);
+    if (heightControl2) {
+      heightControl2.setRange(Math.max(0, minZ - planeZ), window.HeightControl.MAX);
+      heightControl2.adoptHeight(defaultH);
+    }
   } catch (error) {
     state.health = null;
   }
   renderHost();
+  renderCamBadges();
   renderAgent();
   setTimeout(healthLoop, 5000);
 }
 
+function renderCamBadges() {
+  function fmt(camKey, videoEl, overlay, mode, dotEl, labelEl) {
+    const info = overlay && overlay.getPoseInfo ? overlay.getPoseInfo() : null;
+    const hasVideo = Boolean(videoEl && videoEl.videoWidth && videoEl.videoHeight);
+    const name = camKey === "cam2" ? "Cam 2" : "Cam 1";
+    let note = mode;
+    let dotCls = "";
+    if (mode === "fixed") {
+      const rigReady = camKey === "cam2"
+        ? Boolean((state.health && state.health.rig2) || (info && info.fixedAvailable))
+        : Boolean((state.health && state.health.rig) || (info && info.fixedAvailable));
+      note = rigReady ? "fixed rig" : "fixed (no rig)";
+      dotCls = hasVideo ? (rigReady ? "ok" : "wait") : "";
+    } else {
+      if (info && info.live) {
+        note = "handheld · tag #" + (info.tagId ?? 0) + (info.tagMode ? " " + info.tagMode : "");
+        dotCls = "ok";
+      } else {
+        note = hasVideo ? "handheld · searching tag" : "handheld";
+        dotCls = hasVideo ? "wait" : "";
+      }
+    }
+    const res = hasVideo ? (" · " + videoEl.videoWidth + "×" + videoEl.videoHeight) : "";
+    if (dotEl) dotEl.className = "cam-dot" + (dotCls ? " " + dotCls : "");
+    if (labelEl) labelEl.textContent = name + " · " + note + res;
+  }
+  fmt("cam1", video, reachOverlay, state.cam1Mode, cam1Dot, cam1Label);
+  fmt("cam2", video2, reachOverlay2, state.cam2Mode, cam2Dot, cam2Label);
+}
+
+function setCamMode(camKey, mode, announce) {
+  const norm = mode === "handheld" ? "handheld" : "fixed";
+  if (camKey === "cam2") {
+    state.cam2Mode = norm;
+    cam2ModeButton.textContent = "Cam 2: " + norm;
+    cam2ModeButton.classList.toggle("on", norm === "fixed");
+    if (reachOverlay2) reachOverlay2.refresh();
+  } else {
+    state.cam1Mode = norm;
+    cam1ModeButton.textContent = "Cam 1: " + norm;
+    cam1ModeButton.classList.toggle("on", norm === "fixed");
+    if (window.TapPlanner) TapPlanner.setMode(norm);
+    if (reachOverlay) reachOverlay.refresh();
+  }
+  renderCamBadges();
+  if (announce) {
+    status((camKey === "cam2" ? "Cam 2" : "Cam 1") + " switched to " + norm
+      + (norm === "handheld" ? " (live base-tag tracking)" : " (fitted rig)"), "warn");
+  }
+}
+
 function renderHost() {
   // While a media session exists, its own state owns the header and the button.
-  if (pc) return;
+  if (pc || pc2) {
+    disconnectButton.disabled = false;
+    return;
+  }
   const health = state.health;
   if (!health) {
     setState("host unreachable", "");
     connectButton.disabled = true;
+    connect2Button.disabled = true;
     return;
   }
   if (!health.whep) {
     setState("live preview disabled on the host", "wait");
     connectButton.disabled = true;
+    connect2Button.disabled = true;
     hint.hidden = false;
     hint.textContent = HINT_DISABLED;
     return;
@@ -354,17 +519,18 @@ function renderHost() {
     hint.hidden = false;
     hint.innerHTML = HINT_START_HTML;
   }
-  // This page only plans in fixed camera mode, so a host without a rig has
-  // nothing to plan with yet. It is the rig that matters, not the default mode:
-  // a host whose default is the phone's tag still has one fitted. The video is
-  // still worth connecting to: the Rig panel and the framing check do not need it.
-  if (!health.rig) {
-    setState("no fixed rig: fit one with Rig", "wait");
-    connectButton.disabled = false;
+  connectButton.disabled = false;
+  connect2Button.disabled = false;
+  const tagCount = Number(health.markers_count || (health.tag ? 1 : 0));
+  if (!health.rig && !health.rig2 && !tagCount) {
+    setState("no rig or tag configured", "wait");
     return;
   }
-  setState("host ok" + (health.latest ? " / " + String(health.latest).slice(-6) : ""), "ok");
-  connectButton.disabled = false;
+  const rigBits = [];
+  if (health.rig) rigBits.push("cam1 rig");
+  if (health.rig2) rigBits.push("cam2 rig");
+  if (tagCount) rigBits.push(tagCount + " tag" + (tagCount === 1 ? "" : "s"));
+  setState("host ok" + (rigBits.length ? " · " + rigBits.join(" · ") : ""), "ok");
 }
 
 /* ----------------------------------------------------------------- wires */
@@ -372,22 +538,35 @@ function renderHost() {
 const reachOverlay = window.ReachOverlay.create({
   video: video,
   canvas: reachCanvas,
+  cameraKey: "cam1",
+  mode: () => state.cam1Mode,
+  trackWhenHidden: true,
   token: () => state.token,
   toolAxis: () => currentToolAxis(),
   onStatus: status,
-  // Fixed rigs only: the band comes from `T_base_cam` in /reach.json, and there
-  // is no detector here to invent a pose when one is missing.
-  poseHint: "no fixed rig fitted: press Rig, or run calibrate_extrinsics.py --auto",
-  // The stream can be a quarter turn from the calibration; the phone published
-  // its screen angle, and every pixel the band draws has to be mapped into it.
-  turn: () => streamTurn(),
+  onPose: () => renderCamBadges(),
+  poseHint: "Cam 1 has no pose yet: fit a fixed rig (Rig) or switch Cam 1 to handheld with a base tag",
+  turn: () => streamTurnFor("cam1"),
 });
 
-// The workstation has no camera pose of its own, so every tap goes through the
-// fitted rig. Saying so explicitly (rather than letting the host fall back) makes
-// a host without one refuse with "fixed mode needs a rig" instead of quietly
-// asking for a base tag that this page cannot locate.
-TapPlanner.setMode("fixed");
+const reachOverlay2 = window.ReachOverlay.create({
+  video: video2,
+  canvas: reachCanvas2,
+  cameraKey: "cam2",
+  mode: () => state.cam2Mode,
+  trackWhenHidden: true,
+  token: () => state.token,
+  toolAxis: () => currentToolAxis(),
+  onStatus: status,
+  onPose: () => {
+    renderCamBadges();
+    renderMarkersOnCam2();
+  },
+  poseHint: "Cam 2 has no pose yet: click Fit Cam 2 rig or keep a base tag visible in handheld mode",
+  turn: () => streamTurnFor("cam2"),
+});
+
+TapPlanner.setMode(state.cam1Mode);
 
 const planner = TapPlanner.create({
   video: video,
@@ -396,16 +575,62 @@ const planner = TapPlanner.create({
   source: "live",
   height: () => heightControl.height,
   planOptions: () => gripperPlanOptions(),
-  // The stream's quarter turn, so the captured frame describes itself to the host.
-  turn: () => streamTurn(),
+  turn: () => streamTurnFor("cam1"),
   onStatus: status,
 });
-// One owner for the stage: the height control tells a tap from a drag and routes
-// the tap, so the planner must not also listen for pointerdown.
 planner.disable();
 
+let lastRenderedMarkers = [];
+let lastMarkersDisabled = false;
+let lastMarkersCalibrating = false;
+
+function renderMarkersOnCam2(entries, disabled, calibrating) {
+  if (Array.isArray(entries)) {
+    lastRenderedMarkers = entries;
+    lastMarkersDisabled = Boolean(disabled);
+    lastMarkersCalibrating = Boolean(calibrating);
+  }
+  if (!markersContainer2) return;
+  markersContainer2.innerHTML = "";
+  markersContainer2.hidden = lastMarkersCalibrating;
+  markersContainer2.classList.toggle("disabled", lastMarkersDisabled);
+  if (!video2.videoWidth || !video2.videoHeight || !lastRenderedMarkers.length) return;
+  lastRenderedMarkers.forEach((marker, index) => {
+    const tip = marker && marker.target && marker.target.tip;
+    if (!Array.isArray(tip) || tip.length < 3) return;
+    const pixel = reachOverlay2.projectPoint(tip);
+    if (!pixel || !Number.isFinite(pixel[0]) || !Number.isFinite(pixel[1])) return;
+    const pt = RebotVideo.screenPoint(video2, stage2, pixel[0], pixel[1]);
+    if (!pt) return;
+    const pin = document.createElement("div");
+    const act = (marker.target && marker.target.action)
+      || ((index + 1) % 2 === 1 ? "grasp" : "release");
+    const pinTone = (act === "grasp" || act === "press") ? "half"
+      : (act === "release" ? "open" : "via");
+    pin.className = "seq-pin " + pinTone
+      + (marker.radius > 0.75 ? " far" : "")
+      + (marker.adjusted ? " adjusted" : "");
+    pin.style.left = pt.x + "px";
+    pin.style.top = pt.y + "px";
+    pin.textContent = String(index + 1);
+    markersContainer2.appendChild(pin);
+    (marker.vias || []).forEach((via, viaIndex) => {
+      const viaPx = reachOverlay2.projectPoint(via.tip);
+      if (!viaPx || !Number.isFinite(viaPx[0]) || !Number.isFinite(viaPx[1])) return;
+      const viaPt = RebotVideo.screenPoint(video2, stage2, viaPx[0], viaPx[1]);
+      if (!viaPt) return;
+      const viaPin = document.createElement("div");
+      viaPin.className = "seq-pin via";
+      viaPin.style.left = viaPt.x + "px";
+      viaPin.style.top = viaPt.y + "px";
+      viaPin.textContent = (index + 1) + String.fromCharCode(97 + viaIndex);
+      markersContainer2.appendChild(viaPin);
+    });
+  });
+}
+
 // A tap adds a marker (or plans one point), a drag sets the arm's height above
-// the tapped place. The badge and the reach band follow it.
+// the tapped place. The badge and both reach bands follow it.
 const heightControl = window.HeightControl.create({
   stage: stage,
   badge: heightBadge,
@@ -423,13 +648,48 @@ const heightControl = window.HeightControl.create({
     }
     const tapped = RebotVideo.videoPoint(video, x, y);
     if (!tapped) return;
-    planner.mark(tapped);
-    planner.plan(tapped);
+    if (state.cam1Mode === "fixed") {
+      planner.mark(tapped);
+      planner.plan(tapped);
+    } else {
+      planFromTap("cam1", tapped);
+    }
   },
-  onChange: (height) => reachOverlay.setHeight(height),
+  onChange: (height) => {
+    reachOverlay.setHeight(height);
+    reachOverlay2.setHeight(height);
+  },
+  onStatus: status,
+});
+
+const heightControl2 = window.HeightControl.create({
+  stage: stage2,
+  badge: heightBadge,
+  initial: 0.04,
+  onTap: async (x, y) => {
+    const tapped = RebotVideo.videoPoint(video2, x, y);
+    if (!tapped) return;
+    if (state.tapMode === "markers") {
+      try {
+        const res = await locateInCamera("cam2", tapped, heightControl.height);
+        if (markersOverlay.viaMode) markersOverlay.addViaTip(res.tip);
+        else markersOverlay.addTip(res.tip, { camera: "cam2" });
+      } catch (err) {
+        status("Cam 2 marker not added: " + err.message, "bad");
+      }
+      return;
+    }
+    await planFromTap("cam2", tapped);
+  },
+  onChange: (height) => {
+    heightControl.setHeight(height);
+    reachOverlay.setHeight(height);
+    reachOverlay2.setHeight(height);
+  },
   onStatus: status,
 });
 reachOverlay.setHeight(heightControl.height);
+reachOverlay2.setHeight(heightControl.height);
 
 const markersOverlay = window.MarkerSequence.create({
   video: video,
@@ -437,49 +697,134 @@ const markersOverlay = window.MarkerSequence.create({
   pins: markersContainer,
   onStatus: status,
   onChange: () => renderAction(),
+  onRender: (entries, disabled, calibrating) => renderMarkersOnCam2(entries, disabled, calibrating),
   project: (point) => reachOverlay.projectPoint(point),
   height: () => heightControl.height,
-  locate: (tap, height) => locateHere(tap, height),
+  locate: (tap, height) => locateInCamera("cam1", tap, height),
 });
 
-// A fixed rig makes the pose a constant, so a marker needs no round trip at all:
-// the same calibration and the same ray-to-raised-plane step the phone page runs,
-// from `T_base_cam` in /reach.json. The trade is the witness check, which lives on
-// the capture path -- a plan-mode tap still gets it, a marker does not (neither
-// does a marker on the phone).
-// Quarter turns to apply to the decoded stream to bring it onto the calibration
-// grid -- the host's answer, not a re-derivation. It measures the turn from the
-// base tag, falls back to the angle the phone published, and to the frame shape
-// last; `source` in /reach.json says which won. The shape guess is only used
-// when the host has nothing.
-function streamTurn() {
+function normalizeCameraName(name) {
+  const s = String(name || "").trim().toLowerCase();
+  return (s === "cam2" || s === "2" || s === "phone2" || s === "secondary") ? "cam2" : "cam1";
+}
+
+function cameraContext(camKey) {
+  const key = normalizeCameraName(camKey);
+  return key === "cam2"
+    ? { key: "cam2", video: video2, stage: stage2, overlay: reachOverlay2, mode: state.cam2Mode }
+    : { key: "cam1", video: video, stage: stage, overlay: reachOverlay, mode: state.cam1Mode };
+}
+
+function streamTurnFor(camKey) {
+  const key = normalizeCameraName(camKey);
+  const ctx = cameraContext(key);
   const config = window.RebotConfig ? window.RebotConfig.get() : null;
-  const width = Number(video.videoWidth) || 0;
-  const height = Number(video.videoHeight) || 0;
-  // Unknown is undefined, never 0: asserting "no turn" while the config has
-  // not loaded sends the host a wrong correction it will trust (phone.html's
-  // contract). Callers fall back to the frame shape, or refuse.
+  const width = Number(ctx.video.videoWidth) || 0;
+  const height = Number(ctx.video.videoHeight) || 0;
   if (!config || !width || !height) return undefined;
-  const known = config.stream_turn;
+  const camCfg = (config.cameras && config.cameras[key]) || (key === "cam1" ? config : null);
+  const known = camCfg && camCfg.stream_turn;
   if (known && Number.isFinite(Number(known.turns))) {
     return (((Math.round(Number(known.turns)) % 4) + 4) % 4);
   }
-  const shape = window.ReachGeometry.shapeTurn(config.calibration.image_size,
-    [width, height]);
+  const cal = (camCfg && camCfg.calibration) || config.calibration;
+  if (!cal || !cal.image_size) return undefined;
+  const shape = window.ReachGeometry.shapeTurn(cal.image_size, [width, height]);
   return shape >= 0 ? shape : undefined;
 }
 
-async function locateHere(tap, height) {
-  const wrongFrame = checkStream();
-  if (wrongFrame) throw new Error(wrongFrame);
-  const config = await window.RebotConfig.load(() => state.token);
-  if (!Array.isArray(config.T_base_cam)) {
-    throw new Error("no fixed rig fitted: press Rig, or run calibrate_extrinsics.py --auto");
+function streamTurn() {
+  return streamTurnFor("cam1");
+}
+
+async function resolveCamPose(camKey) {
+  const key = normalizeCameraName(camKey);
+  const ctx = cameraContext(key);
+  if (key === "cam1") {
+    const wrongFrame = checkStream();
+    if (wrongFrame) throw new Error(wrongFrame);
   }
-  const tip = window.BrowserLocate.tipTarget(config.calibration, config.T_base_cam,
-    tap.u, tap.v, config.plane_z, height, video.videoWidth, video.videoHeight,
-    streamTurn());
-  return { tip: tip.tip, pixel: tip.pixel, tap: tip.tap };
+  const config = await window.RebotConfig.load(() => state.token);
+  const camCfg = (config.cameras && config.cameras[key]) || (key === "cam1" ? config : {});
+  const calibration = (camCfg && camCfg.calibration) || config.calibration;
+  if (!calibration) throw new Error("camera calibration is missing for " + key);
+  const width = ctx.video.videoWidth || calibration.image_size[0];
+  const height = ctx.video.videoHeight || calibration.image_size[1];
+  const turn = streamTurnFor(key);
+  let T = null;
+  if (ctx.mode === "fixed") {
+    T = (camCfg && camCfg.T_base_cam) || (key === "cam1" ? config.T_base_cam : null);
+    if (!Array.isArray(T)) {
+      throw new Error(key === "cam2"
+        ? "Cam 2 has no fixed rig: press Fit Cam 2 rig, or switch Cam 2 to handheld"
+        : "Cam 1 has no fixed rig: press Rig, or switch Cam 1 to handheld");
+    }
+  } else {
+    await ctx.overlay.ensureLoaded();
+    T = ctx.overlay.getPose();
+    if (!Array.isArray(T)) {
+      // Try a fresh on-demand base-tag solve from the live video frame.
+      const markers = (Array.isArray(config.markers) && config.markers.length)
+        ? config.markers : (config.marker ? [config.marker] : []);
+      if (!markers.length) {
+        throw new Error(key + " handheld mode needs a configured base tag (REBOT_MARKER_AT)");
+      }
+      if (!ctx.video.videoWidth || !ctx.video.videoHeight) {
+        throw new Error(key + " video is not connected");
+      }
+      const frame = RebotVideo.grabImageData(ctx.video);
+      T = window.BrowserLocate.solveTag(frame.data, frame.width, frame.height,
+        calibration, markers, config.plane_z, turn);
+      ctx.overlay.setPose(T, "base tag");
+    }
+  }
+  return {
+    key: key,
+    config: config,
+    camCfg: camCfg,
+    calibration: calibration,
+    T: T,
+    mode: ctx.mode,
+    video: ctx.video,
+    overlay: ctx.overlay,
+    width: width,
+    height: height,
+    turn: turn,
+  };
+}
+
+async function locateInCamera(camKey, tap, height) {
+  const ctx = await resolveCamPose(camKey);
+  const tip = window.BrowserLocate.tipTarget(ctx.calibration, ctx.T,
+    tap.u, tap.v, ctx.config.plane_z, height, ctx.width, ctx.height, ctx.turn);
+  return { tip: tip.tip, pixel: tip.pixel, tap: tip.tap, camera: ctx.key };
+}
+
+async function locateHere(tap, height) {
+  return locateInCamera("cam1", tap, height);
+}
+
+async function planFromTap(camKey, tapped) {
+  try {
+    status("locating tap in " + camKey + "…", "");
+    const loc = await locateInCamera(camKey, tapped, heightControl.height);
+    const resp = await api("/sequence", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targets: [{ tip: loc.tip, action: "hover" }],
+        options: gripperPlanOptions(),
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || ("plan failed: " + resp.status));
+    }
+    const pt = loc.tip.map((v) => Number(v).toFixed(3)).join(", ");
+    status(camKey + " plan ok: tip [" + pt + "] m (switch to Tap: markers to queue & move)", "good");
+  } catch (err) {
+    status(camKey + " plan failed: " + err.message, "bad");
+  }
 }
 
 /* --------------------------------------------------------------- actions */
@@ -535,10 +880,16 @@ function setTopDownMode(nextTopDown, silent) {
     : Number(h.min_z ?? (planeZ + modeDefault));
   heightControl.setRange(Math.max(0, modeMinZ - planeZ), window.HeightControl.MAX);
   heightControl.setHeight(state.savedHeight[nextKey] != null ? state.savedHeight[nextKey] : modeDefault);
+  if (heightControl2) {
+    heightControl2.setRange(Math.max(0, modeMinZ - planeZ), window.HeightControl.MAX);
+    heightControl2.setHeight(heightControl.height);
+  }
   gripperModeButton.textContent = "Gripper: " + (state.topDown ? "top-down" : "horizontal");
   gripperModeButton.classList.toggle("on", state.topDown);
   reachOverlay.setHeight(heightControl.height);
   reachOverlay.setToolAxis(currentToolAxis());
+  reachOverlay2.setHeight(heightControl.height);
+  reachOverlay2.setToolAxis(currentToolAxis());
   if (!silent) {
     status(state.topDown
       ? "gripper: top-down orientation with vertical descend (height " + window.HeightControl.format(heightControl.height) + ")"
@@ -724,7 +1075,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "rig",
-      description: "The fitted camera and the arm's limits: intrinsic matrix K, image size, worktop plane z, tip offset, the height floor, the reach band at the current height, and how many markers are queued. Call it once before converting anything.",
+      description: "The active cameras (cam1 and optional cam2, each fixed or handheld), configured base tags (flat or dual-vertical), intrinsic matrix K, image size, worktop plane z, tip offset, height floor, reach band at the current height, and how many markers are queued. Call it once before converting anything.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
     },
   },
@@ -732,13 +1083,14 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "pixel_to_arm",
-      description: "Read-only check: convert an image pixel to the arm-base tool-tip point at an approach height without moving the page's height badge. Reports whether the point is inside the reach band and above the height floor; if out of range, also returns reason, reachable_heights_m, suggested_height_m (the lowest reachable height), and suggested_pixel. Use it to check a target before adding a marker.",
+      description: "Read-only check: convert an image pixel from cam1 (default) or cam2 to the arm-base tool-tip point at an approach height without moving the page's height badge. Reports whether the point is inside the reach band and above the height floor; if out of range, also returns reason, reachable_heights_m, suggested_height_m, and suggested_pixel.",
       parameters: {
         type: "object",
         properties: {
           u: { type: "number", description: "image column in pixels (read from the top grid axis)" },
           v: { type: "number", description: "image row in pixels (read from the left grid axis; larger v is lower on the object)" },
           height_m: { type: "number", description: "approach height above the worktop in metres; start low (default_height_m / height_floor_m) and omit to probe at the page's badge height" },
+          camera: { type: "string", enum: ["cam1", "cam2"], description: "which camera view (u, v) came from; default cam1" },
         },
         required: ["u", "v"],
       },
@@ -748,13 +1100,14 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "arm_to_pixel",
-      description: "Where an arm-base point appears in the camera image. Use it to check that a computed point lands where you meant.",
+      description: "Where an arm-base point appears in cam1 (and cam2 when calibrated/tracking). Use it to check that a computed point lands where you meant in both views.",
       parameters: {
         type: "object",
         properties: {
           x: { type: "number", description: "metres, base frame" },
           y: { type: "number", description: "metres, base frame" },
           z: { type: "number", description: "metres above the robot base" },
+          camera: { type: "string", enum: ["cam1", "cam2"], description: "primary camera to report u/v for; default cam1" },
         },
         required: ["x", "y", "z"],
       },
@@ -763,8 +1116,25 @@ const AGENT_TOOLS = [
   {
     type: "function",
     function: {
+      name: "triangulate_pixel",
+      description: "Exact 3D triangulation of one physical point seen in BOTH Cam 1 at (u1, v1) and Cam 2 at (u2, v2). Requires both cameras to have an active pose (fixed rig or live handheld tag). Solves exact (x, y, z) and height_m above the worktop without guessing object height, plus ray skew_mm and reachability.",
+      parameters: {
+        type: "object",
+        properties: {
+          u1: { type: "number", description: "column pixel in Cam 1" },
+          v1: { type: "number", description: "row pixel in Cam 1" },
+          u2: { type: "number", description: "column pixel in Cam 2" },
+          v2: { type: "number", description: "row pixel in Cam 2" },
+        },
+        required: ["u1", "v1", "u2", "v2"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "measure_object",
-      description: "Read-only classical CV measurement around a rough pixel (u, v) on an object. Masks out the robot arm, segments the object via empty-bench background diff or local Lab contrast, and returns sub-pixel centroid_uv, lower_third_uv (recommended grasp pixel), metric minor_width_mm / major_length_mm, base-frame grasp_yaw_deg (to align jaws across the narrow width), suggested_close_width_mm, and border_clipped / ambiguous flags. Use it before pixel_to_arm / add_marker whenever exact object alignment, grasp yaw, or jaw width matters.",
+      description: "Read-only classical CV measurement around a rough pixel (u, v) on an object in cam1 (default) or cam2. Masks out the robot arm, segments the object via empty-bench background diff or local Lab contrast, and returns sub-pixel centroid_uv, lower_third_uv (recommended grasp pixel), metric minor_width_mm / major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags.",
       parameters: {
         type: "object",
         properties: {
@@ -772,6 +1142,7 @@ const AGENT_TOOLS = [
           v: { type: "number", description: "rough image row in pixels on the object" },
           height_m: { type: "number", description: "worktop plane offset in metres for metric width/yaw projection (defaults to current badge height)" },
           search_radius_px: { type: "number", description: "search half-width in pixels around (u, v); default 120" },
+          camera: { type: "string", enum: ["cam1", "cam2"], description: "which camera view to measure in; default cam1" },
         },
         required: ["u", "v"],
       },
@@ -781,13 +1152,16 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "add_marker",
-      description: "Queue a numbered target at an image pixel; it appears on the screen. By default markers alternate gripper (odd = grasp/close, even = release/open), or you can set action explicitly (grasp, release, press, slide_to, hover, keep), base-frame yaw_deg (jaws automatically wrap mod 180 deg), and per-marker close_width_mm. For grasping an object, aim at its lower third (larger v) at the lowest reachable height_m. Returns the tip point and whether it is reachable.",
+      description: "Queue a numbered target at an image pixel (from cam1 or cam2, or triangulated across both views when u2 and v2 are also provided); it appears on both views. By default markers alternate gripper (odd = grasp/close, even = release/open), or you can set action explicitly (grasp, release, press, slide_to, hover, keep), base-frame yaw_deg, and per-marker close_width_mm.",
       parameters: {
         type: "object",
         properties: {
-          u: { type: "number", description: "image column in pixels" },
+          u: { type: "number", description: "image column in pixels (in camera, or Cam 1 if u2/v2 are also given)" },
           v: { type: "number", description: "image row in pixels (for grasping, aim at the lower third of the object, near its base)" },
-          height_m: { type: "number", description: "approach height above the worktop in metres; pass explicitly once verified with pixel_to_arm" },
+          height_m: { type: "number", description: "approach height above the worktop in metres; omit if triangulating with u2/v2" },
+          camera: { type: "string", enum: ["cam1", "cam2"], description: "which camera (u, v) came from; default cam1" },
+          u2: { type: "number", description: "optional Cam 2 column pixel of the same physical point to triangulate exact 3D position with Cam 1 (u, v)" },
+          v2: { type: "number", description: "optional Cam 2 row pixel of the same physical point to triangulate exact 3D position with Cam 1 (u, v)" },
           action: { type: "string", enum: ["grasp", "release", "press", "slide_to", "hover", "keep"], description: "optional per-marker action: grasp (stage + close), release (open), press (close above + vertical press down + lift), slide_to (direct lateral move keeping gripper), hover/keep (move without changing gripper). Omit for default odd=grasp, even=release." },
           yaw_deg: { type: "number", description: "optional tool yaw in base-frame degrees (e.g. grasp_yaw_deg from measure_object); omit for natural radial azimuth" },
           close_width_mm: { type: "number", description: "optional jaw closing width in mm for grasp or press (e.g. suggested_close_width_mm from measure_object); omit for default" },
@@ -800,13 +1174,14 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "add_via",
-      description: "Attach a pass-through point to the last queued marker, at an image pixel. The arm travels through it without stopping on the way to that marker (from the previous marker, or the start pose for marker 1), gripper unchanged. Up to 5 per marker; needs a marker placed first. Use it to route an approach over or around an obstacle.",
+      description: "Attach a pass-through point to the last queued marker, at an image pixel in cam1 (default) or cam2. The arm travels through it without stopping on the way to that marker, gripper unchanged. Up to 5 per marker.",
       parameters: {
         type: "object",
         properties: {
           u: { type: "number", description: "image column in pixels" },
           v: { type: "number", description: "image row in pixels" },
           height_m: { type: "number", description: "pass-through height above the worktop, metres; omit for the page's badge height" },
+          camera: { type: "string", enum: ["cam1", "cam2"], description: "which camera (u, v) came from; default cam1" },
         },
         required: ["u", "v"],
       },
@@ -861,7 +1236,7 @@ const CHAT = {
   abort: null,        // the controller behind the stop square
   maxTurns: 12,       // tool round trips before the page stops a runaway: a
                       // refusal plus one fix-and-retry fits inside this
-  maxFrames: 4,       // older frames are dropped so a turn stays small
+  maxFrames: 6,       // older frames are dropped so a turn stays small (room for dual views)
   maxMessages: 48,    // older turns are dropped to stay under the host's cap
   contextTokens: 0,   // /health agent.context_tokens; 0 means unknown
   maxTokens: 0,       // /health agent.max_tokens, reserved from the context
@@ -1130,24 +1505,30 @@ function systemPrompt() {
   const height = video.videoHeight;
   const size = width && height ? width + "x" + height + " pixels"
     : "the size rig() reports";
+  const hasCam2 = Boolean(video2 && video2.videoWidth && video2.videoHeight);
+  const cam2Note = hasCam2
+    ? (" A second camera (Cam 2, " + video2.videoWidth + "x" + video2.videoHeight
+      + " px, " + state.cam2Mode + ") is also attached as a second image labeled 'Cam 2' in the top-left corner.")
+    : "";
   const lines = [
     "You operate a B601 arm through a workstation page; the engineer watches the same view.",
-    "You are shown a still from the fixed camera looking down at the workbench (" + size + ").",
+    "You are shown a still from Cam 1 (" + size + ", " + state.cam1Mode + ") looking at the workbench." + cam2Note,
     "Image coordinates are pixels: u grows right, v grows down, origin at the top-left.",
-    "A labeled pixel grid is overlaid on the image (u along the top, v along the left) — read coordinates directly from it.",
+    "A labeled pixel grid is overlaid on each image (u along the top, v along the left) — read coordinates directly from it.",
     "Arm coordinates are metres in the robot base frame: x and y on the worktop, z up.",
     "",
     "Tools:",
-    "- rig(): camera matrix, worktop plane, height floor, reach band, queued markers.",
-    "- measure_object(u, v, height_m?, search_radius_px?): classical CV sub-pixel measurement around a rough object pixel; returns lower_third_uv, centroid_uv, minor_width_mm, major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags.",
-    "- pixel_to_arm(u, v, height_m): read-only check of the tool-tip point for a pixel, whether it is reachable, and if out of range, suggested_height_m / suggested_pixel.",
-    "- arm_to_pixel(x, y, z): where an arm point lands in the image; use it to check yourself.",
-    "- add_marker(u, v, height_m, action?, yaw_deg?, close_width_mm?): queue a numbered target; defaults to odd=grasp, even=release. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, or action='hover'/'keep' to move without changing the gripper.",
-    "- add_via(u, v, height_m): attach a pass-through point to the last marker; the arm",
+    "- rig(): active cameras (cam1, cam2, fixed or handheld), base tags, camera matrix, worktop plane, height floor, reach band, queued markers.",
+    "- measure_object(u, v, height_m?, search_radius_px?, camera?): classical CV sub-pixel measurement around a rough object pixel; returns lower_third_uv, centroid_uv, minor_width_mm, major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags.",
+    "- pixel_to_arm(u, v, height_m?, camera?): read-only check of the tool-tip point for a pixel in cam1 or cam2, whether it is reachable, and if out of range, suggested_height_m / suggested_pixel.",
+    "- triangulate_pixel(u1, v1, u2, v2): when BOTH Cam 1 and Cam 2 have active poses, triangulate one physical point seen in both views to exact 3D (x, y, z) and height_m without guessing height.",
+    "- arm_to_pixel(x, y, z, camera?): where an arm point lands in Cam 1 (and Cam 2 when active); use it to check yourself.",
+    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, camera?, u2?, v2?): queue a numbered target; defaults to odd=grasp, even=release. Pass camera='cam2' to aim from Cam 2, or pass u2 & v2 to triangulate across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, or action='hover'/'keep' to move without changing the gripper.",
+    "- add_via(u, v, height_m?, camera?): attach a pass-through point to the last marker; the arm",
     "  crosses it without stopping on the way to that marker (max 5 per marker).",
     "- clear_markers(): drop the queued targets.",
     "- move_arm(execute): plan the markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status: supported | contradicted | unknown). On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel after updating the queued marker or gripper mode in place.",
-    "- capture_view(): get a fresh frame (showing the pixel grid and any queued marker pins), delivered in the next user message.",
+    "- capture_view(): get fresh camera frame(s) (Cam 1 and Cam 2 when connected, with pixel grids and queued marker pins), delivered in the next user message.",
     "",
     "Grasping, geometry & closed-loop rules:",
     "- Before grasping an object, call measure_object(u, v) on your rough visual estimate when practical: use lower_third_uv as the aim pixel (or lower third of the object if measure_object returns found: false), pass grasp_yaw_deg when elongated is true, and pass suggested_close_width_mm if the object fits the jaws.",
@@ -1179,9 +1560,11 @@ function systemPrompt() {
 // Draw a light labeled pixel coordinate grid and any queued marker pins onto
 // the offscreen frame sent to the model, so it can read (u, v) accurately and
 // visually verify where its markers landed without altering the live preview.
-function drawFrameAnnotations(context, width, height) {
+function drawFrameAnnotations(context, width, height, overlay, camTag) {
   const step = Math.max(width, height) >= 1400 ? 200 : 160;
   const fontPx = Math.max(14, Math.round(Math.min(width, height) / 55));
+  const projector = overlay || reachOverlay;
+  const isCam2 = camTag === "Cam 2";
   context.save();
 
   // Translucent pixel grid lines.
@@ -1215,7 +1598,7 @@ function drawFrameAnnotations(context, width, height) {
     context.textAlign = "left";
     context.fillText(text, left + padX, top + boxH / 2 + 0.5);
   }
-  labelPill("u\u2192 v\u2193", 4, Math.round(fontPx * 0.8), "left");
+  labelPill((camTag ? camTag + " · " : "") + "u\u2192 v\u2193", 4, Math.round(fontPx * 0.8), "left");
   for (let u = step; u < width - fontPx; u += step) {
     labelPill(String(u), u, Math.round(fontPx * 0.8), "center");
   }
@@ -1229,10 +1612,10 @@ function drawFrameAnnotations(context, width, height) {
     ? markersOverlay.targets : [];
   const radius = Math.max(12, Math.round(fontPx * 0.95));
   targets.forEach((target, index) => {
-    const projected = (reachOverlay && target && Array.isArray(target.tip))
-      ? reachOverlay.projectPoint(target.tip) : null;
+    const projected = (projector && target && Array.isArray(target.tip))
+      ? projector.projectPoint(target.tip) : null;
     const px = (projected && Number.isFinite(projected[0]) && Number.isFinite(projected[1]))
-      ? projected : (target && Array.isArray(target.pixel) ? target.pixel : null);
+      ? projected : (!isCam2 && target && Array.isArray(target.pixel) ? target.pixel : null);
     if (!px || !Number.isFinite(px[0]) || !Number.isFinite(px[1])) return;
     const color = (index + 1) % 2 === 1 ? "#f0b429" : "#45c98a";
     const cx = px[0], cy = px[1];
@@ -1259,7 +1642,7 @@ function drawFrameAnnotations(context, width, height) {
     // Any pass-through via points attached to this marker.
     const vias = target && Array.isArray(target.via) ? target.via : [];
     vias.forEach((viaTip, viaIndex) => {
-      const viaPx = reachOverlay ? reachOverlay.projectPoint(viaTip) : null;
+      const viaPx = projector ? projector.projectPoint(viaTip) : null;
       if (!viaPx || !Number.isFinite(viaPx[0]) || !Number.isFinite(viaPx[1])) return;
       context.save();
       context.setLineDash([5, 4]);
@@ -1277,29 +1660,42 @@ function drawFrameAnnotations(context, width, height) {
   context.restore();
 }
 
-function grabRawFrame() {
-  const width = video.videoWidth;
-  const height = video.videoHeight;
+function grabRawFrame(camKey) {
+  const ctx = cameraContext(camKey || "cam1");
+  const vid = ctx.video;
+  const width = vid.videoWidth;
+  const height = vid.videoHeight;
   if (!width || !height) return null;
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const context = canvas.getContext("2d");
-  context.drawImage(video, 0, 0, width, height);
-  return { url: canvas.toDataURL("image/jpeg", 0.90), width: width, height: height };
+  context.drawImage(vid, 0, 0, width, height);
+  return { url: canvas.toDataURL("image/jpeg", 0.90), width: width, height: height, camera: ctx.key };
 }
 
-function grabFrame() {
-  const width = video.videoWidth;
-  const height = video.videoHeight;
+function grabFrame(camKey) {
+  const ctx = cameraContext(camKey || "cam1");
+  const vid = ctx.video;
+  const width = vid.videoWidth;
+  const height = vid.videoHeight;
   if (!width || !height) return null;
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const context = canvas.getContext("2d");
-  context.drawImage(video, 0, 0, width, height);
-  drawFrameAnnotations(context, width, height);
-  return { url: canvas.toDataURL("image/jpeg", 0.82), width: width, height: height };
+  context.drawImage(vid, 0, 0, width, height);
+  drawFrameAnnotations(context, width, height, ctx.overlay, ctx.key === "cam2" ? "Cam 2" : "Cam 1");
+  return { url: canvas.toDataURL("image/jpeg", 0.82), width: width, height: height, camera: ctx.key };
+}
+
+function grabFrames() {
+  const out = [];
+  const f1 = grabFrame("cam1");
+  if (f1) out.push(f1);
+  const f2 = grabFrame("cam2");
+  if (f2) out.push(f2);
+  return out;
 }
 
 // Keep the newest frames and replace older ones with a note, so a long
@@ -1351,11 +1747,12 @@ function normalizeToolName(raw) {
 
 const TOOL_ALLOWED_ARGS = {
   rig: [],
-  measure_object: ["u", "v", "height_m", "search_radius_px"],
-  pixel_to_arm: ["u", "v", "height_m"],
-  arm_to_pixel: ["x", "y", "z"],
-  add_marker: ["u", "v", "height_m", "action", "yaw_deg", "close_width_mm"],
-  add_via: ["u", "v", "height_m"],
+  measure_object: ["u", "v", "height_m", "search_radius_px", "camera"],
+  pixel_to_arm: ["u", "v", "height_m", "camera"],
+  arm_to_pixel: ["x", "y", "z", "camera"],
+  triangulate_pixel: ["u1", "v1", "u2", "v2"],
+  add_marker: ["u", "v", "height_m", "action", "yaw_deg", "close_width_mm", "camera", "u2", "v2"],
+  add_via: ["u", "v", "height_m", "camera"],
   clear_markers: [],
   move_arm: ["execute"],
   capture_view: [],
@@ -1477,13 +1874,16 @@ function pointReachStatus(tip, band, planeZ, floor) {
 // target into range. Pass 1 keeps (x, y) fixed above the worktop point and
 // projects the lifted point back to suggested_pixel (zero oblique parallax
 // drift); Pass 2 falls back to sweeping the camera ray along (u, v).
-async function findReachableHeight(config, tip, pixel, width, tall, turn) {
+async function findReachableHeight(config, tip, pixel, width, tall, turn, camCtx) {
   const floor = heightFloor(config);
   const maxH = Math.min(window.HeightControl.MAX, 0.45);
   const candidates = [];
   for (let h = floor; h <= maxH + 1e-9; h = Math.round((h + 0.02) * 1000) / 1000) {
     candidates.push(h);
   }
+  const cal = (camCtx && camCtx.calibration) || config.calibration;
+  const poseT = (camCtx && camCtx.T) || config.T_base_cam;
+  const overlay = (camCtx && camCtx.overlay) || reachOverlay;
 
   // Pass 1: vertical lift directly above (tip[0], tip[1]).
   const x0 = Number(tip[0]);
@@ -1511,7 +1911,7 @@ async function findReachableHeight(config, tip, pixel, width, tall, turn) {
     }
     let proj = null;
     try {
-      proj = await reachOverlay.projectPointLoaded([x0, y0, Number(config.plane_z) + minH]);
+      proj = await overlay.projectPointLoaded([x0, y0, Number(config.plane_z) + minH]);
     } catch (error) {
       proj = null;
     }
@@ -1526,13 +1926,13 @@ async function findReachableHeight(config, tip, pixel, width, tall, turn) {
   }
 
   // Pass 2: sweep along the camera ray through (pixel.u, pixel.v).
-  if (pixel && Number.isFinite(pixel.u) && Number.isFinite(pixel.v)) {
+  if (poseT && pixel && Number.isFinite(pixel.u) && Number.isFinite(pixel.v)) {
     const rayHits = [];
     for (const h of candidates) {
       const band = reachBandFor(config, h);
       if (!band) continue;
       try {
-        const probe = window.BrowserLocate.tipTarget(config.calibration, config.T_base_cam,
+        const probe = window.BrowserLocate.tipTarget(cal, poseT,
           pixel.u, pixel.v, config.plane_z, h, width, tall, turn);
         if (pointReachStatus(probe.tip, band, config.plane_z, floor).insideBand) {
           rayHits.push(h);
@@ -1548,7 +1948,7 @@ async function findReachableHeight(config, tip, pixel, width, tall, turn) {
         const band = reachBandFor(config, fine);
         if (band) {
           try {
-            const probe = window.BrowserLocate.tipTarget(config.calibration, config.T_base_cam,
+            const probe = window.BrowserLocate.tipTarget(cal, poseT,
               pixel.u, pixel.v, config.plane_z, fine, width, tall, turn);
             if (pointReachStatus(probe.tip, band, config.plane_z, floor).insideBand) {
               minH = fine;
@@ -1586,9 +1986,9 @@ function tipReport(config, tip, height, pixel) {
   return report;
 }
 
-async function attachReachDiagnostics(report, config, tip, pixel, width, tall, turn) {
+async function attachReachDiagnostics(report, config, tip, pixel, width, tall, turn, camCtx) {
   if (report.inside_band && report.above_floor) return report;
-  const suggestion = await findReachableHeight(config, tip, pixel, width, tall, turn);
+  const suggestion = await findReachableHeight(config, tip, pixel, width, tall, turn, camCtx);
   report.reachable_heights_m = suggestion.reachable_heights_m;
   report.suggested_height_m = suggestion.suggested_height_m;
   report.suggested_pixel = suggestion.suggested_pixel;
@@ -1596,11 +1996,17 @@ async function attachReachDiagnostics(report, config, tip, pixel, width, tall, t
 }
 
 async function toolRig() {
-  const config = await loadRigConfig();
+  const config = await window.RebotConfig.load(() => state.token);
+  await reachOverlay.ensureLoaded().catch(() => {});
+  await reachOverlay2.ensureLoaded().catch(() => {});
   const height = heightControl.height;
+  const info1 = reachOverlay.getPoseInfo();
+  const info2 = reachOverlay2.getPoseInfo();
+  const c1 = (config.cameras && config.cameras.cam1) || config;
+  const c2 = (config.cameras && config.cameras.cam2) || {};
   return {
     ok: true,
-    mode: "fixed",
+    mode: state.cam1Mode,
     image_size: config.calibration.image_size,
     K: config.calibration.K,
     dist: config.calibration.dist,
@@ -1614,34 +2020,79 @@ async function toolRig() {
     reach_band_m: reachBandFor(config, height),
     markers: markersOverlay.count,
     vias: markersOverlay.viaCount,
+    base_tags: Array.isArray(config.markers) ? config.markers : (config.marker ? [config.marker] : []),
+    cameras: {
+      cam1: {
+        mode: state.cam1Mode,
+        connected: Boolean(video.videoWidth && video.videoHeight),
+        video_size: video.videoWidth ? [video.videoWidth, video.videoHeight] : null,
+        has_pose: Boolean(info1 && info1.pose),
+        fixed_rig: Boolean(c1 && c1.T_base_cam),
+        live_tag_id: info1 ? info1.tagId : null,
+      },
+      cam2: {
+        mode: state.cam2Mode,
+        connected: Boolean(video2.videoWidth && video2.videoHeight),
+        video_size: video2.videoWidth ? [video2.videoWidth, video2.videoHeight] : null,
+        has_pose: Boolean(info2 && info2.pose),
+        fixed_rig: Boolean(c2 && c2.T_base_cam),
+        live_tag_id: info2 ? info2.tagId : null,
+      },
+    },
+    triangulation_ready: Boolean(info1 && info1.pose && info2 && info2.pose),
   };
 }
 
 async function toolPixelToArm(args) {
-  const wrongFrame = checkStream();
-  if (wrongFrame) throw new Error(wrongFrame);
-  const config = await loadRigConfig();
+  const camKey = normalizeCameraName(args && args.camera);
+  const ctx = await resolveCamPose(camKey);
   const u = Number(args.u);
   const v = Number(args.v);
   if (!Number.isFinite(u) || !Number.isFinite(v)) throw new Error("u and v must be image pixels");
-  const height = probeHeight(config, args);
-  const width = video.videoWidth || config.calibration.image_size[0];
-  const tall = video.videoHeight || config.calibration.image_size[1];
-  const turn = streamTurn();
-  const tip = window.BrowserLocate.tipTarget(config.calibration, config.T_base_cam,
-    u, v, config.plane_z, height, width, tall, turn);
-  const report = tipReport(config, tip.tip, height, { u: u, v: v });
-  return attachReachDiagnostics(report, config, tip.tip, { u: u, v: v }, width, tall, turn);
+  const height = probeHeight(ctx.config, args);
+  const tip = window.BrowserLocate.tipTarget(ctx.calibration, ctx.T,
+    u, v, ctx.config.plane_z, height, ctx.width, ctx.height, ctx.turn);
+  const report = tipReport(ctx.config, tip.tip, height, { u: u, v: v });
+  report.camera = ctx.key;
+  return attachReachDiagnostics(report, ctx.config, tip.tip, { u: u, v: v },
+    ctx.width, ctx.height, ctx.turn, ctx);
 }
 
 async function toolArmToPixel(args) {
   const point = [Number(args.x), Number(args.y), Number(args.z)];
   if (!point.every((value) => Number.isFinite(value))) throw new Error("x, y and z must be metres");
-  // Load the rig on demand: this tool must not depend on the Reach overlay
-  // being toggled on (its private config cache is empty until then).
-  const pixel = await reachOverlay.projectPointLoaded(point);
-  if (!pixel) throw new Error("that point does not project: is a fixed rig fitted?");
-  return { ok: true, u: round3(pixel[0]), v: round3(pixel[1]) };
+  const camKey = normalizeCameraName(args && args.camera);
+  const p1 = await reachOverlay.projectPointLoaded(point).catch(() => null);
+  const p2 = await reachOverlay2.projectPointLoaded(point).catch(() => null);
+  const chosen = camKey === "cam2" ? p2 : p1;
+  if (!chosen) {
+    throw new Error("that point does not project in " + camKey + ": check rig or base tag");
+  }
+  const out = { ok: true, camera: camKey, u: round3(chosen[0]), v: round3(chosen[1]) };
+  if (p1) out.cam1 = { u: round3(p1[0]), v: round3(p1[1]) };
+  if (p2) out.cam2 = { u: round3(p2[0]), v: round3(p2[1]) };
+  return out;
+}
+
+async function toolTriangulatePixel(args) {
+  const u1 = Number(args.u1), v1 = Number(args.v1);
+  const u2 = Number(args.u2), v2 = Number(args.v2);
+  if (![u1, v1, u2, v2].every((n) => Number.isFinite(n))) {
+    throw new Error("u1, v1, u2, v2 must be image pixels");
+  }
+  const c1 = await resolveCamPose("cam1");
+  const c2 = await resolveCamPose("cam2");
+  const tri = window.BrowserLocate.triangulateTips(
+    c1.calibration, c1.T, u1, v1, c1.width, c1.height, c1.turn,
+    c2.calibration, c2.T, u2, v2, c2.width, c2.height, c2.turn,
+    c1.config.plane_z
+  );
+  const report = tipReport(c1.config, tri.tip, tri.height_m, { u: u1, v: v1 });
+  report.pixel_cam1 = [round3(u1), round3(v1)];
+  report.pixel_cam2 = [round3(u2), round3(v2)];
+  report.skew_mm = round3(tri.skew_mm);
+  report.angle_deg = round3(tri.angle_deg);
+  return report;
 }
 
 // An abort can leave an assistant turn's tool_calls without matching tool
@@ -1666,20 +2117,28 @@ function cancelUnansweredTools() {
 }
 
 async function toolMeasureObject(args) {
-  const wrongFrame = checkStream();
-  if (wrongFrame) throw new Error(wrongFrame);
+  const camKey = normalizeCameraName(args && args.camera);
+  if (camKey === "cam1") {
+    const wrongFrame = checkStream();
+    if (wrongFrame) throw new Error(wrongFrame);
+  }
   const u = Number(args.u);
   const v = Number(args.v);
   if (!Number.isFinite(u) || !Number.isFinite(v)) throw new Error("u and v must be image pixels");
-  const config = await loadRigConfig().catch(() => null);
+  const ctx = await resolveCamPose(camKey).catch(() => null);
+  const config = ctx ? ctx.config : await window.RebotConfig.load(() => state.token).catch(() => null);
   const height = config ? probeHeight(config, args) : (Number.isFinite(Number(args.height_m)) ? Number(args.height_m) : heightControl.height);
-  const raw = grabRawFrame();
+  const raw = grabRawFrame(camKey);
   const payload = {
+    camera: camKey,
     u: u,
     v: v,
     height_m: height,
-    turn: streamTurn(),
+    turn: streamTurnFor(camKey),
   };
+  if (ctx && ctx.mode === "handheld" && Array.isArray(ctx.T)) {
+    payload.T_base_cam = ctx.T;
+  }
   if (Number.isFinite(Number(args.search_radius_px))) {
     payload.search_radius_px = Math.max(32, Math.min(400, Math.round(Number(args.search_radius_px))));
   }
@@ -1691,13 +2150,13 @@ async function toolMeasureObject(args) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    return { ok: false, found: false, error: data.error || ("measure_object failed: " + response.status) };
+    return { ok: false, found: false, camera: camKey,
+      error: data.error || ("measure_object failed: " + response.status) };
   }
   return data;
 }
 
 async function toolAddMarker(args) {
-  const config = await loadRigConfig();
   const u = Number(args.u);
   const v = Number(args.v);
   if (!Number.isFinite(u) || !Number.isFinite(v)) throw new Error("u and v must be image pixels");
@@ -1724,42 +2183,74 @@ async function toolAddMarker(args) {
     if (!Number.isFinite(cw) || cw < 0) throw new Error("close_width_mm must be a non-negative number");
     meta.close_width_mm = cw;
   }
-  const height = heightFrom(args);
+
+  const hasTri = Number.isFinite(Number(args.u2)) && Number.isFinite(Number(args.v2));
+  const camKey = hasTri ? "dual" : normalizeCameraName(args && args.camera);
   ensureMarkersMode();
-  const at = RebotVideo.viewportPoint(video, u, v);
-  if (!at) throw new Error("that pixel is outside the video frame");
-  const placed = await markersOverlay.addAt(at.x, at.y, meta);
+
+  let config;
+  let tip;
+  let usedHeight;
+  let diagCtx;
+  let triInfo = null;
+  if (hasTri) {
+    const c1 = await resolveCamPose("cam1");
+    const c2 = await resolveCamPose("cam2");
+    config = c1.config;
+    diagCtx = c1;
+    triInfo = window.BrowserLocate.triangulateTips(
+      c1.calibration, c1.T, u, v, c1.width, c1.height, c1.turn,
+      c2.calibration, c2.T, Number(args.u2), Number(args.v2), c2.width, c2.height, c2.turn,
+      config.plane_z
+    );
+    const floor = heightFloor(config);
+    usedHeight = Math.max(floor, triInfo.height_m);
+    tip = [triInfo.tip[0], triInfo.tip[1], Number(config.plane_z) + usedHeight];
+    heightControl.setHeight(usedHeight);
+    meta.camera = "dual";
+  } else {
+    const ctx = await resolveCamPose(camKey);
+    config = ctx.config;
+    diagCtx = ctx;
+    usedHeight = heightFrom(args);
+    const located = window.BrowserLocate.tipTarget(ctx.calibration, ctx.T,
+      u, v, config.plane_z, usedHeight, ctx.width, ctx.height, ctx.turn);
+    tip = located.tip;
+    meta.camera = camKey;
+  }
+
+  const placed = markersOverlay.addTip(tip, meta, camKey === "cam1" ? [u, v] : null);
   if (!placed || !placed.ok) {
     return { ok: false, error: (placed && placed.error) || "the marker was refused",
       count: markersOverlay.count };
   }
-  const width = video.videoWidth || config.calibration.image_size[0];
-  const tall = video.videoHeight || config.calibration.image_size[1];
-  const report = tipReport(config, placed.marker.target.tip, height, { u: u, v: v });
+  const report = tipReport(config, placed.marker.target.tip, usedHeight, { u: u, v: v });
   await attachReachDiagnostics(report, config, placed.marker.target.tip,
-    { u: u, v: v }, width, tall, streamTurn());
+    { u: u, v: v }, diagCtx.width, diagCtx.height, diagCtx.turn, diagCtx);
   report.index = placed.index;
   report.count = markersOverlay.count;
+  report.camera = camKey;
+  if (triInfo) {
+    report.skew_mm = round3(triInfo.skew_mm);
+    report.angle_deg = round3(triInfo.angle_deg);
+  }
   if (meta.action) report.action = meta.action;
   if (meta.yaw_deg !== undefined) report.yaw_deg = round3(meta.yaw_deg);
   if (meta.close_width_mm !== undefined) report.close_width_mm = round3(meta.close_width_mm);
-  // Client-side geometry provenance: agent markers never touch the
-  // witness-checked capture path, so the trace is the only record of the
-  // rig, turn and band this solve actually used (§4.3).
   RebotTrace.trace("marker_solved", {
+    camera: camKey,
     u: round3(u), v: round3(v),
     height_m: report.height_m, tip_m: report.tip_m,
     action: meta.action || null,
     yaw_deg: meta.yaw_deg !== undefined ? round3(meta.yaw_deg) : null,
     close_width_mm: meta.close_width_mm !== undefined ? round3(meta.close_width_mm) : null,
-    turns: streamTurn(),
-    rig_fingerprint: (config.rig && config.rig.fingerprint) || null,
+    turns: diagCtx.turn,
+    rig_fingerprint: (diagCtx.camCfg && diagCtx.camCfg.rig && diagCtx.camCfg.rig.fingerprint) || null,
     inside_band: report.inside_band, above_floor: report.above_floor,
   });
-  // Lay the pins out again now that the marker list and the mode have settled,
-  // and say so in the transcript: the pin is the only visible proof it landed.
   markersOverlay.redraw();
   const extraLabel = [
+    camKey !== "cam1" ? camKey : null,
     meta.action ? meta.action : null,
     meta.yaw_deg !== undefined ? ("yaw=" + Math.round(meta.yaw_deg) + "°") : null,
     meta.close_width_mm !== undefined ? ("width=" + round3(meta.close_width_mm) + "mm") : null,
@@ -1770,7 +2261,8 @@ async function toolAddMarker(args) {
 }
 
 async function toolAddVia(args) {
-  const config = await loadRigConfig();
+  const camKey = normalizeCameraName(args && args.camera);
+  const ctx = await resolveCamPose(camKey);
   const u = Number(args.u);
   const v = Number(args.v);
   if (!Number.isFinite(u) || !Number.isFinite(v)) throw new Error("u and v must be image pixels");
@@ -1780,32 +2272,32 @@ async function toolAddVia(args) {
   }
   const height = heightFrom(args);
   ensureMarkersMode();
-  const at = RebotVideo.viewportPoint(video, u, v);
-  if (!at) throw new Error("that pixel is outside the video frame");
-  const placed = await markersOverlay.addViaAt(at.x, at.y);
+  const located = window.BrowserLocate.tipTarget(ctx.calibration, ctx.T,
+    u, v, ctx.config.plane_z, height, ctx.width, ctx.height, ctx.turn);
+  const placed = markersOverlay.addViaTip(located.tip, camKey === "cam1" ? [u, v] : null);
   if (!placed || !placed.ok) {
     return { ok: false, error: (placed && placed.error) || "the via was refused",
       count: markersOverlay.count };
   }
-  const width = video.videoWidth || config.calibration.image_size[0];
-  const tall = video.videoHeight || config.calibration.image_size[1];
   const viaTip = placed.marker.target.via[placed.via - 1];
-  const report = tipReport(config, viaTip, height, { u: u, v: v });
-  await attachReachDiagnostics(report, config, viaTip,
-    { u: u, v: v }, width, tall, streamTurn());
+  const report = tipReport(ctx.config, viaTip, height, { u: u, v: v });
+  await attachReachDiagnostics(report, ctx.config, viaTip,
+    { u: u, v: v }, ctx.width, ctx.height, ctx.turn, ctx);
   report.index = placed.index;
   report.via = placed.via;
   report.count = markersOverlay.count;
+  report.camera = camKey;
   RebotTrace.trace("via_solved", {
+    camera: camKey,
     u: round3(u), v: round3(v),
     height_m: report.height_m, tip_m: report.tip_m,
-    turns: streamTurn(),
-    rig_fingerprint: (config.rig && config.rig.fingerprint) || null,
+    turns: ctx.turn,
+    rig_fingerprint: (ctx.camCfg && ctx.camCfg.rig && ctx.camCfg.rig.fingerprint) || null,
     inside_band: report.inside_band, above_floor: report.above_floor,
   });
   markersOverlay.redraw();
   pushChat("meta", "via " + placed.via + " to reach marker " + placed.index
-    + " pinned at (" + round3(u) + ", " + round3(v) + ")");
+    + " pinned at (" + round3(u) + ", " + round3(v) + ")" + (camKey !== "cam1" ? " · " + camKey : ""));
   return report;
 }
 
@@ -1891,6 +2383,7 @@ async function runToolDispatch(name, args) {
     case "measure_object": return toolMeasureObject(args);
     case "pixel_to_arm": return toolPixelToArm(args);
     case "arm_to_pixel": return toolArmToPixel(args);
+    case "triangulate_pixel": return toolTriangulatePixel(args);
     case "add_marker": return toolAddMarker(args);
     case "add_via": return toolAddVia(args);
     case "clear_markers":
@@ -1898,7 +2391,7 @@ async function runToolDispatch(name, args) {
       return { ok: true, count: 0 };
     case "move_arm": return toolMoveArm(args);
     case "capture_view":
-      return { ok: true, note: "a fresh frame arrives in the next user message" };
+      return { ok: true, note: "fresh camera frame(s) arrive in the next user message" };
     default:
       return { ok: false, error: "no such tool: " + name };
   }
@@ -2098,7 +2591,7 @@ function retryPlanFor(reason) {
   }
 }
 
-const READ_ONLY_TOOLS = new Set(["rig", "pixel_to_arm", "arm_to_pixel"]);
+const READ_ONLY_TOOLS = new Set(["rig", "pixel_to_arm", "arm_to_pixel", "triangulate_pixel"]);
 
 async function runAgent() {
   CHAT.abort = new AbortController();
@@ -2319,19 +2812,19 @@ async function runAgent() {
       }
       if (signal.aborted) break;
       if (wantsFrame) {
-        const frame = grabFrame();
-        if (frame) {
-          CHAT.history.push({
-            role: "user",
-            content: [
-              { type: "text", text: "A fresh camera frame, taken just now." },
-              { type: "image_url", image_url: { url: frame.url } },
-            ],
+        const frames = grabFrames();
+        if (frames.length) {
+          const content = [{ type: "text", text: "A fresh camera frame, taken just now." }];
+          frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
+          CHAT.history.push({ role: "user", content: content });
+          frames.forEach((f) => {
+            RebotTrace.traceFrame("frame_delivered",
+              { camera: f.camera, width: f.width, height: f.height, reason: "capture_view" },
+              f.url);
           });
-          RebotTrace.traceFrame("frame_delivered",
-            { width: frame.width, height: frame.height, reason: "capture_view" },
-            frame.url);
-          pushChat("meta", "sent a fresh frame to the model");
+          pushChat("meta", frames.length > 1
+            ? "sent fresh Cam 1 + Cam 2 frames to the model"
+            : "sent a fresh frame to the model");
         }
       }
     }
@@ -2376,13 +2869,13 @@ async function sendChat() {
   updateSendButton();
   pushChat("user", text);
   const content = [{ type: "text", text: text }];
-  const frame = grabFrame();
-  if (frame) content.push({ type: "image_url", image_url: { url: frame.url } });
-  // The frame is traced here, before any pruning can drop it: this is the
-  // exact image the model was shown for this task (§4.3).
+  const frames = grabFrames();
+  frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
+  const primary = frames[0] || null;
   RebotTrace.traceFrame("user_message",
-    { text: text, width: frame ? frame.width : null, height: frame ? frame.height : null },
-    frame ? frame.url : null);
+    { text: text, cameras: frames.map((f) => f.camera),
+      width: primary ? primary.width : null, height: primary ? primary.height : null },
+    primary ? primary.url : null);
   CHAT.history.push({ role: "user", content: content });
   await runAgent();
 }
@@ -2483,7 +2976,7 @@ function checkStream() {
 video.addEventListener("resize", checkStream);
 window.addEventListener("orientationchange", checkStream);
 
-async function connect() {
+async function connectCam1() {
   if (pc) return;
   connectButton.disabled = true;
   setState("connecting", "wait");
@@ -2496,6 +2989,7 @@ async function connect() {
   };
   connection.onconnectionstatechange = () => {
     setState(connection.connectionState, connection.connectionState === "connected" ? "ok" : "wait");
+    renderCamBadges();
     if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
       hint.hidden = false;
       hint.textContent = "media did not arrive - check UDP 8189 between the phone and this host";
@@ -2505,6 +2999,8 @@ async function connect() {
     setState(video.videoWidth + "x" + video.videoHeight, "ok");
     pinStream();          // this connection's geometry, for the rest of its life
     streamWarned = "";
+    renderCamBadges();
+    reachOverlay.ensureLoaded().catch(() => {});
   }, { once: true });
 
   try {
@@ -2524,15 +3020,76 @@ async function connect() {
     setState("failed", "");
     hint.hidden = false;
     hint.textContent = String(error.message || error);
-    await disconnect();
+    await disconnectCam1();
   } finally {
     if (pc) connectButton.disabled = true;
     else renderHost();
+    renderCamBadges();
   }
 }
 
-async function disconnect() {
-  disconnectButton.disabled = true;
+async function connectCam2(silent) {
+  if (pc2) await disconnectCam2();
+  connect2Button.disabled = true;
+  connect2Button.textContent = "Cam 2…";
+  const connection = new RTCPeerConnection({ iceServers: [] });
+  pc2 = connection;
+  connection.addTransceiver("video", { direction: "recvonly" });
+  connection.ontrack = (event) => {
+    video2.srcObject = event.streams[0];
+    hint2.hidden = true;
+  };
+  connection.onconnectionstatechange = () => {
+    renderCamBadges();
+    if (connection.connectionState === "connected") {
+      connect2Button.textContent = "Reconnect Cam 2";
+      disconnectButton.disabled = false;
+    } else if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
+      hint2.hidden = false;
+      hint2.innerHTML = HINT2_START_HTML;
+    }
+  };
+  video2.addEventListener("loadedmetadata", () => {
+    renderCamBadges();
+    renderMarkersOnCam2();
+    reachOverlay2.ensureLoaded().catch(() => {});
+  }, { once: true });
+
+  try {
+    await connection.setLocalDescription(await connection.createOffer());
+    await waitForIce(connection, 2500);
+    const response = await RebotApi.request("/whep2", {
+      method: "POST",
+      headers: { "Content-Type": "application/sdp" },
+      body: connection.localDescription.sdp,
+    }, () => state.token);
+    if (!response.ok) throw new Error("whep2 " + response.status + ": " + (await response.text()).slice(0, 120));
+    sessionUrl2 = response.headers.get("Location");
+    await connection.setRemoteDescription({ type: "answer", sdp: await response.text() });
+    connect2Button.textContent = "Reconnect Cam 2";
+    disconnectButton.disabled = false;
+  } catch (error) {
+    await disconnectCam2();
+    hint2.hidden = false;
+    if (!silent) {
+      status("Cam 2 offline (" + String(error.message || error) + ")", "warn");
+    }
+  } finally {
+    connect2Button.disabled = false;
+    if (!pc2) connect2Button.textContent = "Cam 2";
+    renderCamBadges();
+  }
+}
+
+async function connect() {
+  // Connect Cam 1 and (in dual view) Cam 2 in parallel; Cam 2 being offline
+  // never blocks Cam 1.
+  const tasks = [connectCam1()];
+  if (state.dualView) tasks.push(connectCam2(true));
+  await Promise.allSettled(tasks);
+}
+
+async function disconnectCam1() {
   const connection = pc;
   const url = sessionUrl;
   pc = null;
@@ -2553,27 +3110,109 @@ async function disconnect() {
       } catch (error) { /* best effort */ }
     }
   }
-  setState("idle", "");
-  renderHost();
 }
 
+async function disconnectCam2() {
+  const connection = pc2;
+  const url = sessionUrl2;
+  pc2 = null;
+  sessionUrl2 = null;
+  video2.srcObject = null;
+  if (connection) {
+    try { connection.close(); } catch (error) { /* already closed */ }
+  }
+  if (url) {
+    const session = String(url).split("/").filter(Boolean).pop();
+    if (session) {
+      try {
+        await RebotApi.request("/whep2/" + encodeURIComponent(session), {
+          method: "DELETE",
+        }, () => state.token);
+      } catch (error) { /* best effort */ }
+    }
+  }
+  connect2Button.textContent = "Cam 2";
+}
+
+async function disconnect() {
+  disconnectButton.disabled = true;
+  await Promise.allSettled([disconnectCam1(), disconnectCam2()]);
+  setState("idle", "");
+  renderHost();
+  renderCamBadges();
+}
+
+async function fitCam2Rig() {
+  fitCam2Button.disabled = true;
+  fitCam2Button.textContent = "Fitting Cam 2…";
+  try {
+    const payload = { camera: "cam2" };
+    const raw = grabRawFrame("cam2");
+    if (raw && raw.url) {
+      payload.frame_b64 = raw.url;
+      const t = streamTurnFor("cam2");
+      if (Number.isFinite(Number(t))) payload.turn = t;
+    }
+    const resp = await api("/capture/pose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok || !data.written) {
+      throw new Error(data.error
+        || ((data.marker && data.marker.error) || "could not solve Cam 2 rig from base tag"));
+    }
+    if (window.RebotConfig) RebotConfig.invalidate();
+    window.dispatchEvent(new CustomEvent("rebot:rig", { detail: { camera: "cam2" } }));
+    setCamMode("cam2", "fixed", false);
+    const rms = data.marker && Number.isFinite(Number(data.marker.rms_px))
+      ? (" · rms " + Number(data.marker.rms_px).toFixed(2) + " px") : "";
+    status("Cam 2 fixed rig fitted from base tag" + rms, "good");
+  } catch (err) {
+    status("Fit Cam 2 rig failed: " + err.message, "bad");
+  } finally {
+    fitCam2Button.disabled = false;
+    fitCam2Button.textContent = "Fit Cam 2 rig";
+    renderCamBadges();
+  }
+}
+
+video2.addEventListener("resize", () => { renderCamBadges(); renderMarkersOnCam2(); });
+window.addEventListener("resize", () => renderMarkersOnCam2());
+
 connectButton.addEventListener("click", connect);
+connect2Button.addEventListener("click", () => connectCam2(false));
+fitCam2Button.addEventListener("click", fitCam2Rig);
 disconnectButton.addEventListener("click", disconnect);
 moveButton.addEventListener("click", () => { runSequence(true); });
 undoButton.addEventListener("click", () => { runSequence(true, { reverse: true }); });
+viewModeButton.addEventListener("click", () => {
+  state.dualView = !state.dualView;
+  stagesBox.classList.toggle("dual", state.dualView);
+  viewModeButton.textContent = state.dualView ? "View: Dual" : "View: Cam 1";
+  viewModeButton.classList.toggle("on", state.dualView);
+  if (state.dualView && !pc2 && pc) connectCam2(true);
+  renderMarkersOnCam2();
+});
+cam1ModeButton.addEventListener("click", () => {
+  if (state.busy) return;
+  setCamMode("cam1", state.cam1Mode === "fixed" ? "handheld" : "fixed", true);
+});
+cam2ModeButton.addEventListener("click", () => {
+  if (state.busy) return;
+  setCamMode("cam2", state.cam2Mode === "fixed" ? "handheld" : "fixed", true);
+});
 reachButton.addEventListener("click", () => {
   const on = reachOverlay.toggle();
+  if (reachOverlay2.visible !== on) reachOverlay2.toggle();
   reachButton.textContent = "Reach: " + (on ? "on" : "off");
   reachButton.classList.toggle("on", on);
   if (!on) {
     status("reach band off", "warn");
     return;
   }
-  const fixed = Boolean(state.health && state.health.rig);
-  status(fixed
-    ? "reach band on: the shaded ring is where a point can be planned"
-    : "reach band needs a fixed rig: press Rig, or run calibrate_extrinsics.py --auto",
-    fixed ? "good" : "warn");
+  status("reach band on (Cam 1: " + state.cam1Mode + ", Cam 2: " + state.cam2Mode + ")", "good");
 });
 gripperModeButton.addEventListener("click", () => {
   if (state.busy) {
@@ -2624,12 +3263,131 @@ clearButton.addEventListener("click", () => {
   renderAction();
 });
 
+const fusedView = window.FusedView ? window.FusedView.create({
+  canvas: fusedCanvas,
+  initialMode: state.fusedMode === "topdown" ? "topdown" : "3d",
+  getConfig: () => (window.RebotConfig ? window.RebotConfig.get() : null),
+  getCameras: () => {
+    const cfg = window.RebotConfig ? window.RebotConfig.get() : null;
+    const c1 = cfg && cfg.cameras && cfg.cameras.cam1 ? cfg.cameras.cam1 : cfg;
+    const c2 = cfg && cfg.cameras && cfg.cameras.cam2 ? cfg.cameras.cam2 : null;
+    return [
+      {
+        key: "cam1",
+        video: video,
+        calibration: (c1 && c1.calibration) || (cfg && cfg.calibration) || null,
+        T: reachOverlay.getPose() || (c1 && c1.T_base_cam) || (cfg && cfg.T_base_cam) || null,
+        turn: streamTurnFor("cam1"),
+      },
+      {
+        key: "cam2",
+        video: video2,
+        calibration: (c2 && c2.calibration) || (cfg && cfg.calibration) || null,
+        T: reachOverlay2.getPose() || (c2 && c2.T_base_cam) || null,
+        turn: streamTurnFor("cam2"),
+      },
+    ];
+  },
+  getMarkers: () => markersOverlay.targets,
+  getHeight: () => heightControl.height,
+  getToolAxis: () => currentToolAxis(),
+  getArmJoints: () => state.armPoseQ,
+  onPick: async (picked) => {
+    if (!picked || !Array.isArray(picked.tip)) return;
+    if (state.tapMode === "markers") {
+      if (markersOverlay.viaMode) markersOverlay.addViaTip(picked.tip);
+      else markersOverlay.addTip(picked.tip, { camera: "fused" });
+      return;
+    }
+    try {
+      const resp = await api("/sequence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targets: [{ tip: picked.tip, action: "hover" }],
+          options: gripperPlanOptions(),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) throw new Error(data.error || ("plan failed: " + resp.status));
+      const pt = picked.tip.map((v) => Number(v).toFixed(3)).join(", ");
+      status("fused plan ok: tip [" + pt + "] m (switch to Tap: markers to queue & move)", "good");
+    } catch (err) {
+      status("fused plan failed: " + err.message, "bad");
+    }
+  },
+}) : null;
+
+function applyFusedMode() {
+  const on = state.fusedMode !== "off";
+  stagesBox.classList.toggle("with-fused", on);
+  fusedModeButton.textContent = "Fused: "
+    + (state.fusedMode === "3d" ? "3D" : (state.fusedMode === "topdown" ? "Top-down" : "Off"));
+  fusedModeButton.classList.toggle("on", on);
+  fusedTopBtn.classList.toggle("on", state.fusedMode === "topdown");
+  fused3dBtn.classList.toggle("on", state.fusedMode === "3d");
+  if (fusedView) {
+    if (on) {
+      fusedView.setMode(state.fusedMode);
+      fusedView.start();
+    } else {
+      fusedView.stop();
+    }
+  }
+  renderMarkersOnCam2();
+}
+
+fusedModeButton.addEventListener("click", () => {
+  state.fusedMode = state.fusedMode === "3d" ? "topdown"
+    : (state.fusedMode === "topdown" ? "off" : "3d");
+  applyFusedMode();
+});
+fusedTopBtn.addEventListener("click", () => {
+  state.fusedMode = "topdown";
+  applyFusedMode();
+});
+fused3dBtn.addEventListener("click", () => {
+  state.fusedMode = "3d";
+  applyFusedMode();
+});
+fusedSrcBtn.addEventListener("click", () => {
+  if (!fusedView) return;
+  const next = fusedView.source === "fused" ? "cam1"
+    : (fusedView.source === "cam1" ? "cam2" : "fused");
+  fusedView.setSource(next);
+  fusedSrcBtn.textContent = "Source: "
+    + (next === "fused" ? "Fused" : (next === "cam1" ? "Cam 1" : "Cam 2"));
+  fusedSrcBtn.classList.toggle("on", next === "fused");
+});
+fusedResetBtn.addEventListener("click", () => {
+  if (fusedView) fusedView.resetCamera();
+});
+
+async function posePollLoop() {
+  if (state.fusedMode !== "off" && document.visibilityState === "visible") {
+    try {
+      const resp = await api("/pose");
+      if (resp.ok) {
+        const data = await resp.json();
+        const q = data && data.pose && Array.isArray(data.pose.q) ? data.pose.q : null;
+        if (q && q.length >= 6) state.armPoseQ = q.slice(0, 6);
+      }
+    } catch (_err) {
+      // Edge/planner offline; keep last pose or omit arm rendering cleanly.
+    }
+  }
+  setTimeout(posePollLoop, 1500);
+}
+
 initToken();
 RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
 RebotTrace.trace("session_start", { page: location.pathname });
 applyTapMode();
+applyFusedMode();
 renderAgent();
 healthLoop();
+if (window.RebotConfig) window.RebotConfig.load(() => state.token).catch(() => {});
+posePollLoop();
 </script>
 </body>
 </html>

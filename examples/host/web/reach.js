@@ -66,6 +66,11 @@
     // solves the tag. A fitted rig being present no longer forces fixed mode,
     // so the phone's Camera chip can switch without a server restart.
     const mode = options.mode || (() => "fixed");
+    const getCameraKey = typeof options.cameraKey === "function"
+      ? options.cameraKey
+      : () => (options.cameraKey || "cam1");
+    const trackWhenHidden = Boolean(options.trackWhenHidden);
+    const onPose = typeof options.onPose === "function" ? options.onPose : function () {};
     const isFixed = () => mode() === "fixed";
     const context = canvas.getContext("2d");
     const useEkf = POSE_FILTER !== "tag" && Boolean(window.RebotEkf);
@@ -84,7 +89,41 @@
     let lastError = "";
     let detector = null;            // browser ArUco, handheld only
     let livePose = null;            // T_base_cam from the base tag, this frame
+    let liveTagId = null;
+    let liveTagMode = "";
     let liveAt = 0;
+
+    function camConfig() {
+      if (!config) return null;
+      const key = getCameraKey();
+      if (config.cameras && config.cameras[key]) {
+        return config.cameras[key];
+      }
+      return key === "cam1" ? config : null;
+    }
+
+    function camCalibration() {
+      const cc = camConfig();
+      return (cc && cc.calibration) || (config && config.calibration) || null;
+    }
+
+    function camFixedPose() {
+      const cc = camConfig();
+      if (cc && cc.T_base_cam) return cc.T_base_cam;
+      return (getCameraKey() === "cam1" && config && config.T_base_cam) || null;
+    }
+
+    function configuredMarkers() {
+      if (!config) return [];
+      if (Array.isArray(config.markers) && config.markers.length) {
+        return config.markers.filter((m) => m && Array.isArray(m.at));
+      }
+      return config.marker && Array.isArray(config.marker.at) ? [config.marker] : [];
+    }
+
+    function shouldTrack() {
+      return (visible || trackWhenHidden) && Boolean(config) && !isFixed();
+    }
     let detectTimer = null;
     let detectFrame = 0;
     let detectMisses = 0;
@@ -270,12 +309,13 @@
     }
 
     function frameCamera() {
+      const cal = camCalibration();
+      if (!cal) throw new Error("camera calibration is missing");
       if (frameTurn() % 2) {
         // A quarter turn: the calibrated grid is the frame's grid turned back.
-        return makeCamera(config.calibration, config.calibration.image_size[0],
-          config.calibration.image_size[1]);
+        return makeCamera(cal, cal.image_size[0], cal.image_size[1]);
       }
-      return makeCamera(config.calibration, video.videoWidth, video.videoHeight);
+      return makeCamera(cal, video.videoWidth, video.videoHeight);
     }
 
     function projectToFrame(camera, pose, point) {
@@ -283,7 +323,8 @@
       if (!pixel) return null;
       const turn = frameTurn();
       if (!turn) return pixel;
-      const calibration = config.calibration.image_size;
+      const cal = camCalibration();
+      const calibration = cal.image_size;
       if (turn % 2) {
         // An odd turn projects on the calibration grid, so the mapped pixel is
         // in the *turned calibration* size. The canvas is sized to the
@@ -666,24 +707,32 @@
     }
 
     function startDetection() {
-      if (!visible || !config || isFixed()) return;
-      if (!config.marker || !window.ArucoPose) return;
-      if (config.marker.id !== 0 || (config.marker.dictionary
-        && config.marker.dictionary !== "4x4_50")) {
-        lastError = "browser pose needs a 4x4_50 id 0 tag; fit a fixed rig instead";
-        drawEmpty(lastError);
+      if (!shouldTrack()) return;
+      const markers = configuredMarkers();
+      if (!markers.length || !window.ArucoPose) return;
+      const supportedIds = window.ArucoPose.TAG_BITS_BY_ID || { 0: true };
+      const supported = markers.filter((m) => {
+        const id = Number(m.id || 0);
+        const dictOk = !m.dictionary || m.dictionary === "4x4_50";
+        return dictOk && Object.prototype.hasOwnProperty.call(supportedIds, id);
+      });
+      if (!supported.length) {
+        lastError = "browser pose needs 4x4_50 tag ids 0–7; fit a fixed rig instead";
+        if (visible) drawEmpty(lastError);
         return;
       }
+      const cal = camCalibration();
+      if (!cal) return;
       if (!detector) {
         detector = window.ArucoPose.create({
           video: video,
-          calibration: config.calibration,
-          marker: config.marker,
+          calibration: cal,
+          markers: supported,
           planeZ: Number(config.plane_z),
         });
       }
       startMotion();
-      if (livePose) startAnimation();
+      if (visible && livePose) startAnimation();
       if (detectTimer || detectFrame) {
         // The camera may have just produced its first frame after the overlay
         // was switched on; restart the grace rather than clearing immediately.
@@ -699,7 +748,7 @@
       lossLogged = false;
 
       function scheduleDetect() {
-        if (!visible || !config || isFixed() || detectTimer || detectFrame) return;
+        if (!shouldTrack() || detectTimer || detectFrame) return;
         if (typeof video.requestVideoFrameCallback === "function") {
           // One tag solve per camera frame, not a fixed 320 ms timer: the
           // absolute anchor is then only one frame old when the phone moves.
@@ -715,7 +764,7 @@
       function tick() {
         detectTimer = null;
         detectFrame = 0;
-        if (!visible || !config || isFixed()) return;
+        if (!shouldTrack()) return;
         if (video.videoWidth && video.videoHeight) {
           let found = null;
           try {
@@ -726,11 +775,16 @@
           if (found && found.T_base_cam) {
             applyTagPose(found.T_base_cam);
             livePose = found.T_base_cam;
+            liveTagId = Number.isFinite(Number(found.id)) ? Number(found.id) : 0;
+            liveTagMode = (found.marker && found.marker.mode) || "";
             liveAt = Date.now();
             detectMisses = 0;
             lossLogged = false;
-            startAnimation();
-            draw();
+            onPose(getPoseInfo());
+            if (visible) {
+              startAnimation();
+              draw();
+            }
           } else {
             detectMisses += 1;
             // A single missed frame is normal (blur, a hand, a bad angle).
@@ -738,20 +792,47 @@
             // left over from a camera that moved is worse than no band.
             if (detectMisses > 2 && Date.now() - liveAt > 3000) {
               livePose = null;
+              liveTagId = null;
+              liveTagMode = "";
               lastPose = null;
-              if (!lossLogged) {
+              onPose(getPoseInfo());
+              if (!lossLogged && visible) {
                 lossLogged = true;
                 status("reach overlay: base tag not seen for 3 s; band hidden", "warn");
               }
               stopAnimation();
               baseCamera = null;
-              clearCanvas();
+              if (visible) clearCanvas();
             }
           }
         }
         scheduleDetect();
       }
       tick();
+    }
+
+    function activePose() {
+      if (!config) return null;
+      const fixed = isFixed();
+      if (fixed) return camFixedPose();
+      const live = livePose && (Date.now() - liveAt) < 3000;
+      return live ? predictedPose() : (lastPose || null);
+    }
+
+    function getPoseInfo() {
+      const fixed = isFixed();
+      const fixedPose = camFixedPose();
+      const live = !fixed && Boolean(livePose) && (Date.now() - liveAt) < 3000;
+      const chosen = fixed ? fixedPose : (live ? predictedPose() : (lastPose || null));
+      return {
+        cameraKey: getCameraKey(),
+        mode: fixed ? "fixed" : "handheld",
+        pose: chosen,
+        live: live,
+        tagId: live ? liveTagId : null,
+        tagMode: live ? liveTagMode : "",
+        fixedAvailable: Boolean(fixedPose),
+      };
     }
 
     function draw() {
@@ -770,13 +851,13 @@
       }
       const fixed = isFixed();
       const live = !fixed && livePose && (Date.now() - liveAt) < 3000;
-      const chosen = fixed ? config.T_base_cam : (live ? predictedPose() : (lastPose || null));
+      const chosen = activePose();
       if (!chosen) {
         drawEmpty(poseHint || (fixed
-          ? "no fixed rig fitted: fit one with Rig"
-          : (config.marker
-            ? "point the camera at the base tag"
-            : "fit a fixed rig or configure the base tag")));
+          ? "no fixed rig fitted (" + getCameraKey() + "): fit one with Rig"
+          : (configuredMarkers().length
+            ? "point the camera at a base tag"
+            : "fit a fixed rig or configure a base tag")));
         return;
       }
       const pose = matrixPose(chosen);
@@ -788,30 +869,38 @@
         drawEmpty(error.message);
         return;
       }
+      const tagNote = liveTagId !== null
+        ? "tag #" + liveTagId + (liveTagMode ? " " + liveTagMode : "")
+        : "base tag";
       const label = fixed ? "fixed rig"
-        : (live ? (useEkf ? "base tag + EKF" : "base tag")
+        : (live ? (useEkf ? tagNote + " + EKF" : tagNote)
           : (lastPoseLabel || "last tap"));
       drawBand(camera, pose, label);
     }
 
     async function apply() {
-      if (!visible) return;
+      if (!visible && !trackWhenHidden) return;
       if (loading) return;
       loading = true;
       stopDetection();
       clearHeightTimer();
       livePose = null;
+      liveTagId = null;
+      liveTagMode = "";
       baseCamera = null;
       try {
         await load();
         detector = null;
         lastError = "";
-        draw();
+        if (visible) draw();
         startDetection();
+        onPose(getPoseInfo());
       } catch (error) {
         lastError = error.message;
-        status("reach overlay: " + error.message, "bad");
-        drawEmpty("reach overlay: " + error.message);
+        if (visible) {
+          status("reach overlay: " + error.message, "bad");
+          drawEmpty("reach overlay: " + error.message);
+        }
       } finally {
         loading = false;
       }
@@ -826,10 +915,16 @@
         if (!config || !isFixed()) requestMotionPermission();
         apply();
       } else {
-        stopDetection();
+        if (!trackWhenHidden) {
+          stopDetection();
+          livePose = null;
+          liveTagId = null;
+          liveTagMode = "";
+          baseCamera = null;
+        } else {
+          stopAnimation();
+        }
         clearHeightTimer();
-        livePose = null;
-        baseCamera = null;
         context.clearRect(0, 0, canvas.width, canvas.height);
       }
       return visible;
@@ -839,6 +934,7 @@
       if (!Array.isArray(T) || T.length < 4 || !Array.isArray(T[2])) return;
       lastPose = T;
       lastPoseLabel = label || "last tap";
+      onPose(getPoseInfo());
       if (visible && !isFixed()) draw();
     }
 
@@ -849,8 +945,12 @@
       new ResizeObserver(() => { if (visible) draw(); }).observe(canvas);
     }
     video.addEventListener("loadedmetadata", () => {
-      if (!visible) return;
-      draw();
+      if (!visible && !trackWhenHidden) return;
+      if (!config && trackWhenHidden) {
+        apply();
+        return;
+      }
+      if (visible) draw();
       startDetection();
     });
     video.addEventListener("resize", () => { if (visible) draw(); });
@@ -858,12 +958,15 @@
       // The camera was stopped: do not leave the last band over a black stage.
       stopDetection();
       livePose = null;
+      liveTagId = null;
+      liveTagMode = "";
       baseCamera = null;
+      onPose(getPoseInfo());
       if (visible) drawEmpty("start the camera first");
     });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
-        if (visible) startDetection();
+        if (visible || trackWhenHidden) startDetection();
       } else {
         stopDetection();
       }
@@ -871,24 +974,23 @@
     // The rig panel can fit a camera after this page loaded; use it at once.
     window.addEventListener("rebot:rig", () => {
       if (configStore) configStore.invalidate();
-      if (!visible) return;
       stopDetection();
       clearHeightTimer();
       detector = null;
       livePose = null;
+      liveTagId = null;
+      liveTagMode = "";
       baseCamera = null;
       config = null;
       band = null;
       bandKey = "";
-      apply();
+      if (visible || trackWhenHidden) apply();
     });
 
     function projectPoint(point) {
       if (!config || !Array.isArray(point) || point.length < 3) return null;
       if (!video.videoWidth || !video.videoHeight) return null;
-      const fixed = isFixed();
-      const live = !fixed && livePose && (Date.now() - liveAt) < 3000;
-      const chosen = fixed ? config.T_base_cam : (live ? predictedPose() : null);
+      const chosen = activePose();
       if (!chosen) return null;
       try {
         const camera = frameCamera();
@@ -899,15 +1001,19 @@
       }
     }
 
-    async function projectPointLoaded(point) {
-      // The agent's arm_to_pixel must work without the overlay toggled on:
-      // projectPoint reads the private `config`, which apply() only fills
-      // while visible. Load it on demand (no band recompute -- projection
-      // needs the rig, not a reachable band at the current height).
+    async function ensureLoaded() {
       if (!config) {
         if (!configStore) throw new Error("the reach config loader is not loaded");
         config = await configStore.load(token);
       }
+      if (trackWhenHidden && !isFixed() && video.videoWidth && video.videoHeight) {
+        startDetection();
+      }
+      return config;
+    }
+
+    async function projectPointLoaded(point) {
+      await ensureLoaded();
       return projectPoint(point);
     }
 
@@ -915,7 +1021,11 @@
       toggle: toggle,
       // The page's camera mode changed: restart detection/pose selection.
       refresh: apply,
+      ensureLoaded: ensureLoaded,
       setPose: setPose,
+      getPose: activePose,
+      getPoseInfo: getPoseInfo,
+      getConfig: () => config,
       projectPoint: projectPoint,
       projectPointLoaded: projectPointLoaded,
       setHeight: setHeight,

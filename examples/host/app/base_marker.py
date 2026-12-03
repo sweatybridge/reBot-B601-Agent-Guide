@@ -47,6 +47,21 @@ BRANCH_RMS_TOL_PX = 0.5
 STANDARD_AT = (0.000, 0.047, 0.043)
 STANDARD_HEADING_DEG = 90.0
 
+# Dual vertical tags on opposite faces of the base column (+y: id 0, -y: id 1)
+# so cameras on opposite sides of the table each see a tag face-on without
+# ever risking a 180-deg pose flip.
+STANDARD_DUAL_VERTICAL = (
+    {"at": (0.000, 0.047, 0.043), "yaw": math.radians(90.0), "size_m": SIZE_M,
+     "id": 0, "mode": "vertical"},
+    {"at": (0.000, -0.047, 0.043), "yaw": math.radians(-90.0), "size_m": SIZE_M,
+     "id": 1, "mode": "vertical"},
+)
+# Single face-up tag lying flat on the base/table (+z out of printed face).
+STANDARD_FLAT = (
+    {"at": (0.000, 0.000, 0.000), "yaw": 0.0, "size_m": SIZE_M,
+     "id": 0, "mode": "flat"},
+)
+
 
 class MarkerError(Exception):
     """The marker was not found, or its pose could not be solved."""
@@ -81,6 +96,44 @@ def detect(image, marker_id=MARKER_ID):
         if int(found) == int(marker_id):
             return corners[index].reshape(4, 2).astype(float)
     raise MarkerError("found %s but not id %d" % (list(ids.flatten()), marker_id))
+
+
+def detect_all(image, marker_ids=None):
+    """Detect all ArUco 4x4_50 markers in `image`, optionally filtered by `marker_ids`.
+
+    Returns a list of `{"id": int, "corners": 4x2 float, "area_px": float}` sorted
+    largest-first (most reliable PnP geometry first).
+    """
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    parameters = cv2.DetectorParameters() if hasattr(cv2, "DetectorParameters") else cv2.aruco.DetectorParameters()
+    refine = getattr(cv2.aruco, "CORNER_REFINE_SUBPIX", None)
+    if refine is not None:
+        parameters.cornerRefinementMethod = refine
+    detector = cv2.aruco.ArucoDetector(_dictionary(), parameters)
+    corners, ids, _rejected = detector.detectMarkers(gray)
+    if ids is None or len(ids) == 0:
+        return []
+    allowed = None if marker_ids is None else {int(i) for i in marker_ids}
+    found = []
+    seen_ids = set()
+    for index, raw_id in enumerate(ids.flatten()):
+        mid = int(raw_id)
+        if allowed is not None and mid not in allowed:
+            continue
+        pts = corners[index].reshape(4, 2).astype(float)
+        area = float(abs(cv2.contourArea(pts.astype(np.float32))))
+        found.append({"id": mid, "corners": pts, "area_px": area})
+        seen_ids.add(mid)
+    # Keep the largest instance per id, sorted largest-first overall.
+    found.sort(key=lambda item: item["area_px"], reverse=True)
+    deduped = []
+    used = set()
+    for item in found:
+        if item["id"] in used:
+            continue
+        used.add(item["id"])
+        deduped.append(item)
+    return deduped
 
 
 def object_points(size_m=SIZE_M):
@@ -299,29 +352,234 @@ def camera_pose(image, K, dist, at, yaw=0.0, size_m=SIZE_M, marker_id=MARKER_ID,
     return matrix
 
 
-def parse_spec(text, size_m=SIZE_M):
-    """`{"at", "yaw", "size_m", "id"}` from "x,y,z[,yaw[,id]]", or None when empty.
+def normalize_markers(markers, default_mode="vertical", default_size_m=SIZE_M):
+    """Normalize one marker dict or a sequence of marker dicts into a clean list."""
+    if markers is None:
+        return []
+    items = [markers] if isinstance(markers, dict) else list(markers)
+    out = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("at") is None:
+            continue
+        mode = str(item.get("mode") or default_mode).strip().lower()
+        if mode not in ("flat", "vertical"):
+            raise MarkerError("marker mode must be 'flat' or 'vertical', got %r" % (mode,))
+        yaw = item.get("yaw")
+        if yaw is None and item.get("yaw_deg") is not None:
+            yaw = math.radians(float(item["yaw_deg"]))
+        out.append({
+            "at": tuple(float(v) for v in item["at"]),
+            "yaw": 0.0 if yaw is None else float(yaw),
+            "size_m": float(item.get("size_m", default_size_m)),
+            "id": None if item.get("id") is None else int(item["id"]),
+            "mode": mode,
+        })
+    return out
 
-    Empty means the plate has no tag, which leaves the tap path in charge. A typo
-    is an error at startup rather than a wrong calibration later.
+
+def camera_solve_markers(image, K, dist, markers, default_mode="vertical"):
+    """Solve `T_base_cam` using 1..N configured base markers (flat and/or vertical).
+
+    - When 1 configured tag is visible, solves with that tag's exact `T_base_marker`
+      (and mirror-branch rescue).
+    - When >=2 configured tags are visible simultaneously, solves a joint
+      non-planar multi-tag PnP directly in the robot base frame (initialized from
+      the largest tag's single-tag pose), eliminating planar mirror ambiguity.
     """
-    text = str(text or "").strip()
-    if not text:
+    specs = normalize_markers(markers, default_mode=default_mode)
+    if not specs:
+        raise MarkerError("no base markers configured")
+    by_id = {}
+    wildcard = None
+    for spec in specs:
+        if spec["id"] is None:
+            if wildcard is None:
+                wildcard = spec
+        else:
+            by_id[spec["id"]] = spec
+
+    detected = detect_all(image, marker_ids=(None if wildcard is not None else by_id.keys()))
+    matched = []
+    for det in detected:
+        spec = by_id.get(det["id"], wildcard)
+        if spec is not None:
+            matched.append((det, spec))
+    if not matched:
+        wanted = sorted(by_id.keys())
+        raise MarkerError("none of the configured base markers %s were found in frame"
+                          % (wanted if wanted else ["any"],))
+
+    # Solve each visible tag individually to get a clean above-plane seed + fallback.
+    single_solves = []
+    last_err = None
+    for det, spec in matched:
+        try:
+            mat, ev = camera_solve(
+                image, K, dist,
+                at=spec["at"], yaw=spec["yaw"], size_m=spec["size_m"],
+                marker_id=det["id"], mode=spec["mode"],
+            )
+            ev = dict(ev)
+            ev["mode"] = spec["mode"]
+            ev["ids"] = [int(det["id"])]
+            ev["multi_tag"] = False
+            single_solves.append((det, spec, mat, ev))
+        except MarkerError as exc:
+            last_err = exc
+    if not single_solves:
+        raise last_err or MarkerError("no visible base marker solved")
+
+    # Prefer above-plane solves with largest apparent area (tightest angular conditioning).
+    above = [item for item in single_solves if float(item[2][2, 3]) > 0.0]
+    pool = above if above else single_solves
+    best_det, best_spec, best_T, best_ev = max(
+        pool, key=lambda item: (item[0]["area_px"], -item[3]["rms_px"])
+    )
+
+    # Joint multi-tag PnP when >=2 distinct configured tags are visible.
+    if len(single_solves) >= 2:
+        K_arr = np.asarray(K, dtype=float).reshape(3, 3)
+        dist_arr = np.asarray(dist, dtype=float).reshape(-1)
+        obj_all = []
+        img_all = []
+        ids_all = []
+        for det, spec, _mat, _ev in single_solves:
+            T_bm = base_from_marker(spec["at"], spec["yaw"], mode=spec["mode"])
+            local_pts = object_points(spec["size_m"])
+            base_pts = (T_bm[:3, :3] @ local_pts.T).T + T_bm[:3, 3]
+            obj_all.append(base_pts)
+            img_all.append(det["corners"])
+            ids_all.append(int(det["id"]))
+        obj_pts = np.vstack(obj_all).astype(np.float64)
+        img_pts = np.vstack(img_all).astype(np.float64)
+        T_cb_init = np.linalg.inv(best_T)
+        rvec_init, _ = cv2.Rodrigues(T_cb_init[:3, :3])
+        tvec_init = T_cb_init[:3, 3].reshape(3, 1)
+        try:
+            ok, rvec, tvec = cv2.solvePnP(
+                obj_pts, img_pts, K_arr, dist_arr,
+                rvec=rvec_init.copy(), tvec=tvec_init.copy(),
+                useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+            if ok:
+                try:
+                    rvec, tvec = cv2.solvePnPRefineLM(
+                        obj_pts, img_pts.reshape(-1, 1, 2), K_arr, dist_arr,
+                        rvec.copy(), tvec.copy(),
+                    )
+                except cv2.error:
+                    pass
+                R_cb, _ = cv2.Rodrigues(rvec)
+                T_cb = np.eye(4)
+                T_cb[:3, :3] = R_cb
+                T_cb[:3, 3] = np.asarray(tvec, dtype=float).reshape(3)
+                T_bc = np.linalg.inv(T_cb)
+                projected, _ = cv2.projectPoints(obj_pts, rvec, tvec, K_arr, dist_arr)
+                errs = np.linalg.norm(projected.reshape(-1, 2) - img_pts, axis=1)
+                joint_rms = float(np.sqrt(np.mean(errs ** 2)))
+                if float(T_bc[2, 3]) > 0.0 and joint_rms <= max(best_ev["rms_px"] * 1.5, best_ev["rms_px"] + 1.5):
+                    joint_ev = dict(best_ev)
+                    joint_ev["rms_px"] = joint_rms
+                    joint_ev["ids"] = ids_all
+                    joint_ev["multi_tag"] = True
+                    return T_bc, joint_ev
+        except cv2.error:
+            pass
+
+    return best_T, best_ev
+
+
+def _parse_one_spec(text, size_m=SIZE_M, default_mode="vertical"):
+    """Parse one marker spec `'x,y,z[,yaw_deg[,id[,mode[,size_m]]]]'`."""
+    raw = str(text or "").strip()
+    if not raw:
         return None
-    parts = [piece for piece in text.replace(";", ",").split(",") if piece.strip()]
-    if len(parts) not in (3, 4, 5):
-        raise MarkerError("the marker position wants 'x,y,z[,yaw[,id]]' in metres and degrees, "
-                          "got %r" % text)
+    low = raw.lower()
+    if low == "flat":
+        item = dict(STANDARD_FLAT[0])
+        item["size_m"] = float(size_m)
+        return item
+    parts = [piece.strip() for piece in raw.split(",") if piece.strip()]
+    if len(parts) < 3 or len(parts) > 7:
+        raise MarkerError(
+            "marker spec wants 'x,y,z[,yaw[,id[,mode[,size_m]]]]' in metres and degrees, got %r"
+            % text)
     try:
-        values = [float(piece) for piece in parts]
+        x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
+        yaw = math.radians(float(parts[3])) if len(parts) >= 4 else 0.0
     except ValueError as error:
-        raise MarkerError("the marker position is not a number list: %r" % text) from error
-    # Degrees on the way in, radians internally: installers measure angles in
-    # degrees, and the rest of the code multiplies them into a rotation.
-    return {"at": (values[0], values[1], values[2]),
-            "yaw": math.radians(values[3]) if len(values) >= 4 else 0.0,
-            "size_m": float(size_m),
-            "id": int(values[4]) if len(values) >= 5 else None}
+        raise MarkerError("marker coordinates/yaw must be numbers: %r" % text) from error
+    marker_id = None
+    mode = str(default_mode or "vertical").strip().lower()
+    marker_size = float(size_m)
+    if len(parts) >= 5:
+        p5 = parts[4].lower()
+        if p5 in ("flat", "vertical"):
+            mode = p5
+        else:
+            try:
+                marker_id = int(float(parts[4]))
+            except ValueError as error:
+                raise MarkerError("marker id must be an integer or 'flat'/'vertical': %r" % text) from error
+    if len(parts) >= 6:
+        p6 = parts[5].lower()
+        if p6 in ("flat", "vertical"):
+            mode = p6
+        else:
+            raise MarkerError("marker mode must be 'flat' or 'vertical', got %r" % parts[5])
+    if len(parts) >= 7:
+        try:
+            marker_size = float(parts[6])
+        except ValueError as error:
+            raise MarkerError("marker size_m must be numeric: %r" % text) from error
+    return {"at": (x, y, z), "yaw": yaw, "size_m": marker_size, "id": marker_id, "mode": mode}
+
+
+def parse_specs(text, size_m=SIZE_M, default_mode="vertical"):
+    """Parse 0..N marker specs from env/CLI string, preset, or JSON list.
+
+    Accepted forms:
+      - empty -> []
+      - 'dual-vertical' -> 2 vertical tags on +y (id 0) and -y (id 1) of base column
+      - 'flat' -> 1 face-up flat tag on base/table (id 0)
+      - 'x,y,z[,yaw[,id[,mode[,size_m]]]]' -> single tag
+      - semicolon- or pipe-separated specs -> multiple tags, e.g.
+        '0,0.047,0.043,90,0,vertical;0,-0.047,0.043,-90,1,vertical'
+      - JSON array of marker objects
+    """
+    import json as _json
+
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    low = raw.lower()
+    if low in ("dual-vertical", "dual_vertical", "2-vertical"):
+        return [dict(m, size_m=float(size_m)) for m in STANDARD_DUAL_VERTICAL]
+    if low in ("flat", "single-flat", "single_flat", "face-up", "face_up"):
+        return [dict(m, size_m=float(size_m)) for m in STANDARD_FLAT]
+    if raw.startswith("["):
+        try:
+            parsed = _json.loads(raw)
+        except ValueError as error:
+            raise MarkerError("invalid JSON marker list: %s" % error) from error
+        return normalize_markers(parsed, default_mode=default_mode, default_size_m=size_m)
+    if "|" in raw:
+        chunks = [c.strip() for c in raw.split("|") if c.strip()]
+        return [_parse_one_spec(c, size_m=size_m, default_mode=default_mode) for c in chunks]
+    if ";" in raw:
+        semi_parts = [c.strip() for c in raw.split(";") if c.strip()]
+        # Multi-tag `;` delimiter when segments themselves carry commas (>=3 fields);
+        # preserve legacy single-tag `'x;y;z;yaw'` where each segment is one number.
+        if all("," in seg for seg in semi_parts):
+            return [_parse_one_spec(c, size_m=size_m, default_mode=default_mode) for c in semi_parts]
+        return [_parse_one_spec(raw.replace(";", ","), size_m=size_m, default_mode=default_mode)]
+    return [_parse_one_spec(raw, size_m=size_m, default_mode=default_mode)]
+
+
+def parse_spec(text, size_m=SIZE_M, default_mode="vertical"):
+    """`{"at", "yaw", "size_m", "id", "mode"}` from spec string, or None when empty."""
+    specs = parse_specs(text, size_m=size_m, default_mode=default_mode)
+    return specs[0] if specs else None
 
 
 def outer_size(inner_m, bits=4, border_modules=1):
@@ -336,7 +594,7 @@ def outer_size(inner_m, bits=4, border_modules=1):
     return float(inner_m) * modules / float(bits)
 
 
-def marker_grid(bits=4, border=1):
+def marker_grid(bits=4, border=1, marker_id=MARKER_ID):
     """The marker's modules: True where a module is black.
 
     `bits` payload modules inside `border` modules of black border, i.e. 6 x 6 for
@@ -344,13 +602,13 @@ def marker_grid(bits=4, border=1):
     from the dictionary.
     """
     modules = int(bits) + 2 * int(border)
-    bitmap = cv2.aruco.generateImageMarker(_dictionary(), int(MARKER_ID), modules * 8)
+    bitmap = cv2.aruco.generateImageMarker(_dictionary(), int(marker_id), modules * 8)
     step = 8
     return [[bool(bitmap[row * step + step // 2, column * step + step // 2] < 128)
              for column in range(modules)] for row in range(modules)]
 
 
-def sheet_pdf(path, size_m=SIZE_M, margin_m=0.015, bits=4, border=1):
+def sheet_pdf(path, size_m=SIZE_M, margin_m=0.015, bits=4, border=1, marker_id=MARKER_ID):
     """A one-page PDF with the marker at exactly `size_m` across.
 
     A PDF carries its own physical size, so the "printed at 100%" failure -- a tag
@@ -358,7 +616,7 @@ def sheet_pdf(path, size_m=SIZE_M, margin_m=0.015, bits=4, border=1):
     drawn as vector squares, so it prints clean at any resolution.
     """
     points = 72.0 / 25.4                     # millimetres to PDF points
-    grid = marker_grid(bits, border)
+    grid = marker_grid(bits, border, marker_id=marker_id)
     modules = len(grid)
     marker_mm = float(size_m) * 1000.0
     margin = float(margin_m) * 1000.0
@@ -412,9 +670,9 @@ def sheet_pdf(path, size_m=SIZE_M, margin_m=0.015, bits=4, border=1):
     return {"path": str(path), "page_mm": (page_w, page_h), "marker_mm": marker_mm}
 
 
-def marker_bitmap(size_m=SIZE_M, pixels_per_m=4000.0):
+def marker_bitmap(size_m=SIZE_M, pixels_per_m=4000.0, marker_id=MARKER_ID):
     """The marker as an image whose printed size is exactly `size_m`."""
     pixels = int(round(float(size_m) * float(pixels_per_m)))
     if pixels < 16:
         raise MarkerError("a %g mm marker is too small to render" % (1000.0 * size_m))
-    return cv2.aruco.generateImageMarker(_dictionary(), int(MARKER_ID), pixels)
+    return cv2.aruco.generateImageMarker(_dictionary(), int(marker_id), pixels)

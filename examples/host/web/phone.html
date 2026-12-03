@@ -178,6 +178,7 @@
     <button class="action small" id="undo" style="flex: 0 0 auto; min-width: 82px;" disabled>Undo</button>
   </div>
   <div class="row">
+    <button class="chip" id="streamSlot">Stream: Cam 1</button>
     <button class="chip" id="camera">Camera: handheld tag</button>
     <button class="chip" id="reach">Reach: off</button>
     <button class="chip" id="gripperMode">Gripper: horizontal</button>
@@ -250,6 +251,7 @@ const logBox = $("#log");
 const startButton = $("#start");
 const shotButton = $("#shot");
 const undoButton = $("#undo");
+const streamSlotButton = $("#streamSlot");
 const cameraButton = $("#camera");
 const calibButton = $("#calib");
 const liveButton = $("#live");
@@ -262,11 +264,20 @@ const reachCanvas = $("#reachCanvas");
 const markersContainer = $("#markers");
 const heightBadge = $("#heightBadge");
 
+const _urlCam = (new URLSearchParams(location.search).get("cam") || "").trim().toLowerCase();
+const _initCam = (_urlCam === "cam2" || _urlCam === "2" || _urlCam === "phone2")
+  ? "cam2"
+  : ((_urlCam === "cam1" || _urlCam === "1" || _urlCam === "phone")
+    ? "cam1"
+    : (localStorage.getItem("rebot.phone.cam") === "cam2" ? "cam2" : "cam1"));
+
 const state = {
   stream: null,
   track: null,
   pc: null,
   whipUrl: null,
+  whipPath: "/whip",
+  cameraKey: _initCam,
   wake: null,
   calib: false,
   topDown: false,
@@ -282,6 +293,16 @@ const state = {
   modeInitialized: false,
   rigFingerprint: null,
 };
+
+function whipEndpoint() {
+  return state.cameraKey === "cam2" ? "/whip2" : "/whip";
+}
+
+function updateStreamSlotChip() {
+  const is2 = state.cameraKey === "cam2";
+  streamSlotButton.textContent = is2 ? "Stream: Cam 2" : "Stream: Cam 1";
+  streamSlotButton.classList.toggle("on", is2);
+}
 
 /* ------------------------------------------------------------------ utils */
 
@@ -365,13 +386,16 @@ async function healthLoop() {
     const data = await response.json();
     state.health = data;
     // Follow the host's default once; after that the chip is in charge.
-    if (!state.modeInitialized && data.mode) {
+    const camHealth = (data.cameras && data.cameras[state.cameraKey]) || null;
+    const hostMode = (camHealth && camHealth.mode) || data.mode;
+    if (!state.modeInitialized && hostMode) {
       state.modeInitialized = true;
-      setCameraMode(data.mode, false);
+      setCameraMode(hostMode, false);
     }
     // A rig fitted from /live while this page was open: make its T_base_cam
     // visible to the reach overlay and to BrowserLocate without a reload.
-    const fingerprint = (data.rig && data.rig.fingerprint) || "";
+    const activeRig = state.cameraKey === "cam2" ? data.rig2 : data.rig;
+    const fingerprint = (activeRig && activeRig.fingerprint) || "";
     if (state.rigFingerprint === null) {
       state.rigFingerprint = fingerprint;
     } else if (fingerprint !== state.rigFingerprint) {
@@ -691,11 +715,12 @@ function screenAngle() {
 function cameraTurn() {
   const config = window.RebotConfig ? window.RebotConfig.get() : null;
   if (!config || !state.pinned) return undefined;
-  const known = config.stream_turn;
+  const camCfg = (config.cameras && config.cameras[state.cameraKey]) || config;
+  const known = camCfg.stream_turn;
   if (known && Number.isFinite(Number(known.turns))) {
     return (((Math.round(Number(known.turns)) % 4) + 4) % 4);
   }
-  const calibration = config.calibration || {};
+  const calibration = camCfg.calibration || config.calibration || {};
   const boardAngle = Number(calibration.orientation_deg);
   if (state.pinned.angle !== null && Number.isFinite(boardAngle)) {
     return (((Math.round((state.pinned.angle - boardAngle) / 90) % 4) + 4) % 4);
@@ -715,6 +740,7 @@ async function publishOrientation() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        camera: state.cameraKey,
         angle: state.pinned.angle,
         size: [state.pinned.width, state.pinned.height],
       }),
@@ -726,7 +752,7 @@ async function publishOrientation() {
         + "); restart the capture service", "warn");
       return;
     }
-    log("orientation published: " + state.pinned.angle + " deg, "
+    log("orientation published (" + state.cameraKey + "): " + state.pinned.angle + " deg, "
       + state.pinned.width + "x" + state.pinned.height, "");
   } catch (error) {
     log("could not publish the orientation: " + escapeHtml(explain(error)), "warn");
@@ -826,7 +852,9 @@ async function startPublish() {
   await pc.setLocalDescription(await pc.createOffer());
   await waitForIce(pc, 2500);
 
-  const response = await api("/whip", {
+  const endpoint = whipEndpoint();
+  state.whipPath = endpoint;
+  const response = await api(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/sdp" },
     body: pc.localDescription.sdp,
@@ -834,16 +862,17 @@ async function startPublish() {
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 160);
     stopPublish();
-    throw new Error("whip " + response.status + ": " + detail);
+    throw new Error(endpoint + " " + response.status + ": " + detail);
   }
   state.whipUrl = response.headers.get("Location");
   await pc.setRemoteDescription({ type: "answer", sdp: await response.text() });
-  log("publishing live preview to the host", "good");
+  log("publishing live preview to the host (" + state.cameraKey + " -> " + endpoint + ")", "good");
 }
 
 async function stopPublish() {
   const pc = state.pc;
   const url = state.whipUrl;
+  const basePath = state.whipPath || "/whip";
   state.pc = null;
   state.whipUrl = null;
   liveButton.textContent = "Live preview: off";
@@ -853,7 +882,7 @@ async function stopPublish() {
   if (url) {
     const session = String(url).split("/").filter(Boolean).pop();
     if (session) {
-      try { await api("/whip/" + encodeURIComponent(session), { method: "DELETE" }); } catch (error) { /* best effort */ }
+      try { await api(basePath + "/" + encodeURIComponent(session), { method: "DELETE" }); } catch (error) { /* best effort */ }
     }
   }
 }
@@ -880,6 +909,7 @@ async function togglePublish() {
 const reachOverlay = window.ReachOverlay.create({
   video: video,
   canvas: reachCanvas,
+  cameraKey: () => state.cameraKey,
   token: () => state.token,
   // The Camera chip is the truth for this page: fixed uses the rig, handheld
   // solves the tag. A fitted rig does not force the band into fixed mode.
@@ -899,9 +929,11 @@ const reachOverlay = window.ReachOverlay.create({
 // band uses; the capture server only enriches and forwards it.
 const browserLocate = window.BrowserLocate.create({
   video: video,
+  cameraKey: () => state.cameraKey,
   token: () => state.token,
   mode: () => (window.TapPlanner ? TapPlanner.getMode() : "handheld"),
   turn: () => cameraTurn(),
+  livePose: () => reachOverlay.getPose(),
   onStatus: (message, kind) => log(escapeHtml(message), kind),
 });
 
@@ -1121,6 +1153,28 @@ viaButton.addEventListener("click", () => {
   log(next ? "via mode: taps add pass-through points on the way to the last marker"
            : "via mode off: taps add markers again", "warn");
 });
+streamSlotButton.addEventListener("click", async () => {
+  if (state.busy) {
+    log("wait for the sequence to finish", "warn");
+    return;
+  }
+  const wasPublishing = Boolean(state.pc);
+  if (wasPublishing) await stopPublish();
+  state.cameraKey = state.cameraKey === "cam2" ? "cam1" : "cam2";
+  localStorage.setItem("rebot.phone.cam", state.cameraKey);
+  state.modeInitialized = false;
+  state.rigFingerprint = null;
+  updateStreamSlotChip();
+  if (window.RebotConfig) RebotConfig.invalidate();
+  if (state.pinned) await publishOrientation();
+  if (reachOverlay && reachOverlay.visible) reachOverlay.refresh();
+  log("stream slot set to " + state.cameraKey + " (" + whipEndpoint() + ")", "good");
+  if (wasPublishing) {
+    try { await startPublish(); } catch (error) {
+      log("live preview: " + escapeHtml(explain(error)), "warn");
+    }
+  }
+});
 // Which of the two ways in this phone uses. Handheld is the default: the tag on
 // the base sets the camera for each marker. "Fixed rig" uses the pose a sweep fitted.
 cameraButton.addEventListener("click", () => {
@@ -1182,6 +1236,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 initToken();
+updateStreamSlotChip();
 updateStartButton();
 renderChips();
 healthLoop();

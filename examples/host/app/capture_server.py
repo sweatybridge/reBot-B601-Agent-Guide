@@ -182,7 +182,7 @@ async def handle_live(request: web.Request) -> web.StreamResponse:
 WEB_JS_ASSETS = frozenset({
     "viewer.js", "api.js", "video.js", "reach-config.js", "geometry.js",
     "arm-model.js", "reach.js", "aruco.js", "markers.js", "height.js",
-    "locate.js", "ekf.js", "stream.js", "trace.js",
+    "locate.js", "ekf.js", "stream.js", "trace.js", "fused-view.js",
 })
 
 
@@ -450,6 +450,109 @@ async def ensure_llm_context(app):
         return info
 
 
+def _normalize_cam(value) -> str:
+    """Normalize a camera selector into 'cam1' or 'cam2'."""
+    text = str(value or "").strip().lower()
+    if text in ("cam2", "2", "phone2", "secondary", "b"):
+        return "cam2"
+    return "cam1"
+
+
+def _is_camera_url(value) -> bool:
+    text = str(value or "").strip().lower()
+    return "://" in text or text.startswith("device:")
+
+
+def _serialize_marker(marker) -> dict:
+    return {
+        "size_m": float(marker["size_m"]),
+        "at": [float(v) for v in marker["at"]],
+        "yaw_deg": math.degrees(float(marker.get("yaw", 0.0))),
+        "id": 0 if marker.get("id") is None else int(marker["id"]),
+        "mode": str(marker.get("mode") or "vertical"),
+        "dictionary": "4x4_50",
+    }
+
+
+def _app_markers(app) -> list[dict]:
+    markers = app.get("markers")
+    if isinstance(markers, list) and markers:
+        return markers
+    marker = app.get("marker")
+    return [marker] if isinstance(marker, dict) else []
+
+
+def _cam_slot(app, cam_key: str) -> dict:
+    cam_key = _normalize_cam(cam_key)
+    if cam_key == "cam2":
+        return {
+            "key": "cam2",
+            "rig": app.get("rig2"),
+            "witness": app.get("witness2"),
+            "extrinsics_path": app.get("extrinsics_path2", ""),
+            "camera": app.get("camera2", ""),
+            "calib_file": app.get("calib_file2", ""),
+            "stream_orientation": app.get("stream_orientation2"),
+            "measured_turn": app.get("measured_turn2"),
+            "whip_url": app.get("whip2_url", ""),
+            "whep_url": app.get("whep2_url", ""),
+            "whip_path": app.get("whip_path2", "phone2"),
+            "mount": "cam2",
+            "configured_mode": app.get("camera2_mode", ""),
+        }
+    return {
+        "key": "cam1",
+        "rig": app.get("rig"),
+        "witness": app.get("witness"),
+        "extrinsics_path": app.get("extrinsics_path", ""),
+        "camera": app.get("camera", ""),
+        "calib_file": app.get("calib_file", ""),
+        "stream_orientation": app.get("stream_orientation"),
+        "measured_turn": app.get("measured_turn"),
+        "whip_url": app.get("whip_url", ""),
+        "whep_url": app.get("whep_url", ""),
+        "whip_path": app.get("whip_path", "phone"),
+        "mount": "fixed",
+        "configured_mode": app.get("camera_mode", ""),
+    }
+
+
+def _cam_effective_mode(app, cam_key: str = "cam1") -> str:
+    slot = _cam_slot(app, cam_key)
+    configured = slot.get("configured_mode")
+    if configured in ("fixed", "handheld"):
+        return configured
+    return "fixed" if slot["rig"] is not None else "handheld"
+
+
+def _resolve_cam_calibration(app, cam_key: str = "cam1", requested=None) -> Path:
+    cam_key = _normalize_cam(cam_key)
+    if requested:
+        return resolve_calibration(app, requested)
+    if cam_key == "cam2":
+        calib2 = app.get("calib_file2")
+        if calib2:
+            candidate = Path(calib2)
+            if not candidate.is_absolute():
+                candidate = app["calib"] / candidate
+            if candidate.is_file():
+                return candidate
+    return resolve_calibration(app, None)
+
+
+def _serialize_calibration(calibration) -> dict:
+    return {
+        "K": np.asarray(calibration.K, dtype=float).tolist(),
+        "dist": np.asarray(calibration.dist, dtype=float).reshape(-1).tolist(),
+        "image_size": [int(v) for v in calibration.image_size],
+        "fingerprint": calibration.fingerprint,
+        "rms": calibration.rms,
+        # The screen angle the board was shot at, when the phone told us: the
+        # page pairs it with the published stream angle to work out the turn.
+        "orientation_deg": (calibration.raw or {}).get("orientation_deg"),
+    }
+
+
 async def handle_health(request: web.Request) -> web.Response:
     app = request.app
     await ensure_llm_context(app)
@@ -477,6 +580,9 @@ async def handle_health(request: web.Request) -> web.Response:
         latest_cap = captures[0].name if captures else None
         trace_sessions = _trace_session_count(app)
         accuracy_info = _accuracy_health(app)
+    markers = _app_markers(app)
+    rig1 = app.get("rig")
+    rig2 = app.get("rig2")
     return web.json_response({
         "ok": True,
         "version": VERSION,
@@ -485,6 +591,8 @@ async def handle_health(request: web.Request) -> web.Response:
         "latest": latest_cap,
         "whip": app["whip_url"],
         "whep": app["whep_url"],
+        "whip2": app.get("whip2_url", ""),
+        "whep2": app.get("whep2_url", ""),
         "tls": app["tls"],
         "auth": bool(app["token"]),
         "planner": app["planner"],
@@ -495,12 +603,35 @@ async def handle_health(request: web.Request) -> web.Response:
                         if not p.name.startswith(("extrinsics-", "witness-", "sag-",
                                                   "accuracy-map"))),
         "mode": effective_mode(app),
-        "rig": (None if app["rig"] is None else
-                dict(app["rig"].provenance(), path=str(app["extrinsics_path"]),
+        "rig": (None if rig1 is None else
+                dict(rig1.provenance(), path=str(app["extrinsics_path"]),
                      witness=bool(app["witness"]))),
-        "tag": (None if app.get("marker") is None else
-                {"size_m": app["marker"]["size_m"], "at": list(app["marker"]["at"]),
-                 "yaw_deg": math.degrees(app["marker"]["yaw"])}),
+        "rig2": (None if rig2 is None else
+                 dict(rig2.provenance(), path=str(app.get("extrinsics_path2", "")),
+                      witness=bool(app.get("witness2")))),
+        "cameras": {
+            "cam1": {
+                "mode": _cam_effective_mode(app, "cam1"),
+                "whip": "/whip" if app["whip_url"] else "",
+                "whep": "/whep" if app["whep_url"] else "",
+                "rig": rig1 is not None,
+                "stream_orientation": app.get("stream_orientation"),
+            },
+            "cam2": {
+                "mode": _cam_effective_mode(app, "cam2"),
+                "whip": "/whip2" if app.get("whip2_url") else "",
+                "whep": "/whep2" if app.get("whep2_url") else "",
+                "rig": rig2 is not None,
+                "stream_orientation": app.get("stream_orientation2"),
+            },
+        },
+        "tag": (None if not markers else
+                {"size_m": markers[0]["size_m"], "at": list(markers[0]["at"]),
+                 "yaw_deg": math.degrees(markers[0]["yaw"]),
+                 "id": int(markers[0].get("id") or 0),
+                 "mode": str(markers[0].get("mode") or "vertical")}),
+        "markers": [_serialize_marker(m) for m in markers],
+        "markers_count": len(markers),
         "plane_z": app["plane_z"],
         "hover_m": app["hover_m"],
         "vertical_hover_m": app["vertical_hover_m"],
@@ -552,42 +683,57 @@ def _trace_session_count(app) -> int:
         return 0
 
 
+async def _build_cam_reach(app, cam_key: str, requested_calib=None) -> dict:
+    slot = _cam_slot(app, cam_key)
+    calibration = calib_mod.load(_resolve_cam_calibration(app, cam_key, requested_calib))
+    rig = slot["rig"]
+    markers = _app_markers(app)
+    if rig is not None and markers and slot["camera"]:
+        await asyncio.to_thread(measure_stream_turn, app, calibration, None, cam_key)
+        slot = _cam_slot(app, cam_key)
+    mt = slot["measured_turn"]
+    turn = stream_turn(app, calibration,
+                       tuple(mt["size"]) if mt and mt.get("size") else None,
+                       camera_key=cam_key)
+    if turn is None:
+        turns, source = None, "shape"
+    else:
+        turns = int(turn)
+        source = "measured" if mt else "phone"
+    return {
+        "mode": _cam_effective_mode(app, cam_key),
+        "whep": "/whep2" if cam_key == "cam2" else "/whep",
+        "whip": "/whip2" if cam_key == "cam2" else "/whip",
+        "calibration": _serialize_calibration(calibration),
+        "stream_orientation": slot["stream_orientation"],
+        "stream_turn": {"turns": turns, "source": source},
+        "T_base_cam": (None if rig is None
+                       else np.asarray(rig.T_base_cam, dtype=float).tolist()),
+        "rig": None if rig is None else rig.provenance(),
+    }
+
+
 async def handle_reach(request: web.Request) -> web.Response:
     """The numbers the browser overlay needs, and nothing it can compute itself.
 
     `web/reach.js` owns the arm model, the reach search and the projection, so
     this route only hands it what lives on the host: the camera calibration and
-    -- when a fixed rig was fitted -- `T_base_cam`. In handheld mode the camera
-    pose is a per-frame measurement, so it is null here; the page anchors the
-    overlay on the pose returned by the most recent plan instead.
+    -- when a fixed rig was fitted -- `T_base_cam`. Supports both single-camera
+    top-level fields (for `?cam=cam1|cam2`, default `cam1`) and dual-camera
+    metadata under `cameras: {cam1, cam2}` plus multi-tag `markers`.
     """
     app = request.app
-    calibration = calib_mod.load(resolve_calibration(app, request.query.get("calib")))
-    rig = app["rig"]
-    marker = app.get("marker")
-    # Which way round the stream is. The tag is the ground truth -- project it
-    # with the rig, see where it actually is -- so measure whenever the rig can
-    # see it, and only fall back to the phone's published angle (or the shape)
-    # when it cannot. The measurement is cached for 30 s, so this is at most one
-    # still grab per half minute.
-    measured = None
-    if rig is not None and marker is not None:
-        # Off the event loop: grabbing a still from RTSP blocks, and this server
-        # is also relaying the phone's media.
-        measured = await asyncio.get_running_loop().run_in_executor(
-            None, measure_stream_turn, app, calibration)
-    turn = stream_turn(app, calibration,
-                       tuple(app["measured_turn"]["size"])
-                       if app.get("measured_turn") and app["measured_turn"].get("size")
-                       else None)
-    if turn is None:
-        turns, source = None, "shape"
-    else:
-        turns = int(turn)
-        source = "measured" if app.get("measured_turn") else "phone"
+    cam_req = _normalize_cam(request.query.get("cam"))
+    requested_calib = request.query.get("calib")
+    cam1 = await _build_cam_reach(app, "cam1", requested_calib if cam_req == "cam1" else None)
+    cam2 = await _build_cam_reach(app, "cam2", requested_calib if cam_req == "cam2" else None)
+    primary = cam2 if cam_req == "cam2" else cam1
+    markers = _app_markers(app)
+    serialized_markers = [_serialize_marker(m) for m in markers]
     return web.json_response({
         "ok": True,
-        "mode": effective_mode(app),
+        "camera": cam_req,
+        "mode": primary["mode"],
         "tool_axis": app["tool_axis"],
         "plane_z": app["plane_z"],
         "hover_m": app["hover_m"],
@@ -595,45 +741,24 @@ async def handle_reach(request: web.Request) -> web.Response:
         "min_z": app["min_z"],
         "vertical_min_z": app["vertical_min_z"],
         "tip_m": app["tip_m"],
-        # The browser locates the tag itself; it needs the tag's size, its
-        # placement in the base frame, and its heading. Dictionary 4x4_50/id 0
-        # is the only pattern the small client-side detector knows.
-        "marker": None if marker is None else {
-            "size_m": float(marker["size_m"]),
-            "at": [float(v) for v in marker["at"]],
-            "yaw_deg": math.degrees(float(marker.get("yaw", 0.0))),
-            "id": 0 if marker.get("id") is None else int(marker["id"]),
-            "dictionary": "4x4_50",
+        "marker": serialized_markers[0] if serialized_markers else None,
+        "markers": serialized_markers,
+        "calibration": primary["calibration"],
+        "stream_orientation": primary["stream_orientation"],
+        "stream_turn": primary["stream_turn"],
+        "T_base_cam": primary["T_base_cam"],
+        "rig": primary["rig"],
+        "cameras": {
+            "cam1": cam1,
+            "cam2": cam2,
         },
-        "calibration": {
-            "K": np.asarray(calibration.K, dtype=float).tolist(),
-            "dist": np.asarray(calibration.dist, dtype=float).reshape(-1).tolist(),
-            "image_size": [int(v) for v in calibration.image_size],
-            "fingerprint": calibration.fingerprint,
-            "rms": calibration.rms,
-            # The screen angle the board was shot at, when the phone told us: the
-            # page pairs it with the published stream angle to work out the turn.
-            "orientation_deg": (calibration.raw or {}).get("orientation_deg"),
-        },
-        "stream_orientation": app["stream_orientation"],
-        # The correction the page must apply to its own projections: `turns`
-        # quarter turns clockwise, from whichever source could settle it. `0` is
-        # an answer, `null` means nothing could and the shape is a guess.
-        "stream_turn": {"turns": turns, "source": source},
-        "T_base_cam": (None if rig is None
-                       else np.asarray(rig.T_base_cam, dtype=float).tolist()),
-        "rig": None if rig is None else rig.provenance(),
     }, headers={"Cache-Control": "no-store"})
 
 
 async def handle_orientation(request: web.Request) -> web.Response:
     """`POST /orientation` -- the phone says which way up its stream is.
 
-    The browser is the only thing that knows: a quarter turn has no sign in the
-    frame size, so the publisher states it once when the camera starts and again
-    when it restarts. The rig paths (`/capture/pose`, the sweep) and `/live` read
-    it back from `/health`, so nothing has to guess a direction or be configured
-    by hand.
+    Accepts optional `camera: "cam1" | "cam2"` (default `"cam1"`).
     """
     app = request.app
     try:
@@ -653,10 +778,14 @@ async def handle_orientation(request: web.Request) -> web.Response:
             width, height = int(size[0]), int(size[1])
         except (TypeError, ValueError) as exc:
             raise web.HTTPBadRequest(text="'size' must be [width, height]") from exc
-    app["stream_orientation"] = {"angle": angle, "width": width, "height": height,
-                                 "at": utc_now()}
-    logging.info("stream orientation: %d deg (%sx%s)", angle, width, height)
-    return web.json_response({"ok": True, "stream_orientation": app["stream_orientation"]})
+    cam_key = _normalize_cam(body.get("camera"))
+    record = {"angle": angle, "width": width, "height": height, "at": utc_now()}
+    if cam_key == "cam2":
+        app["stream_orientation2"] = record
+    else:
+        app["stream_orientation"] = record
+    logging.info("stream orientation (%s): %d deg (%sx%s)", cam_key, angle, width, height)
+    return web.json_response({"ok": True, "camera": cam_key, "stream_orientation": record})
 
 
 async def handle_captures(request: web.Request) -> web.Response:
@@ -833,15 +962,20 @@ async def handle_capture(request: web.Request) -> web.Response:
 
 
 async def handle_relay(request: web.Request) -> web.Response:
-    """Forward WHIP/WHEP to MediaMTX so both pages stay same-origin.
+    """Forward WHIP/WHEP (Cam 1 and Cam 2) to MediaMTX so all pages stay same-origin.
 
-    The phone POSTs an offer to /whip, the workstation asks for the stream at
-    /whep. Only the signaling is proxied; the RTP goes phone -> MediaMTX on the
-    LAN, which is why MediaMTX still has to bind an address the phone can reach.
+    Cam 1 publishes to /whip and reads at /whep (MediaMTX path `phone`).
+    Cam 2 publishes to /whip2 and reads at /whep2 (MediaMTX path `phone2`).
     """
     app = request.app
-    kind = request.path.strip("/").split("/")[0]
-    upstream = "%s/%s/%s" % (app["mediamtx"], app["whip_path"], kind)
+    seg = request.path.strip("/").split("/")[0]
+    if seg.endswith("2"):
+        kind = seg[:-1]
+        stream_path = app.get("whip_path2", "phone2")
+    else:
+        kind = seg
+        stream_path = app["whip_path"]
+    upstream = "%s/%s/%s" % (app["mediamtx"], stream_path, kind)
     session_id = request.match_info.get("session")
     url = upstream + ("/" + session_id if session_id else "")
     body = await request.read()
@@ -922,57 +1056,41 @@ def resolve_calibration(app, requested=None) -> Path:
 
 
 def effective_mode(app):
-    """The mode a request that does not name one gets.
-
-    There is no host-wide switch to keep in sync: a fitted rig makes fixed the
-    default, and a client that wants the tag sends `"mode": "handheld"` (the
-    phone's Camera chip does exactly that).
-    """
-    return "fixed" if app.get("rig") is not None else "handheld"
+    """The mode a request that does not name one gets."""
+    return _cam_effective_mode(app, "cam1")
 
 
 def check_camera_override(app, url):
-    """Refuse a camera override that points away from the configured camera's host.
-
-    The server fetches this URL itself, so with no write token an arbitrary
-    value is an SSRF vector into the LAN. A local `device:` source is allowed;
-    otherwise the override must stay on the configured camera's own host (for
-    example another path on the same MediaMTX). The configured host is itself
-    private (mediamtx), so a blanket private-IP ban would break normal use --
-    pinning to that host is the proportionate boundary.
-    """
-    configured = app.get("camera") or ""
-    if not url or url == configured or str(url).startswith("device:"):
+    """Refuse a camera override that points away from the configured camera's host."""
+    configured_urls = [u for u in (app.get("camera") or "", app.get("camera2") or "") if u]
+    if not url or url in configured_urls or str(url).startswith("device:"):
         return
     target = urlparse(str(url))
-    base = urlparse(str(configured))
-    if target.scheme not in ("rtsp", "rtmps", "http", "https") or not base.hostname:
+    allowed_hosts = {urlparse(str(u)).hostname.lower() for u in configured_urls if urlparse(str(u)).hostname}
+    if target.scheme not in ("rtsp", "rtmps", "http", "https") or not allowed_hosts:
         raise web.HTTPUnprocessableEntity(
             text="camera override must use the configured camera's host (%s)"
-                 % (base.hostname or "none configured"))
-    if (target.hostname or "").lower() != base.hostname.lower():
+                 % (", ".join(sorted(allowed_hosts)) or "none configured"))
+    if (target.hostname or "").lower() not in allowed_hosts:
         raise web.HTTPUnprocessableEntity(
             text="camera override may not point at %s (configured host: %s)"
-                 % (target.hostname, base.hostname))
+                 % (target.hostname, ", ".join(sorted(allowed_hosts))))
 
 
 def locate_options(app, body):
-    """The locator's options: a rig for a fixed camera, the base marker for a handheld one.
-
-    Three ways in, in order of specificity: an explicit mode in the request, the
-    server's configured default, and -- when neither is set -- whatever the profile
-    can actually do (a rig if one was fitted, otherwise the marker).
-    """
+    """The locator's options: a rig for a fixed camera, the base marker for a handheld one."""
+    cam_key = _normalize_cam(body.get("camera"))
+    slot = _cam_slot(app, cam_key)
     explicit = str(body.get("mode") or "").strip().lower()
-    mode = explicit or effective_mode(app)
+    mode = explicit or _cam_effective_mode(app, cam_key)
     plane_z = float(body.get("plane_z", app["plane_z"]))
     if mode.startswith("hand"):
-        marker = app.get("marker")
-        if not marker:
+        markers = _app_markers(app)
+        if not markers:
             raise locator.LocateError(
                 "handheld mode needs the base marker: print docs/base-marker.pdf at 100%, "
-                "paste it upright on the side of the base, and set REBOT_MARKER_AT to its "
-                "centre and heading")
+                "paste it on the base, and set REBOT_MARKER_AT")
+        marker = markers[0]
         at = marker["at"]
         return locator.Options(
             tag_size=float(marker["size_m"]),
@@ -982,21 +1100,18 @@ def locate_options(app, body):
             plane_z=plane_z,
             annotate="",
             extrinsics=None,
-            # The witness verifies a FIXED mount has not moved. A handheld
-            # camera moves by design, so applying the fixed rig's witness here
-            # would refuse every handheld tap once a rig exists.
             witness=None,
             witness_max_px=app["witness_max_px"],
         )
-    if app["rig"] is None:
+    if slot["rig"] is None:
         raise locator.LocateError(
-            "fixed mode needs a rig: run the calibration sweep once, or switch to handheld "
-            "with the base marker")
+            "fixed mode needs a rig (%s): fit a rig once, or switch to handheld "
+            "with the base marker" % cam_key)
     return locator.Options(
         plane_z=plane_z,
         annotate="",
-        extrinsics=app["rig"],
-        witness=app["witness"],
+        extrinsics=slot["rig"],
+        witness=slot["witness"],
         witness_max_px=app["witness_max_px"],
     )
 
@@ -2417,6 +2532,8 @@ async def handle_measure_object(request: web.Request) -> web.Response:
     raw_h = body.get("height_m")
     height_m = float(app.get("hover_m", 0.0)) if raw_h is None else float(raw_h)
     search_radius_px = int(body.get("search_radius_px") or 120)
+    cam_key = _normalize_cam(body.get("camera"))
+    slot = _cam_slot(app, cam_key)
 
     frame = None
     frame_b64 = body.get("frame_b64")
@@ -2428,31 +2545,51 @@ async def handle_measure_object(request: web.Request) -> web.Response:
             frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         except Exception as exc:  # noqa: BLE001
             raise web.HTTPBadRequest(text="invalid frame_b64: %s" % exc) from exc
-    elif app.get("camera"):
-        frame = await asyncio.to_thread(_oracle_grab_frame, app)
+    elif slot["camera"]:
+        def _grab_slot():
+            eye = camera_mod.open_source(slot["camera"])
+            try:
+                return eye.read()
+            finally:
+                eye.close()
+        try:
+            frame = await asyncio.to_thread(_grab_slot)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("measure_object camera grab (%s) failed: %s", cam_key, exc)
+            frame = None
 
     if frame is None:
         return web.json_response(
-            {"ok": False, "found": False, "error": "no camera frame available to measure"},
+            {"ok": False, "found": False, "camera": cam_key,
+             "error": "no camera frame available to measure"},
             status=503)
 
     orig_h, orig_w = int(frame.shape[0]), int(frame.shape[1])
 
     calibration = None
-    rig = app.get("rig")
-    plane_z = float(app.get("plane_z", 0.0))
-    if rig is not None:
+    rig = slot["rig"]
+    raw_T = body.get("T_base_cam")
+    caller_T = None
+    if isinstance(raw_T, list) and len(raw_T) == 4:
         try:
-            calib_path = resolve_calibration(app)
+            cand = np.asarray(raw_T, dtype=float)
+            if cand.shape == (4, 4) and np.all(np.isfinite(cand)):
+                caller_T = cand
+        except Exception:  # noqa: BLE001
+            caller_T = None
+    plane_z = float(app.get("plane_z", 0.0))
+    if rig is not None or caller_T is not None:
+        try:
+            calib_path = _resolve_cam_calibration(app, cam_key)
             calibration = calib_mod.load(calib_path)
         except Exception as exc:  # noqa: BLE001
-            logging.warning("measure_object calibration load failed: %s", exc)
+            logging.warning("measure_object calibration load (%s) failed: %s", cam_key, exc)
 
     raw_turn = body.get("turn")
     if raw_turn is not None:
         turns = int(raw_turn) % 4
     elif calibration is not None:
-        st = stream_turn(app, calibration, (orig_w, orig_h))
+        st = stream_turn(app, calibration, (orig_w, orig_h), camera_key=cam_key)
         if st is not None:
             turns = int(st) % 4
         elif calib_mod.swapped_shape(calibration.image_size, (orig_w, orig_h)):
@@ -2478,7 +2615,7 @@ async def handle_measure_object(request: web.Request) -> web.Response:
     work_h, work_w = int(work_frame.shape[0]), int(work_frame.shape[1])
 
     K = dist = T_base_cam = arm_mask_img = bg_img = None
-    if rig is not None and calibration is not None:
+    if (rig is not None or caller_T is not None) and calibration is not None:
         try:
             K_raw = np.asarray(calibration.K, dtype=float)
             dist = np.asarray(calibration.dist, dtype=float).reshape(-1)
@@ -2489,19 +2626,20 @@ async def handle_measure_object(request: web.Request) -> web.Response:
             ):
                 K = calib_mod.scale_K(
                     K_raw, (int(calib_size[0]), int(calib_size[1])), (work_w, work_h))
-            T_base_cam = np.asarray(rig.T_base_cam, dtype=float)
-            # Best-effort current arm pose for kinematic arm masking.
-            try:
-                p_status, p_body = await planner_call(app, "/pose", {}, timeout=3, method="GET")
-                if p_status == 200 and isinstance((p_body.get("pose") or {}).get("q"), list):
-                    q_now = p_body["pose"]["q"][:6]
-                    arm_mask_img = witness.arm_mask((work_w, work_h), rig, q_now, K, dist)
-            except Exception:  # noqa: BLE001 - arm mask is best-effort
-                pass
+            T_base_cam = caller_T if caller_T is not None else np.asarray(rig.T_base_cam, dtype=float)
+            # Best-effort current arm pose for kinematic arm masking (fixed rig only).
+            if rig is not None and caller_T is None:
+                try:
+                    p_status, p_body = await planner_call(app, "/pose", {}, timeout=3, method="GET")
+                    if p_status == 200 and isinstance((p_body.get("pose") or {}).get("q"), list):
+                        q_now = p_body["pose"]["q"][:6]
+                        arm_mask_img = witness.arm_mask((work_w, work_h), rig, q_now, K, dist)
+                except Exception:  # noqa: BLE001 - arm mask is best-effort
+                    pass
         except Exception as exc:  # noqa: BLE001
-            logging.warning("measure_object calibration prep failed: %s", exc)
+            logging.warning("measure_object calibration prep (%s) failed: %s", cam_key, exc)
 
-    wit = app.get("witness")
+    wit = slot["witness"] if caller_T is None else None
     if wit is not None and getattr(wit, "gray", None) is not None:
         bg_img = wit.gray
 
@@ -2518,6 +2656,7 @@ async def handle_measure_object(request: web.Request) -> web.Response:
         height_m=height_m,
         search_radius_px=search_radius_px,
     )
+    measured["camera"] = cam_key
 
     # Map pixel coordinates back into caller's original frame orientation if rotated.
     if turns != 0 and measured.get("found"):
@@ -3783,82 +3922,74 @@ async def handle_identify_sag(request: web.Request) -> web.Response:
                              status=200 if result["ok"] else 422)
 
 
-def measure_stream_turn(app, calibration, frame=None):
-    """Measure the turn against the base tag: the correction, in quarter turns.
-
-    The frame size says "a quarter turn" but never which way, and a wrong guess
-    leaves the reach band, every tap and the rig fit 180 degrees out -- which
-    looks like "a rotated picture" rather than an error, so nothing complains.
-    The base tag is a known point in the base frame: project it with the fitted
-    rig into the calibration grid, then push that prediction into the delivered
-    frame with the candidate corrections. Only the real one lands on the tag.
-
-    `frame` is the delivered frame when the caller already has one (the sweep's
-    probe); otherwise one is grabbed from the configured camera.
+def measure_stream_turn(app, calibration, frame=None, camera_key="cam1"):
+    """Measure the turn against any configured base tag: the correction, in quarter turns.
 
     Returns `{"turns", "error_px", "size"}` or `None` when there is no rig, no
-    marker, no visible tag, or the frame is not turned at all.
+    marker, no visible tag, or the camera cannot be read.
     """
-    marker = app.get("marker")
-    rig = app.get("rig")
-    if marker is None or rig is None:
+    cam_key = _normalize_cam(camera_key)
+    slot = _cam_slot(app, cam_key)
+    markers = _app_markers(app)
+    rig = slot["rig"]
+    if not markers or rig is None:
         return None
     import cv2  # noqa: F401  (the camera sources need it, and so does the detector)
 
+    cache_key = "measured_turn2" if cam_key == "cam2" else "measured_turn"
     if frame is None:
-        cache = app.get("measured_turn")
+        cache = app.get(cache_key)
         if cache and (time.time() - cache.get("at", 0.0)) < 30.0:
             return cache
+        if not slot["camera"]:
+            return None
         try:
-            eye = camera_mod.open_source(app["camera"])
+            eye = camera_mod.open_source(slot["camera"])
             try:
                 frame = eye.read()
             finally:
                 eye.close()
         except Exception as error:  # a hint must never break the caller
-            logging.info("stream turn not measured: %s", error)
+            logging.info("stream turn (%s) not measured: %s", cam_key, error)
             return None
+
+    by_id = {(base_marker.MARKER_ID if m.get("id") is None else int(m["id"])): m for m in markers}
     size = (int(frame.shape[1]), int(frame.shape[0]))
     if calib_mod.turns_for_shapes(calibration.image_size, size) == 0:
         measured = {"turns": 0, "error_px": 0.0, "size": list(size), "at": time.time()}
         if size != (int(calibration.image_size[0]), int(calibration.image_size[1])):
-            # Same crop, coarser grid: the turn is certain from the shape, but
-            # the tag error is only real with K on the frame's grid. A missing
-            # tag leaves the error at 0 -- the orientation is still known.
             try:
                 scaled = calibration.rescaled(size)
-                marker_id = marker.get("id")
-                marker_id = base_marker.MARKER_ID if marker_id is None else int(marker_id)
-                corners = base_marker.detect(frame, marker_id)
-                centre = np.asarray(corners, dtype=float).reshape(-1, 2).mean(axis=0)
-                predicted = np.asarray(locator.project(scaled.K, rig.T_base_cam,
-                                                       np.asarray(marker["at"], dtype=float)),
-                                       dtype=float)
-                measured["error_px"] = float(np.linalg.norm(predicted - centre))
+                hits = base_marker.detect_all(frame, marker_ids=list(by_id.keys()))
+                if hits:
+                    hit = hits[0]
+                    matched = by_id[hit["id"]]
+                    centre = np.asarray(hit["corners"], dtype=float).reshape(-1, 2).mean(axis=0)
+                    predicted = np.asarray(locator.project(scaled.K, rig.T_base_cam,
+                                                           np.asarray(matched["at"], dtype=float)),
+                                           dtype=float)
+                    measured["error_px"] = float(np.linalg.norm(predicted - centre))
             except Exception as error:      # noqa: BLE001 - a hint must never break the caller
-                logging.info("stream turn tag check skipped: %s", error)
-        app["measured_turn"] = measured
+                logging.info("stream turn (%s) tag check skipped: %s", cam_key, error)
+        app[cache_key] = measured
         return measured
     try:
-        # The id is optional in the spec and stored as None when it was not given.
-        marker_id = marker.get("id")
-        marker_id = base_marker.MARKER_ID if marker_id is None else int(marker_id)
-        corners = base_marker.detect(frame, marker_id)
-        centre = np.asarray(corners, dtype=float).reshape(-1, 2).mean(axis=0)
-        # Both candidate turns exchange the sides, so the upright grid is the
-        # delivered size swapped -- at the native resolution or a rescale of it.
+        hits = base_marker.detect_all(frame, marker_ids=list(by_id.keys()))
+        if not hits:
+            raise base_marker.MarkerError("no configured base marker detected")
+        hit = hits[0]
+        matched = by_id[hit["id"]]
+        centre = np.asarray(hit["corners"], dtype=float).reshape(-1, 2).mean(axis=0)
         upright_size = (size[1], size[0])
         scaled = calibration.rescaled(upright_size)
         predicted = np.asarray(locator.project(scaled.K, rig.T_base_cam,
-                                               np.asarray(marker["at"], dtype=float)),
+                                               np.asarray(matched["at"], dtype=float)),
                                dtype=float)
     except Exception as error:
-        logging.info("stream turn not measured: %s", error)
+        logging.info("stream turn (%s) not measured: %s", cam_key, error)
         return None
     best = None
     for turn in (1, 3):
-        # The prediction is in the upright grid; the detection is in the
-        # delivered frame, so the forward direction is 4 - turn.
         placed = np.asarray(calib_mod.map_pixel(predicted[0], predicted[1],
                                                 upright_size,
                                                 (4 - turn) % 4),
@@ -3868,37 +3999,28 @@ def measure_stream_turn(app, calibration, frame=None):
             best = {"turns": turn, "error_px": error}
     best["size"] = list(size)
     best["at"] = time.time()
-    app["measured_turn"] = best
-    logging.info("stream turn measured: %d quarter turn(s), tag error %.1f px",
-                 best["turns"], best["error_px"])
+    app[cache_key] = best
+    logging.info("stream turn (%s) measured: %d quarter turn(s), tag error %.1f px",
+                 cam_key, best["turns"], best["error_px"])
     return best
 
 
-def stream_turn(app, calibration, frame_size=None):
-    """Quarter turns to apply to the stream to reach the calibration grid.
+def stream_turn(app, calibration, frame_size=None, camera_key="cam1"):
+    """Quarter turns to apply to the stream to reach the calibration grid."""
+    cam_key = _normalize_cam(camera_key)
+    slot = _cam_slot(app, cam_key)
 
-    Order: what the tag measurement saw, then what the phone published, then
-    `None` -- which lets the caller fall back to the frame shape, that knows "a
-    quarter turn" but not which way.
-
-    `frame_size` is optional because some callers only have the cached turn.
-    When given, a turn whose parity disagrees with the shape is discarded: a
-    phone that reports angle 0 for a landscape frame (or a stale cached turn)
-    must not turn a 1920x1080 frame into the wrong grid and then be refused as
-    an aspect change. The shape source then decides the quarter (sign included
-    only as the documented clockwise default).
-    """
     def consistent(turn):
         if frame_size is None:
             return True
         swapped = calib_mod.swapped_shape(calibration.image_size, frame_size)
         return swapped == (int(turn) % 2 == 1)
 
-    measured = app.get("measured_turn")
+    measured = slot["measured_turn"]
     if measured and measured.get("turns") is not None:
         turn = int(measured["turns"]) % 4
         return turn if consistent(turn) else None
-    orientation = app.get("stream_orientation") or {}
+    orientation = slot["stream_orientation"] or {}
     angle = orientation.get("angle")
     calib_deg = (calibration.raw or {}).get("orientation_deg")
     if angle is None or calib_deg is None:
@@ -3907,29 +4029,18 @@ def stream_turn(app, calibration, frame_size=None):
     return turn if consistent(turn) else None
 
 
-def marker_from_still(app, frame, q=None, commit=True):
-    """Solve the fixed camera from the base tag in one still, and write the rig.
-
-    This is the short path: the tag is a PnP, so a still that sees it needs no
-    sweep and moves no arm. The sweep stays for a camera that cannot see the tag;
-    a missing tag is a normal answer here, not an error on the capture.
-
-    The frame is first turned back to the calibration's orientation: `K` belongs
-    to the grid the checkerboard was shot on, and a landscape frame is a quarter
-    turn of a portrait calibration. The direction comes from the orientation the
-    phone published (`POST /orientation`); without it the shape decides.
-
-    `commit=False` solves and reports without writing: the oracle's pre-still is
-    evidence, not a calibration -- rewriting the rig there would change its
-    fingerprint under every keyed sag map and accuracy cell (§7.3b).
-    """
-    if app.get("calibrating"):
+def marker_from_still(app, frame, q=None, commit=True, camera_key="cam1", turn_override=None):
+    """Solve a fixed camera (`cam1` or `cam2`) from any configured base tag(s) in one still."""
+    cam_key = _normalize_cam(camera_key)
+    slot = _cam_slot(app, cam_key)
+    if app.get("calibrating") and cam_key == "cam1":
         return {"marker": {"detected": None,
                            "error": "a calibration sweep is running; the tag was not read"}}
     try:
-        calibration_path = resolve_calibration(app)
+        calibration_path = _resolve_cam_calibration(app, cam_key)
         base = calib_mod.load(calibration_path)
-        turn = stream_turn(app, base, (frame.shape[1], frame.shape[0]))
+        turn = (int(turn_override) % 4 if turn_override is not None
+                else stream_turn(app, base, (frame.shape[1], frame.shape[0]), camera_key=cam_key))
         frame, calibration, turn = locator.upright_frame(
             calibration_path, frame, turn)
     except (calib_mod.CalibError, web.HTTPException) as error:
@@ -3937,9 +4048,13 @@ def marker_from_still(app, frame, q=None, commit=True):
             "detected": None,
             "error": "the tag needs intrinsics at this size: %s"
                      % (getattr(error, "text", None) or error)}}
+    markers = _app_markers(app)
+    if not markers:
+        return {"marker": {"detected": None, "error": "no base marker configured"}}
     try:
         run = auto_calibrate.solve_marker(
-            frame, calibration, app["marker"], plane_z=float(app["plane_z"]))
+            frame, calibration, markers, plane_z=float(app["plane_z"]),
+            mount=slot["mount"])
     except base_marker.MarkerError as error:
         return {"marker": {"detected": False, "error": str(error)}}
     except auto_calibrate.AutoError as error:
@@ -3952,6 +4067,7 @@ def marker_from_still(app, frame, q=None, commit=True):
     else:
         written = None
     report = auto_calibrate.marker_report(run, written)
+    report["camera"] = cam_key
     report["turns"] = turn                    # what the solve had to undo
     if turn:
         report["note"] = ("the still was turned back by %d quarter turn(s) before "
@@ -4056,35 +4172,28 @@ def _load_active_rig(app):
         return None
 
 
-def grab_one(app, camera_url, commit=True):
-    """One still from the fixed camera, plus the pose the click path needs.
-
-    The base tag is solved before the arm is touched: a PnP needs no motor read,
-    so a CAN fault must not stop a tag calibration. The two `/pose` reads -- and
-    the "arm held still" check they enable -- only happen when the still is
-    actually going to seed a tap. `commit=False` keeps the tag solve as evidence
-    without rewriting the rig (the oracle's pre-still).
-    """
+def grab_one(app, camera_url=None, commit=True, camera_key="cam1", frame=None, turn_override=None):
+    """One still from a fixed camera (`cam1` or `cam2`), plus the pose the click path needs."""
     import cv2
 
-    eye = camera_mod.open_source(camera_url)
-    try:
-        frame = eye.read()
-    finally:
-        eye.close()
+    cam_key = _normalize_cam(camera_key)
+    if frame is None:
+        eye = camera_mod.open_source(camera_url)
+        try:
+            frame = eye.read()
+        finally:
+            eye.close()
     size = [int(frame.shape[1]), int(frame.shape[0])]
 
     def save_capture(pose):
         capture_id = new_capture_id()
         record = {"id": capture_id, "pose": pose, "captured_at": utc_now(),
-                  "source": "capture-pose"}
+                  "source": "capture-pose", "camera": cam_key}
         if pose is None:
             record["pose_note"] = "not read: the base tag solved the camera"
-        meta = {"purpose": "extrinsics", "image_size": size, "server": record}
+        meta = {"purpose": "extrinsics", "camera": cam_key, "image_size": size, "server": record}
         mirror = app.get("pg_mirror")
         if mirror is not None:
-            # PG mode: the substrate is the only capture store; cv2 consumers
-            # materialize the blob on demand (materialize_capture_frame).
             ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
             if not ok:
                 raise auto_calibrate.AutoError("cannot encode the capture frame")
@@ -4098,18 +4207,29 @@ def grab_one(app, camera_url, commit=True):
         return capture_id
 
     marker_payload = None
-    if app.get("marker"):
+    if _app_markers(app):
         # The tag path first: no arm pose, no motor read, no sweep.
-        marker_payload = marker_from_still(app, frame, q=None, commit=commit)
+        marker_payload = marker_from_still(
+            app, frame, q=None, commit=commit, camera_key=cam_key,
+            turn_override=turn_override)
         if marker_payload.get("written") or (
                 not commit and (marker_payload.get("marker") or {}).get("detected")):
             capture_id = save_capture(None)
-            payload = {"ok": True, "id": capture_id,
+            payload = {"ok": True, "id": capture_id, "camera": cam_key,
                        "image_url": "/captures/%s/frame.jpg" % capture_id,
                        "image_size": size, "pose": None}
             payload.update(marker_payload)
             payload["ok"] = True
             return payload
+
+    # For a browser-supplied still that didn't see the tag, report cleanly without stalling on /pose.
+    if camera_url is None:
+        payload = {"ok": False, "camera": cam_key, "image_size": size}
+        if marker_payload is not None:
+            payload.update(marker_payload)
+        payload["error"] = ((marker_payload or {}).get("marker") or {}).get("error") or (
+            "base tag not detected in frame")
+        return payload
 
     # The tap path: record where the arm actually was, and that it held still.
     arm = auto_calibrate.ArmGateway(app["planner"], app["planner_token"])
@@ -4123,59 +4243,107 @@ def grab_one(app, camera_url, commit=True):
             "again" % (1000.0 * moved))
 
     capture_id = save_capture(first)
-    payload = {"ok": True, "id": capture_id,
+    payload = {"ok": True, "id": capture_id, "camera": cam_key,
                "image_url": "/captures/%s/frame.jpg" % capture_id,
                "image_size": size, "pose": first}
     if marker_payload is not None:
-        # The tag was configured but did not solve: say why, and keep the still
-        # for the tap fallback.
         payload.update(marker_payload)
         payload["ok"] = True
     return payload
 
 
 async def handle_capture_pose(request: web.Request) -> web.Response:
-    """`POST /capture/pose` -- one still; the tag solve first, the pose if needed."""
+    """`POST /capture/pose` -- one still; the tag solve first, the pose if needed.
+
+    Accepts optional `camera: "cam1" | "cam2"` (or legacy camera URL) and optional
+    `frame_b64` so the workstation can fit Cam 1 or Cam 2 directly from a live still.
+    """
+    import cv2
+
     app = request.app
     try:
         body = await request.json()
     except json.JSONDecodeError:
         body = {}
-    camera_url = body.get("camera") or app["camera"]
-    check_camera_override(app, camera_url)
-    if not camera_url:
-        raise web.HTTPUnprocessableEntity(text="no camera: set REBOT_CAMERA or pass camera=")
+
+    raw_cam = body.get("camera")
+    if raw_cam and _is_camera_url(raw_cam):
+        cam_key = "cam1"
+        camera_url = str(raw_cam)
+    else:
+        cam_key = _normalize_cam(raw_cam)
+        slot = _cam_slot(app, cam_key)
+        camera_url = body.get("camera_url") or slot["camera"]
+
+    frame = None
+    frame_b64 = body.get("frame_b64")
+    if isinstance(frame_b64, str) and frame_b64.strip():
+        payload_b64 = frame_b64.split(",", 1)[1] if "," in frame_b64 else frame_b64
+        try:
+            raw_bytes = base64.b64decode(payload_b64)
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except Exception as exc:  # noqa: BLE001
+            raise web.HTTPBadRequest(text="invalid frame_b64: %s" % exc) from exc
+        if frame is None:
+            raise web.HTTPBadRequest(text="could not decode frame_b64")
+        camera_url = None
+    else:
+        if camera_url:
+            check_camera_override(app, camera_url)
+        if not camera_url:
+            raise web.HTTPUnprocessableEntity(
+                text="no camera (%s): set REBOT_CAMERA%s or pass frame_b64"
+                     % (cam_key, "_2" if cam_key == "cam2" else ""))
+
+    turn_override = body.get("turn")
+    if turn_override is not None:
+        try:
+            turn_override = int(turn_override) % 4
+        except (TypeError, ValueError):
+            turn_override = None
+
     try:
-        payload = await asyncio.to_thread(grab_one, app, camera_url)
+        payload = await asyncio.to_thread(
+            grab_one, app, camera_url, True, cam_key, frame, turn_override)
     except (auto_calibrate.AutoError, camera_mod.CameraError) as error:
-        return web.json_response({"ok": False, "error": str(error)}, status=422)
+        return web.json_response({"ok": False, "camera": cam_key, "error": str(error)}, status=422)
 
     written = payload.get("written")
     if written:
-        # Use it now, not after a restart: the next tap should be on the new rig.
         try:
             rig = extrinsics.load_rig(written)
         except extrinsics.ExtrinsicsError as error:
             logging.warning("the tag wrote %s but it could not be loaded: %s", written, error)
         else:
-            app["rig"] = rig
-            app["measured_turn"] = None
-            app["extrinsics_path"] = written
-            await asyncio.to_thread(_pg_mirror_rig, app, rig)
+            wit = None
             try:
-                app["witness"] = witness.load_for(rig, Path(written).parent)
+                wit = witness.load_for(rig, Path(written).parent)
             except witness.WitnessError as error:
-                logging.warning("the tag rig has no usable witness: %s", error)
-                app["witness"] = None
+                logging.warning("the tag rig (%s) has no usable witness: %s", cam_key, error)
+            if cam_key == "cam2":
+                app["rig2"] = rig
+                app["measured_turn2"] = None
+                app["extrinsics_path2"] = written
+                app["witness2"] = wit
+            else:
+                app["rig"] = rig
+                app["measured_turn"] = None
+                app["extrinsics_path"] = written
+                app["witness"] = wit
+                await asyncio.to_thread(_pg_mirror_rig, app, rig)
         app["last_calibration"] = {"state": "ok", "at": utc_now(),
+                                   "camera": cam_key,
                                    "method": "base-marker",
                                    "verification": payload.get("verification")}
-        logging.info("the base tag solved the rig: %s", written)
+        logging.info("the base tag solved the rig (%s): %s", cam_key, written)
     elif (payload.get("marker") or {}).get("detected"):
         app["last_calibration"] = {"state": "refused", "at": utc_now(),
+                                   "camera": cam_key,
                                    "method": "base-marker",
                                    "verification": payload.get("verification")}
-    return web.json_response(payload)
+    status_code = 200 if payload.get("ok", True) else 422
+    return web.json_response(payload, status=status_code)
 
 
 async def handle_file(request: web.Request) -> web.StreamResponse:
@@ -4302,6 +4470,10 @@ def build_app(args) -> web.Application:
     app["whip_path"] = args.whip_path.strip("/")
     app["whip_url"] = "" if args.no_whip else "%s/%s/whip" % (app["mediamtx"], app["whip_path"])
     app["whep_url"] = "" if args.no_whip else "%s/%s/whep" % (app["mediamtx"], app["whip_path"])
+    app["whip_path2"] = (getattr(args, "whip_path_2", "")
+                         or os.environ.get("REBOT_WHIP_PATH_2", "phone2")).strip("/")
+    app["whip2_url"] = "" if args.no_whip else "%s/%s/whip" % (app["mediamtx"], app["whip_path2"])
+    app["whep2_url"] = "" if args.no_whip else "%s/%s/whep" % (app["mediamtx"], app["whip_path2"])
     app["planner"] = args.planner.rstrip("/")
     app["planner_token"] = args.planner_token
     app["arm_id"] = str(getattr(args, "pg_arm", "") or os.environ.get("REBOT_PG_ARM", "b601"))
@@ -4310,24 +4482,33 @@ def build_app(args) -> web.Application:
     app["execute"] = bool(args.execute)
     app["calib"] = Path(args.calib_dir).resolve()
     app["calib_file"] = args.calib
+    app["calib_file2"] = getattr(args, "calib_2", "") or os.environ.get("REBOT_CALIB_2", "")
     app["extrinsics_path"] = ""
+    app["extrinsics_path2"] = ""
     app["witness_max_px"] = float(args.witness_max_px)
     # What the phone last said about its stream: the angle its screen had when
     # the camera started, and the frame size it published. The browser is the
     # only place that knows the sign of a quarter turn.
     app["stream_orientation"] = None
+    app["stream_orientation2"] = None
+    app["measured_turn"] = None
+    app["measured_turn2"] = None
     app["camera"] = args.camera
+    app["camera2"] = getattr(args, "camera_2", "") or os.environ.get("REBOT_CAMERA_2", "")
+    app["camera_mode"] = (getattr(args, "camera_mode", "")
+                          or os.environ.get("REBOT_CAMERA_MODE", "")).strip().lower()
+    app["camera2_mode"] = (getattr(args, "camera2_mode", "")
+                           or os.environ.get("REBOT_CAMERA2_MODE", "")).strip().lower()
     app["mediamtx_api"] = (getattr(args, "mediamtx_api", "")
                            or os.environ.get("REBOT_MEDIAMTX_API", "http://127.0.0.1:9997")).rstrip("/")
     app["recordings"] = Path(getattr(args, "recordings", "")
                              or os.environ.get("REBOT_RECORDINGS", str(WORK / "recordings"))).resolve()
-    # "x,y,z,yaw" in metres and degrees: where the tag sits on the base, in the
-    # robot's own frame. A capture that sees it writes the rig with no arm
-    # motion; a sweep can also use it instead of a tap.
-    app["marker"] = base_marker.parse_spec(getattr(args, "marker_at", "")
-                                or os.environ.get("REBOT_MARKER_AT", ""),
-                                getattr(args, "marker_size", 0.0)
-                                or float(os.environ.get("REBOT_MARKER_SIZE", "0.04")))
+    # One or more base tags in the robot's frame: supports single flat/vertical
+    # specs, "flat", "dual-vertical", semicolon/pipe lists, or JSON arrays.
+    marker_text = getattr(args, "marker_at", "") or os.environ.get("REBOT_MARKER_AT", "")
+    marker_size = getattr(args, "marker_size", 0.0) or float(os.environ.get("REBOT_MARKER_SIZE", "0.04"))
+    app["markers"] = base_marker.parse_specs(marker_text, marker_size)
+    app["marker"] = app["markers"][0] if app["markers"] else None
     # The tool tip below the flange: fixed mode can take it from the rig, but a
     # handheld profile and the planner's fallback need a number.
     app["tip_m"] = float(getattr(args, "tip_mm", 0.0)
@@ -4338,6 +4519,8 @@ def build_app(args) -> web.Application:
     app["calibration_started"] = None
     app["rig"] = None
     app["witness"] = None
+    app["rig2"] = None
+    app["witness2"] = None
     app["captures"].mkdir(parents=True, exist_ok=True)
     app["calib"].mkdir(parents=True, exist_ok=True)
     # A fitted rig is picked up from the standard path at startup. Both the tag
@@ -4362,6 +4545,19 @@ def build_app(args) -> web.Application:
         except witness.WitnessError as error:
             raise SystemExit("the rig's witness frame cannot be used: %s" % error) from error
         app["extrinsics_path"] = str(rig_path)
+    # Optional second fixed camera rig (extrinsics-cam2.json).
+    rig2_candidate = app["calib"] / "extrinsics-cam2.json"
+    if rig2_candidate.is_file():
+        try:
+            app["rig2"] = extrinsics.load_rig(rig2_candidate)
+            app["extrinsics_path2"] = str(rig2_candidate)
+            try:
+                app["witness2"] = witness.load_for(app["rig2"], rig2_candidate.resolve().parent)
+            except witness.WitnessError as error:
+                logging.warning("cam2 rig witness cannot be used: %s", error)
+                app["witness2"] = None
+        except extrinsics.ExtrinsicsError as error:
+            logging.warning("cam2 rig %s could not be loaded: %s", rig2_candidate, error)
     app["plane_z"] = args.plane_z
     app["tool_axis"] = args.tool_axis
     app["yaw"] = args.yaw
@@ -4560,7 +4756,7 @@ def build_app(args) -> web.Application:
     app.router.add_get("/captures/{id}/{name}", handle_file)
     app.router.add_get("/favicon.ico", handle_favicon)
     if not args.no_whip:
-        for kind in ("whip", "whep"):
+        for kind in ("whip", "whep", "whip2", "whep2"):
             app.router.add_post("/" + kind, handle_relay)
             app.router.add_patch("/" + kind + "/{session}", handle_relay)
             app.router.add_delete("/" + kind + "/{session}", handle_relay)
@@ -4584,6 +4780,8 @@ def main(argv=None):
     parser.add_argument("--mediamtx", default=os.environ.get("REBOT_MEDIAMTX", "http://127.0.0.1:8889"),
                         help="MediaMTX base URL for the WHIP proxy")
     parser.add_argument("--whip-path", default="phone", help="MediaMTX path the phone publishes to")
+    parser.add_argument("--whip-path-2", default=os.environ.get("REBOT_WHIP_PATH_2", "phone2"),
+                        help="MediaMTX path for the second camera (/whip2, /whep2)")
     parser.add_argument("--no-whip", action="store_true", help="disable live preview publishing")
     parser.add_argument("--planner", default=os.environ.get("REBOT_PLANNER", "http://127.0.0.1:8000"),
                         help="arm gateway base URL")
@@ -4611,6 +4809,14 @@ def main(argv=None):
                              "<calib-dir>/extrinsics-fixed.json when it exists")
     parser.add_argument("--camera", default=os.environ.get("REBOT_CAMERA", ""),
                         help="rtsp://, http:// snapshot, or device:N, for the automatic sweep")
+    parser.add_argument("--camera-2", default=os.environ.get("REBOT_CAMERA_2", ""),
+                        help="optional second camera URL (e.g. rtsp://mediamtx:8554/phone2)")
+    parser.add_argument("--calib-2", default=os.environ.get("REBOT_CALIB_2", ""),
+                        help="optional intrinsics JSON for camera 2 (defaults to camera 1 calib)")
+    parser.add_argument("--camera-mode", default=os.environ.get("REBOT_CAMERA_MODE", ""),
+                        help="optional default mode for camera 1: fixed or handheld")
+    parser.add_argument("--camera2-mode", default=os.environ.get("REBOT_CAMERA2_MODE", ""),
+                        help="optional default mode for camera 2: fixed or handheld")
     parser.add_argument("--mediamtx-api", default=os.environ.get("REBOT_MEDIAMTX_API",
                                                                  "http://127.0.0.1:9997"),
                         help="MediaMTX control API, used to record a sweep")

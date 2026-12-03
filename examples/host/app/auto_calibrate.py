@@ -1029,20 +1029,12 @@ def run(arm, eye, calibration, options: Options, captures_dir, recorder, mount="
     if seed_T is None:
         bootstrap(options)
     if options.marker and seed_T is None:
-        # The marker gives the camera outright; there is nothing to search. The
+        # The marker(s) give the camera outright; there is nothing to search. The
         # sweep then only verifies, and the tip detector's projection lands on
         # the gripper instead of hunting for it.
         try:
-            T_guess = base_marker.camera_pose(
-                frames[0], K, dist,
-                at=options.marker.get("at", (0.0, 0.0, 0.0)),
-                yaw=float(options.marker.get("yaw", 0.0)),
-                size_m=float(options.marker.get("size_m", base_marker.SIZE_M)),
-                marker_id=(int(options.marker["id"]) if options.marker.get("id") is not None
-                           else base_marker.MARKER_ID),
-                # The standard tag stands on the side of the column; composing
-                # it as if it lay flat would rotate the camera 90 degrees.
-                mode="vertical")
+            T_guess, _ev = base_marker.camera_solve_markers(
+                frames[0], K, dist, options.marker, default_mode="vertical")
         except base_marker.MarkerError as error:
             if not options.click:
                 raise AutoError(
@@ -1232,25 +1224,20 @@ def verify_marker(evidence, camera_at=None):
 
 
 def solve_marker(frame, calibration, marker, plane_z=0.0, mount="fixed"):
-    """`T_base_cam` from one still of the tag, with the evidence for it.
+    """`T_base_cam` from one still of 1..N configured base tags, with evidence.
 
-    This is the whole fixed-rig calibration when the tag is visible: no sweep, no
+    Accepts a single marker dict or a list of marker dicts (flat and/or vertical).
+    This is the whole fixed-rig calibration when a tag is visible: no sweep, no
     tap, no arm motion. The rig's `method` records that, so an audit can tell it
     apart from a tip sweep.
     """
-    if not isinstance(marker, dict) or marker.get("at") is None:
+    specs = base_marker.normalize_markers(marker, default_mode="vertical")
+    if not specs:
         raise AutoError("the base marker has no placement: set REBOT_MARKER_AT to its centre "
-                        "and heading (see docs/base-marker.md)")
+                        "and heading (e.g. 'flat', 'dual-vertical', or 'x,y,z,yaw,id,mode')")
     started = time.time()
-    matrix, evidence = base_marker.camera_solve(
-        frame, calibration.K, calibration.dist,
-        at=marker["at"],
-        yaw=float(marker.get("yaw", 0.0)),
-        size_m=float(marker.get("size_m", base_marker.SIZE_M)),
-        marker_id=(int(marker["id"]) if marker.get("id") is not None
-                   else base_marker.MARKER_ID),
-        # The standard placement is upright on the side of the column.
-        mode="vertical")
+    matrix, evidence = base_marker.camera_solve_markers(
+        frame, calibration.K, calibration.dist, specs, default_mode="vertical")
     verdict = verify_marker(evidence, camera_at=matrix[:3, 3])
     size = (int(frame.shape[1]), int(frame.shape[0]))
     rig = ex.Rig(

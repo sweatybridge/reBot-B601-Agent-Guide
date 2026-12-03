@@ -54,3 +54,12 @@ paths:
     # the decode for an extracted frame short.
     recordSegmentDuration: 10s
     recordDeleteAfter: 0s
+  phone2:
+    source: publisher
+    # Second camera (fixed opposite-side or handheld) published via /whip2 and
+    # viewed on /live via /whep2 (or rtsp://127.0.0.1:8554/phone2).
+    record: no
+    recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+    recordFormat: fmp4
+    recordSegmentDuration: 10s
+    recordDeleteAfter: 0s

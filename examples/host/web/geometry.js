@@ -247,6 +247,64 @@
     };
   }
 
+  function rayBase(camera, T, u, v) {
+    const [x, y] = undistort(u, v, camera);
+    const origin = [T[0][3], T[1][3], T[2][3]];
+    let direction = [
+      T[0][0] * x + T[0][1] * y + T[0][2],
+      T[1][0] * x + T[1][1] * y + T[1][2],
+      T[2][0] * x + T[2][1] * y + T[2][2],
+    ];
+    const norm = Math.hypot(direction[0], direction[1], direction[2]);
+    if (!(norm > 1e-12)) throw new Error("degenerate tap ray");
+    direction = direction.map((value) => value / norm);
+    return { origin: origin, direction: direction };
+  }
+
+  function triangulateRays(cam1, T1, u1, v1, cam2, T2, u2, v2) {
+    const r1 = rayBase(cam1, T1, u1, v1);
+    const r2 = rayBase(cam2, T2, u2, v2);
+    const w0 = [
+      r1.origin[0] - r2.origin[0],
+      r1.origin[1] - r2.origin[1],
+      r1.origin[2] - r2.origin[2],
+    ];
+    const b = r1.direction[0] * r2.direction[0]
+      + r1.direction[1] * r2.direction[1]
+      + r1.direction[2] * r2.direction[2];
+    const d = r1.direction[0] * w0[0] + r1.direction[1] * w0[1] + r1.direction[2] * w0[2];
+    const e = r2.direction[0] * w0[0] + r2.direction[1] * w0[1] + r2.direction[2] * w0[2];
+    const denom = 1.0 - b * b;
+    const angleDeg = Math.acos(Math.min(1, Math.abs(b))) * 180 / Math.PI;
+    if (denom < 1e-4 || angleDeg < 3.0) {
+      throw new Error("the two camera rays are nearly parallel (" + angleDeg.toFixed(1) + " deg)");
+    }
+    const s = (b * e - d) / denom;
+    const t = (e - b * d) / denom;
+    if (!(s > 0.05) || !(t > 0.05)) {
+      throw new Error("triangulated point lies behind one of the cameras");
+    }
+    const p1 = [
+      r1.origin[0] + s * r1.direction[0],
+      r1.origin[1] + s * r1.direction[1],
+      r1.origin[2] + s * r1.direction[2],
+    ];
+    const p2 = [
+      r2.origin[0] + t * r2.direction[0],
+      r2.origin[1] + t * r2.direction[1],
+      r2.origin[2] + t * r2.direction[2],
+    ];
+    const skewM = Math.hypot(p1[0] - p2[0], p1[1] - p2[1], p1[2] - p2[2]);
+    return {
+      point: [0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]), 0.5 * (p1[2] + p2[2])],
+      skew_m: skewM,
+      skew_mm: skewM * 1000.0,
+      angle_deg: angleDeg,
+      depth1_m: s,
+      depth2_m: t,
+    };
+  }
+
   if (typeof window !== "undefined") {
     window.ReachGeometry = {
       identity: identity, matMul: matMul, matVec: matVec, transpose: transpose,
@@ -255,6 +313,7 @@
       blendOrientation: blendOrientation,
       makeCamera: makeCamera, project: project, matrixPose: matrixPose,
       scaleCalibration: scaleCalibration, undistort: undistort, rayPlane: rayPlane,
+      rayBase: rayBase, triangulateRays: triangulateRays,
       shapeTurn: shapeTurn, mapPixel: mapPixel,
     };
   }
@@ -266,6 +325,7 @@
       blendOrientation: blendOrientation,
       makeCamera: makeCamera, project: project, matrixPose: matrixPose,
       scaleCalibration: scaleCalibration, undistort: undistort, rayPlane: rayPlane,
+      rayBase: rayBase, triangulateRays: triangulateRays,
       shapeTurn: shapeTurn, mapPixel: mapPixel,
     };
   }

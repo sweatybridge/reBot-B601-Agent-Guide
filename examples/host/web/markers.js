@@ -48,6 +48,7 @@
     const container = options.pins;
     const status = options.onStatus || function () {};
     const onChange = options.onChange || function () {};
+    const onRender = options.onRender || function () {};
     const projectPoint = options.project || null;
     const heightAt = options.height || null;
     const locate = options.locate || null;
@@ -135,7 +136,92 @@
       });
       container.hidden = calibrating;
       container.classList.toggle("disabled", !enabled || busy);
+      onRender(markers, !enabled || busy, calibrating);
       scheduleProjection();
+    }
+
+    function addTip(tip, meta, pixelHint) {
+      if (!enabled) return { ok: false, error: "markers are off: switch the page to markers" };
+      if (calibrating) return { ok: false, error: "calibration mode is on" };
+      if (busy) return { ok: false, error: "a marker is still being located" };
+      if (markers.length >= MAX_MARKERS) {
+        status("10 markers is the limit; clear one first", "warn");
+        return { ok: false, error: MAX_MARKERS + " markers is the limit" };
+      }
+      if (!Array.isArray(tip) || tip.length !== 3 || !tip.every((v) => Number.isFinite(Number(v)))) {
+        return { ok: false, error: "tip must be finite [x, y, z]" };
+      }
+      const cleanTip = [Number(tip[0]), Number(tip[1]), Number(tip[2])];
+      let px = Array.isArray(pixelHint) && pixelHint.length === 2 ? pixelHint.slice() : null;
+      if (!px && projectPoint) {
+        try {
+          const p = projectPoint(cleanTip);
+          if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) px = p;
+        } catch (_err) { /* no projection in primary cam */ }
+      }
+      const target = { tip: cleanTip };
+      if (px) target.pixel = px.slice();
+      if (meta && typeof meta === "object") {
+        if (meta.action) target.action = String(meta.action);
+        if (Number.isFinite(Number(meta.yaw_deg))) target.yaw_deg = Number(meta.yaw_deg);
+        if (typeof meta.yaw_symmetric === "boolean") target.yaw_symmetric = meta.yaw_symmetric;
+        if (Number.isFinite(Number(meta.close_width_mm))) {
+          target.close_width_mm = Number(meta.close_width_mm);
+        }
+        if (meta.camera) target.camera = String(meta.camera);
+      }
+      const radius = Math.hypot(cleanTip[0], cleanTip[1]);
+      markers.push({
+        u: px ? px[0] : NaN,
+        v: px ? px[1] : NaN,
+        pixel: px,
+        target: target,
+        radius: radius,
+      });
+      const ptStr = cleanTip.map((v) => v.toFixed(3)).join(", ");
+      const actNote = target.action
+        ? (" · " + target.action)
+        : (markers.length % 2 === 1 ? " · gripper will close" : " · gripper will open");
+      status("marker " + markers.length + " at tip [" + ptStr + "] m" + actNote,
+        (target.action === "press" || (!target.action && markers.length % 2 === 1) || target.action === "grasp")
+          ? "warn" : "good");
+      render();
+      onChange();
+      return { ok: true, index: markers.length, marker: markers[markers.length - 1] };
+    }
+
+    function addViaTip(tip, pixelHint) {
+      if (!enabled) return { ok: false, error: "markers are off: switch the page to markers" };
+      if (calibrating) return { ok: false, error: "calibration mode is on" };
+      if (busy) return { ok: false, error: "a marker is still being located" };
+      if (!markers.length) {
+        return { ok: false, error: "place a marker first: vias attach to the last marker" };
+      }
+      const owner = markers[markers.length - 1];
+      if ((owner.vias || []).length >= MAX_VIAS) {
+        status(MAX_VIAS + " vias per marker is the limit", "warn");
+        return { ok: false, error: MAX_VIAS + " vias per marker is the limit" };
+      }
+      if (!Array.isArray(tip) || tip.length !== 3 || !tip.every((v) => Number.isFinite(Number(v)))) {
+        return { ok: false, error: "via tip must be finite [x, y, z]" };
+      }
+      const cleanTip = [Number(tip[0]), Number(tip[1]), Number(tip[2])];
+      let px = Array.isArray(pixelHint) && pixelHint.length === 2 ? pixelHint.slice() : null;
+      if (!px && projectPoint) {
+        try {
+          const p = projectPoint(cleanTip);
+          if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) px = p;
+        } catch (_err) { /* no projection in primary cam */ }
+      }
+      if (!owner.vias) owner.vias = [];
+      owner.vias.push({ u: px ? px[0] : NaN, v: px ? px[1] : NaN, pixel: px, tip: cleanTip });
+      owner.target.via = owner.vias.map((via) => via.tip);
+      const ptStr = cleanTip.map((v) => v.toFixed(3)).join(", ");
+      status("via " + owner.vias.length + " to reach marker " + markers.length
+        + " at tip [" + ptStr + "] m · pass-through", "good");
+      render();
+      onChange();
+      return { ok: true, index: markers.length, via: owner.vias.length, marker: owner };
     }
 
     async function addAt(clientX, clientY, meta) {
@@ -361,6 +447,8 @@
     return {
       addAt: addAt,
       addViaAt: addViaAt,
+      addTip: addTip,
+      addViaTip: addViaTip,
       updateTip: updateTip,
       clearLast: clearLast,
       clear: function () {
