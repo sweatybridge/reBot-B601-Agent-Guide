@@ -352,17 +352,29 @@
     const getHeight = options.getHeight || (() => 0.04);
     const getToolAxis = options.getToolAxis || (() => "current");
     const getArmJoints = options.getArmJoints || (() => null);
+    const token = typeof options.token === "function" ? options.token : (() => "");
+    const onCadStatus = typeof options.onCadStatus === "function" ? options.onCadStatus : function () {};
     const onPick = typeof options.onPick === "function" ? options.onPick : null;
     const onHover = typeof options.onHover === "function" ? options.onHover : null;
 
     let active = false;
     let viewMode = options.initialMode === "3d" ? "3d" : "topdown"; // "topdown" | "3d"
     let sourceFilter = "fused"; // "fused" | "cam1" | "cam2"
+    let armStyle = options.initialArmStyle === "urdf" ? "urdf" : "cad"; // "cad" | "urdf"
     let rafId = 0;
     let lastDrawAt = 0;
     let hoverPoint = null;
     let bandCacheKey = "";
     let bandCache = null;
+
+    const STANDBY_Q = [0, 2.02, 0.52, 1.5, 0, 0, 2.0];
+    const cadRenderer = (typeof window !== "undefined" && window.CadRenderer)
+      ? window.CadRenderer.create({
+        token: token,
+        onProgress: (st) => onCadStatus(st),
+      })
+      : null;
+    if (!cadRenderer && armStyle === "cad") armStyle = "urdf";
 
     const orbit = {
       target: [0.22, 0.0, 0.03],
@@ -797,7 +809,7 @@
       }
     }
 
-    function drawRobotArm(proj, q, planeZ) {
+    function drawRobotArmUrdf(proj, q, planeZ, isLive) {
       if (!Array.isArray(q) || q.length < 6) return;
       const q6 = q.slice(0, 6).map(Number);
       if (!q6.every(Number.isFinite)) return;
@@ -816,19 +828,29 @@
             "rgba(0, 0, 0, 0.42)", 3);
         }
       }
-      // Arm links.
+      // URDF kinematic links + dashed styling if offline standby pose.
+      const dash = isLive ? null : [5, 4];
       for (let i = 0; i < pts.length - 1; i += 1) {
         const w = i < 3 ? 5 : (i < 5 ? 3.8 : 2.8);
-        drawLine3D(proj, pts[i], pts[i + 1], "#0b1220", w + 2.2);
-        drawLine3D(proj, pts[i], pts[i + 1], i === pts.length - 2 ? "#7dd3fc" : "#e2e8f0", w);
+        drawLine3D(proj, pts[i], pts[i + 1], "#0b1220", w + 2.2, dash);
+        drawLine3D(proj, pts[i], pts[i + 1],
+          i === pts.length - 2 ? "#7dd3fc" : (isLive ? "#e2e8f0" : "#94a3b8"), w, dash);
       }
-      // Joint nodes.
+      // Local joint rotation axes (URDF revolute axis needles) + pivot nodes.
+      for (let i = 0; i < fk.frames.length; i += 1) {
+        const f = fk.frames[i];
+        if (proj.mode === "3d" && Array.isArray(f.axis)) {
+          const a0 = sub3(f.position, scale3(f.axis, 0.028));
+          const a1 = add3(f.position, scale3(f.axis, 0.028));
+          drawLine3D(proj, a0, a1, "rgba(250, 204, 21, 0.85)", 1.6);
+        }
+      }
       for (let i = 1; i < pts.length; i += 1) {
         const sp = proj.project(pts[i]);
         if (!sp) continue;
         ctx.save();
         ctx.beginPath();
-        ctx.arc(sp.x, sp.y, i === pts.length - 1 ? 4.5 : 3.5, 0, Math.PI * 2);
+        ctx.arc(sp.x, sp.y, i === pts.length - 1 ? 4.5 : 3.8, 0, Math.PI * 2);
         ctx.fillStyle = i === pts.length - 1 ? "#38bdf8" : "#f8fafc";
         ctx.strokeStyle = "#0f172a";
         ctx.lineWidth = 1.4;
@@ -836,11 +858,75 @@
         ctx.stroke();
         ctx.restore();
       }
+      // End-effector URDF triad + parallel gripper jaw indicators.
+      if (fk.rotation) {
+        const tip = fk.position;
+        const R = fk.rotation;
+        const ex = [R[0][0], R[1][0], R[2][0]];
+        const ey = [R[0][1], R[1][1], R[2][1]];
+        const ez = [R[0][2], R[1][2], R[2][2]];
+        drawLine3D(proj, tip, add3(tip, scale3(ex, 0.036)), "#ff6b6b", 1.8);
+        drawLine3D(proj, tip, add3(tip, scale3(ey, 0.036)), "#45c98a", 1.8);
+        drawLine3D(proj, tip, add3(tip, scale3(ez, 0.036)), "#4ea1ff", 1.8);
+        const halfGap = (window.CadRenderer && cadRenderer && cadRenderer.manifest)
+          ? window.CadRenderer.gripperSlideFromQ(q, cadRenderer.manifest.gripper)
+          : 0.022;
+        const baseBack = sub3(tip, scale3(ex, 0.042));
+        const l0 = add3(baseBack, scale3(ey, halfGap));
+        const l1 = add3(tip, scale3(ey, halfGap));
+        const r0 = sub3(baseBack, scale3(ey, halfGap));
+        const r1 = sub3(tip, scale3(ey, halfGap));
+        drawLine3D(proj, l0, r0, "#a3e635", 2.2);
+        drawLine3D(proj, l0, l1, "#a3e635", 2.4);
+        drawLine3D(proj, r0, r1, "#a3e635", 2.4);
+      }
       // Vertical drop-line from tool tip to worktop.
       if (proj.mode === "3d") {
         const tip = fk.position;
         drawLine3D(proj, tip, [tip[0], tip[1], planeZ], "rgba(56, 189, 248, 0.55)", 1.2, [3, 3]);
       }
+    }
+
+    function drawRobotArm(proj, rawQ, planeZ, size) {
+      const isLive = Array.isArray(rawQ) && rawQ.length >= 6;
+      const q = isLive ? rawQ : STANDBY_Q;
+      if (armStyle === "cad" && cadRenderer && window.CadRenderer) {
+        const st = cadRenderer.getStatus();
+        if (st.state === "idle") cadRenderer.load();
+        if (cadRenderer.ready) {
+          // Draw soft worktop shadow under CAD arm in 3D mode.
+          const q6 = q.slice(0, 6).map(Number);
+          const fk = q6.every(Number.isFinite) ? A.forward(q6, true) : null;
+          if (proj.mode === "3d" && fk && Array.isArray(fk.frames)) {
+            const pts = [[0, 0, planeZ]].concat(
+              fk.frames.map((f) => f.position),
+              [fk.position]
+            );
+            for (let i = 0; i < pts.length - 1; i += 1) {
+              drawLine3D(proj,
+                [pts[i][0], pts[i][1], planeZ + 0.001],
+                [pts[i + 1][0], pts[i + 1][1], planeZ + 0.001],
+                "rgba(0, 0, 0, 0.35)", 5);
+            }
+          }
+          const viewProj = proj.mode === "3d"
+            ? window.CadRenderer.makeOrbitViewProj(proj.cam, 0.03, 8.0)
+            : window.CadRenderer.makeTopDownViewProj(proj.view, size.width, size.height);
+          const eyePos = proj.mode === "3d" ? proj.cam.eye : [0.22, 0.0, 2.0];
+          const glCanvas = cadRenderer.render(
+            viewProj, eyePos, q, canvas.width, canvas.height, isLive ? 1.0 : 0.72
+          );
+          if (glCanvas) {
+            ctx.drawImage(glCanvas, 0, 0, size.width, size.height);
+          }
+          if (proj.mode === "3d" && fk) {
+            const tip = fk.position;
+            drawLine3D(proj, tip, [tip[0], tip[1], planeZ], "rgba(56, 189, 248, 0.55)", 1.2, [3, 3]);
+          }
+          return;
+        }
+      }
+      drawRobotArmUrdf(proj, q, planeZ, isLive);
     }
 
     function drawMarkers(proj, targets, planeZ) {
@@ -969,7 +1055,7 @@
       drawBaseTags(proj, config);
       drawReachBand(proj, config, height);
       drawCameraFrustums(proj, cams, planeZ);
-      drawRobotArm(proj, getArmJoints(), planeZ);
+      drawRobotArm(proj, getArmJoints(), planeZ, size);
       drawMarkers(proj, getMarkers(), planeZ);
       drawHoverReticle(proj, planeZ);
 
@@ -982,9 +1068,12 @@
         : (sourceFilter === "fused"
           ? ("fused " + fusedCount + " cam" + (fusedCount === 1 ? "" : "s"))
           : (sourceFilter + " only"));
+      const armTag = armStyle === "cad"
+        ? (cadRenderer && cadRenderer.ready ? "CAD" : "CAD loading…")
+        : "URDF";
       ctx.font = "500 11px system-ui, -apple-system, sans-serif";
       ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
-      ctx.fillText(srcText + " · " + modeText, 10, size.height - 10);
+      ctx.fillText(srcText + " · " + armTag + " · " + modeText, 10, size.height - 10);
 
       rafId = requestAnimationFrame(render);
     }
@@ -1106,9 +1195,17 @@
       setSource: function (src) {
         sourceFilter = (src === "cam1" || src === "cam2") ? src : "fused";
       },
+      setArmStyle: function (style) {
+        armStyle = style === "urdf" ? "urdf" : "cad";
+        if (armStyle === "cad" && cadRenderer && cadRenderer.getStatus().state === "idle") {
+          cadRenderer.load();
+        }
+      },
       resetCamera: resetCamera,
       get mode() { return viewMode; },
       get source() { return sourceFilter; },
+      get armStyle() { return armStyle; },
+      get cadStatus() { return cadRenderer ? cadRenderer.getStatus() : { state: "unavailable" }; },
       get active() { return active; },
     };
   }

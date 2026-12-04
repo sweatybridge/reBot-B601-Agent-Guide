@@ -183,7 +183,141 @@ WEB_JS_ASSETS = frozenset({
     "viewer.js", "api.js", "video.js", "reach-config.js", "geometry.js",
     "arm-model.js", "reach.js", "aruco.js", "markers.js", "height.js",
     "locate.js", "ekf.js", "stream.js", "trace.js", "fused-view.js",
+    "cad-renderer.js",
 })
+
+CAD_DIR = HERE / "cad"
+CAD_MESH_DIR = CAD_DIR / "meshes"
+_CAD_MANIFEST_CACHE = None
+
+
+def _parse_floats(text, default):
+    if not text:
+        return list(default)
+    parts = str(text).split()
+    if len(parts) != len(default):
+        return list(default)
+    try:
+        return [float(p) for p in parts]
+    except ValueError:
+        return list(default)
+
+
+def _build_cad_manifest() -> dict:
+    """Parse ReBot_Arm_RS.urdf into a browser-ready JSON manifest (materials, joints, visuals)."""
+    global _CAD_MANIFEST_CACHE
+    if _CAD_MANIFEST_CACHE is not None:
+        return _CAD_MANIFEST_CACHE
+    import xml.etree.ElementTree as ET
+
+    urdf_path = CAD_DIR / "ReBot_Arm_RS.urdf"
+    if not urdf_path.is_file():
+        return {"ok": True, "available": False, "robot": "ReBot_Arm_RS",
+                "materials": {}, "joints": [], "visuals": [],
+                "error": "ReBot_Arm_RS.urdf not found"}
+
+    root = ET.parse(urdf_path).getroot()
+    materials = {}
+    for mat in root.findall("material"):
+        name = mat.get("name")
+        color = mat.find("color")
+        if name and color is not None:
+            materials[name] = _parse_floats(color.get("rgba"), [0.7, 0.7, 0.7, 1.0])
+
+    joints = []
+    for joint in root.findall("joint"):
+        origin = joint.find("origin")
+        parent = joint.find("parent")
+        child = joint.find("child")
+        axis = joint.find("axis")
+        limit = joint.find("limit")
+        joints.append({
+            "name": joint.get("name", ""),
+            "type": joint.get("type", "fixed"),
+            "parent": parent.get("link", "") if parent is not None else "",
+            "child": child.get("link", "") if child is not None else "",
+            "xyz": _parse_floats(origin.get("xyz") if origin is not None else None, [0.0, 0.0, 0.0]),
+            "rpy": _parse_floats(origin.get("rpy") if origin is not None else None, [0.0, 0.0, 0.0]),
+            "axis": _parse_floats(axis.get("xyz") if axis is not None else None, [0.0, 0.0, 1.0]),
+            "lower": float(limit.get("lower")) if (limit is not None and limit.get("lower") is not None) else None,
+            "upper": float(limit.get("upper")) if (limit is not None and limit.get("upper") is not None) else None,
+        })
+
+    visuals = []
+    available_meshes = 0
+    for link in root.findall("link"):
+        link_name = link.get("name", "")
+        for vis in link.findall("visual"):
+            geom = vis.find("geometry")
+            mesh = geom.find("mesh") if geom is not None else None
+            if mesh is None or not mesh.get("filename"):
+                continue
+            fname = Path(mesh.get("filename")).name
+            origin = vis.find("origin")
+            mat_el = vis.find("material")
+            mat_name = mat_el.get("name", "") if mat_el is not None else ""
+            rgba = materials.get(mat_name)
+            if rgba is None and mat_el is not None:
+                c_el = mat_el.find("color")
+                if c_el is not None:
+                    rgba = _parse_floats(c_el.get("rgba"), [0.7, 0.7, 0.7, 1.0])
+            if rgba is None:
+                rgba = [0.7, 0.7, 0.7, 1.0]
+            mesh_file = CAD_MESH_DIR / fname
+            present = mesh_file.is_file()
+            if present:
+                available_meshes += 1
+            visuals.append({
+                "link": link_name,
+                "mesh": fname,
+                "url": "/cad/meshes/" + fname,
+                "bytes": mesh_file.stat().st_size if present else 0,
+                "available": present,
+                "xyz": _parse_floats(origin.get("xyz") if origin is not None else None, [0.0, 0.0, 0.0]),
+                "rpy": _parse_floats(origin.get("rpy") if origin is not None else None, [0.0, 0.0, 0.0]),
+                "material": mat_name,
+                "rgba": rgba,
+            })
+
+    manifest = {
+        "ok": True,
+        "available": available_meshes > 0,
+        "available_meshes": available_meshes,
+        "total_meshes": len(visuals),
+        "robot": root.get("name", "ReBot_Arm_RS"),
+        "materials": materials,
+        "gripper": {
+            "motor7_closed": float(rebot_ik.GRIPPER.get("motor7_closed", 0.0)),
+            "motor7_open": float(rebot_ik.GRIPPER.get("motor7_open", 2.0)),
+            "rad_per_mm": float(rebot_ik.GRIPPER.get("rad_per_mm", 0.0412)),
+        },
+        "joints": joints,
+        "visuals": visuals,
+    }
+    _CAD_MANIFEST_CACHE = manifest
+    return manifest
+
+
+async def handle_cad_manifest(request: web.Request) -> web.Response:
+    return web.json_response(_build_cad_manifest(),
+                             headers={"Cache-Control": "no-store"})
+
+
+async def handle_cad_mesh(request: web.Request) -> web.StreamResponse:
+    name = request.match_info.get("name", "")
+    if not SAFE_NAME.match(name) or not name.lower().endswith(".stl"):
+        raise web.HTTPNotFound()
+    target = (CAD_MESH_DIR / name).resolve()
+    try:
+        target.relative_to(CAD_MESH_DIR.resolve())
+    except ValueError as exc:
+        raise web.HTTPNotFound() from exc
+    if not target.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(target, headers={
+        "Content-Type": "application/octet-stream",
+        "Cache-Control": "public, max-age=86400",
+    })
 
 
 async def handle_web_js(request: web.Request) -> web.StreamResponse:
@@ -4753,6 +4887,8 @@ def build_app(args) -> web.Application:
     app.router.add_post("/capture/pose", handle_capture_pose)
     for _asset in WEB_JS_ASSETS:
         app.router.add_get("/" + _asset, handle_web_js)
+    app.router.add_get("/cad/manifest.json", handle_cad_manifest)
+    app.router.add_get("/cad/meshes/{name}", handle_cad_mesh)
     app.router.add_get("/captures/{id}/{name}", handle_file)
     app.router.add_get("/favicon.ico", handle_favicon)
     if not args.no_whip:

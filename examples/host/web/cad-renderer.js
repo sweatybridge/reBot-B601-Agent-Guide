@@ -1,0 +1,498 @@
+/* WebGL1 full-3D CAD renderer for the ReBot B601-RS SolidWorks STL meshes.
+ *
+ * Loads `/cad/manifest.json` (parsed from `ReBot_Arm_RS.urdf`) and streams the
+ * 25 binary STL visual meshes from `/cad/meshes/<name>`, posing every link and
+ * both prismatic gripper fingers using the exact URDF kinematic tree.
+ *
+ * Produces a transparent hardware-depth-buffered WebGL canvas whose camera
+ * matrix aligns sub-pixel for sub-pixel with `fused-view.js` in both 3D Orbit
+ * and Top-Down BEV modes.
+ */
+(function () {
+  "use strict";
+
+  const G = (typeof window !== "undefined" && window.ReachGeometry)
+    || (typeof require === "function" ? require("./geometry.js") : null);
+  if (!G) throw new Error("reach geometry is not loaded");
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  /* ---------------------------------------------- 4x4 matrix math (col-major) */
+
+  function mat4FromRt(R, t) {
+    // WebGL column-major 4x4 from row-major 3x3 R and 3-vec t.
+    return new Float32Array([
+      R[0][0], R[1][0], R[2][0], 0,
+      R[0][1], R[1][1], R[2][1], 0,
+      R[0][2], R[1][2], R[2][2], 0,
+      t[0],    t[1],    t[2],    1,
+    ]);
+  }
+
+  function mat4Mul(a, b) {
+    // Column-major 4x4 multiplication: out = a * b.
+    const out = new Float32Array(16);
+    for (let col = 0; col < 4; col += 1) {
+      const b0 = b[col * 4];
+      const b1 = b[col * 4 + 1];
+      const b2 = b[col * 4 + 2];
+      const b3 = b[col * 4 + 3];
+      out[col * 4]     = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
+      out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
+      out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return out;
+  }
+
+  function mat4TransformPoint(m, p) {
+    const x = m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12];
+    const y = m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13];
+    const z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+    const w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+    return [x, y, z, w];
+  }
+
+  /* ------------------------------ View-Projection matching fused-view.js */
+
+  function makeOrbitViewProj(cam, near, far) {
+    const n = near || 0.03;
+    const f = far || 8.0;
+    const r = cam.right;
+    const u = cam.up;
+    const fwd = cam.forward;
+    const e = cam.eye;
+    const sx = (2.0 * cam.focal) / Math.max(1, cam.width);
+    const sy = (2.0 * cam.focal) / Math.max(1, cam.height);
+    const a = (f + n) / (f - n);
+    const b = (-2.0 * f * n) / (f - n);
+
+    const er = -(r[0] * e[0] + r[1] * e[1] + r[2] * e[2]);
+    const eu = -(u[0] * e[0] + u[1] * e[1] + u[2] * e[2]);
+    const ef = -(fwd[0] * e[0] + fwd[1] * e[1] + fwd[2] * e[2]);
+
+    // Row 0: sx * (r . P + er)
+    // Row 1: sy * (u . P + eu)
+    // Row 2: a  * (fwd . P + ef) + b
+    // Row 3: 1  * (fwd . P + ef)
+    return new Float32Array([
+      sx * r[0], sy * u[0], a * fwd[0], fwd[0],
+      sx * r[1], sy * u[1], a * fwd[1], fwd[1],
+      sx * r[2], sy * u[2], a * fwd[2], fwd[2],
+      sx * er,   sy * eu,   a * ef + b, ef,
+    ]);
+  }
+
+  function makeTopDownViewProj(view, width, height) {
+    // Matches projectTopDown:
+    //   sx = W/2 - (y - centerY) * scale  =>  x_ndc = (-2 * scale / W) * (y - centerY)
+    //   sy = H/2 - (x - centerX) * scale  =>  y_ndc = (+2 * scale / H) * (x - centerX)
+    //   higher z is closer to viewer (z_ndc = -1 at z=+1.2, +1 at z=-0.3)
+    const kx = (2.0 * view.scale) / Math.max(1, height);
+    const ky = (-2.0 * view.scale) / Math.max(1, width);
+    const zTop = 1.2;
+    const zBot = -0.3;
+    const kz = -2.0 / (zTop - zBot);
+    const tz = (zTop + zBot) / (zTop - zBot);
+    return new Float32Array([
+      0,  kx, 0,  0,
+      ky, 0,  0,  0,
+      0,  0,  kz, 0,
+      -ky * view.centerY, -kx * view.centerX, tz, 1,
+    ]);
+  }
+
+  /* -------------------------------------------- URDF full link transforms */
+
+  function gripperSlideFromQ(q, gripperCfg) {
+    if (!Array.isArray(q) || q.length < 7 || !Number.isFinite(Number(q[6]))) {
+      return 0.024; // neutral half-open jaw visual when motor 7 is unavailable
+    }
+    const cfg = gripperCfg || {};
+    const closed = Number.isFinite(Number(cfg.motor7_closed)) ? Number(cfg.motor7_closed) : 0.0;
+    const radPerMm = Number(cfg.rad_per_mm) > 1e-6 ? Number(cfg.rad_per_mm) : 0.0412;
+    const widthMm = clamp((Number(q[6]) - closed) / radPerMm, 0, 100);
+    return clamp((widthMm * 0.001) * 0.5, 0.0, 0.05);
+  }
+
+  function computeLinkTransforms(joints, q, gripperCfg) {
+    const qArr = Array.isArray(q) ? q : [0, 0, 0, 0, 0, 0];
+    const jointAngle = {
+      joint1: Number(qArr[0]) || 0,
+      joint2: Number(qArr[1]) || 0,
+      joint3: Number(qArr[2]) || 0,
+      joint4: Number(qArr[3]) || 0,
+      joint5: Number(qArr[4]) || 0,
+      joint6: Number(qArr[5]) || 0,
+    };
+    const slide = gripperSlideFromQ(qArr, gripperCfg);
+
+    const frames = {
+      base_link: { R: G.identity(), t: [0, 0, 0] },
+    };
+    for (const j of (joints || [])) {
+      const parent = frames[j.parent];
+      if (!parent) continue;
+      const offset = G.matVec(parent.R, j.xyz || [0, 0, 0]);
+      let t = [
+        parent.t[0] + offset[0],
+        parent.t[1] + offset[1],
+        parent.t[2] + offset[2],
+      ];
+      let R = G.matMul(parent.R, G.rpyToMatrix(j.rpy || [0, 0, 0]));
+      if (j.type === "revolute" || j.type === "continuous") {
+        const angle = Object.prototype.hasOwnProperty.call(jointAngle, j.name)
+          ? jointAngle[j.name] : 0;
+        R = G.matMul(R, G.axisAngle(j.axis || [0, 0, 1], angle));
+      } else if (j.type === "prismatic") {
+        const ax = j.axis || [0, 0, 1];
+        const disp = G.matVec(R, [ax[0] * slide, ax[1] * slide, ax[2] * slide]);
+        t = [t[0] + disp[0], t[1] + disp[1], t[2] + disp[2]];
+      }
+      frames[j.child] = { R: R, t: t };
+    }
+    const matrices = {};
+    for (const name of Object.keys(frames)) {
+      matrices[name] = mat4FromRt(frames[name].R, frames[name].t);
+    }
+    return { frames: frames, matrices: matrices };
+  }
+
+  /* --------------------------------------------------- binary STL parser */
+
+  function parseBinaryStl(buffer) {
+    if (!buffer || buffer.byteLength < 84) {
+      throw new Error("STL buffer too short");
+    }
+    const view = new DataView(buffer);
+    const triCount = view.getUint32(80, true);
+    const expected = 84 + triCount * 50;
+    if (triCount === 0 || buffer.byteLength < expected) {
+      throw new Error("invalid or truncated binary STL (" + triCount + " tris)");
+    }
+    // Interleaved [px, py, pz, nx, ny, nz] * 3 vertices per triangle = 18 floats.
+    const data = new Float32Array(triCount * 18);
+    let offset = 84;
+    let out = 0;
+    for (let i = 0; i < triCount; i += 1) {
+      let nx = view.getFloat32(offset, true);
+      let ny = view.getFloat32(offset + 4, true);
+      let nz = view.getFloat32(offset + 8, true);
+      const ax = view.getFloat32(offset + 12, true);
+      const ay = view.getFloat32(offset + 16, true);
+      const az = view.getFloat32(offset + 20, true);
+      const bx = view.getFloat32(offset + 24, true);
+      const by = view.getFloat32(offset + 28, true);
+      const bz = view.getFloat32(offset + 32, true);
+      const cx = view.getFloat32(offset + 36, true);
+      const cy = view.getFloat32(offset + 40, true);
+      const cz = view.getFloat32(offset + 44, true);
+      offset += 50;
+
+      const nLen = Math.hypot(nx, ny, nz);
+      if (nLen < 1e-6) {
+        const ux = bx - ax, uy = by - ay, uz = bz - az;
+        const vx = cx - ax, vy = cy - ay, vz = cz - az;
+        nx = uy * vz - uz * vy;
+        ny = uz * vx - ux * vz;
+        nz = ux * vy - uy * vx;
+        const cl = Math.hypot(nx, ny, nz) || 1;
+        nx /= cl; ny /= cl; nz /= cl;
+      } else {
+        nx /= nLen; ny /= nLen; nz /= nLen;
+      }
+
+      data[out++] = ax; data[out++] = ay; data[out++] = az;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+      data[out++] = bx; data[out++] = by; data[out++] = bz;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+      data[out++] = cx; data[out++] = cy; data[out++] = cz;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+    }
+    return { vertexCount: triCount * 3, triCount: triCount, interleaved: data };
+  }
+
+  /* --------------------------------------------------- WebGL1 CAD engine */
+
+  const VERT_SRC = [
+    "attribute vec3 aPos;",
+    "attribute vec3 aNorm;",
+    "uniform mat4 uViewProj;",
+    "uniform mat4 uModel;",
+    "varying vec3 vWorldPos;",
+    "varying vec3 vWorldNorm;",
+    "void main() {",
+    "  vec4 wp = uModel * vec4(aPos, 1.0);",
+    "  vWorldPos = wp.xyz;",
+    "  vWorldNorm = normalize(mat3(uModel) * aNorm);",
+    "  gl_Position = uViewProj * wp;",
+    "}",
+  ].join("\n");
+
+  const FRAG_SRC = [
+    "precision mediump float;",
+    "uniform vec4 uColor;",
+    "uniform float uSpec;",
+    "uniform float uShininess;",
+    "uniform vec3 uEye;",
+    "varying vec3 vWorldPos;",
+    "varying vec3 vWorldNorm;",
+    "void main() {",
+    "  vec3 N = normalize(vWorldNorm);",
+    "  if (!gl_FrontFacing) N = -N;",
+    "  vec3 V = normalize(uEye - vWorldPos);",
+    "  // Soft hemisphere ambient + upper key light + cool rim light so dark",
+    "  // motors and bright CNC silver both keep crisp 3D silhouettes.",
+    "  vec3 sky = vec3(0.42, 0.46, 0.52);",
+    "  vec3 gnd = vec3(0.14, 0.16, 0.20);",
+    "  vec3 amb = mix(gnd, sky, N.z * 0.5 + 0.5);",
+    "  vec3 L1 = normalize(vec3(0.45, 0.65, 0.85));",
+    "  vec3 L2 = normalize(vec3(-0.65, -0.55, 0.45));",
+    "  float diff1 = max(dot(N, L1), 0.0);",
+    "  float diff2 = max(dot(N, L2), 0.0);",
+    "  vec3 H1 = normalize(L1 + V);",
+    "  float spec1 = pow(max(dot(N, H1), 0.0), uShininess) * uSpec;",
+    "  float rim = pow(1.0 - max(dot(N, V), 0.0), 2.5) * 0.14;",
+    "  // Lift near-black plastics/motors slightly so CAD details remain legible.",
+    "  vec3 baseCol = max(uColor.rgb, vec3(0.085, 0.095, 0.105));",
+    "  vec3 col = baseCol * (amb * 0.95 + diff1 * 0.78 + diff2 * 0.30)",
+    "           + vec3(1.0, 0.99, 0.96) * spec1",
+    "           + vec3(0.55, 0.72, 0.95) * rim;",
+    "  gl_FragColor = vec4(col, uColor.a);",
+    "}",
+  ].join("\n");
+
+  function materialParams(materialName, rgba) {
+    const name = String(materialName || "");
+    const color = Array.isArray(rgba) && rgba.length >= 4
+      ? [Number(rgba[0]), Number(rgba[1]), Number(rgba[2]), Number(rgba[3])]
+      : [0.7, 0.7, 0.7, 1.0];
+    if (name.includes("silver")) {
+      return { rgba: color, spec: 0.48, shininess: 42.0 };
+    }
+    if (name.includes("green")) {
+      return { rgba: color, spec: 0.24, shininess: 24.0 };
+    }
+    return { rgba: color, spec: 0.22, shininess: 28.0 };
+  }
+
+  function create(options) {
+    const opts = options || {};
+    const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : function () {};
+    const token = typeof opts.token === "function" ? opts.token : (() => "");
+
+    const glCanvas = document.createElement("canvas");
+    const gl = glCanvas.getContext("webgl", {
+      alpha: true,
+      antialias: true,
+      depth: true,
+      premultipliedAlpha: true,
+      preserveDrawingBuffer: false,
+    }) || glCanvas.getContext("experimental-webgl", {
+      alpha: true,
+      antialias: true,
+      depth: true,
+    });
+
+    let program = null;
+    let loc = null;
+    if (gl) {
+      function compile(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          const msg = gl.getShaderInfoLog(s);
+          gl.deleteShader(s);
+          throw new Error("WebGL shader error: " + msg);
+        }
+        return s;
+      }
+      try {
+        const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
+        const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
+        program = gl.createProgram();
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          throw new Error("WebGL link error: " + gl.getProgramInfoLog(program));
+        }
+        loc = {
+          aPos: gl.getAttribLocation(program, "aPos"),
+          aNorm: gl.getAttribLocation(program, "aNorm"),
+          uViewProj: gl.getUniformLocation(program, "uViewProj"),
+          uModel: gl.getUniformLocation(program, "uModel"),
+          uColor: gl.getUniformLocation(program, "uColor"),
+          uSpec: gl.getUniformLocation(program, "uSpec"),
+          uShininess: gl.getUniformLocation(program, "uShininess"),
+          uEye: gl.getUniformLocation(program, "uEye"),
+        };
+      } catch (_err) {
+        program = null;
+      }
+    }
+
+    let state = gl && program ? "idle" : "unavailable";
+    let errorMsg = gl && program ? "" : "WebGL unavailable";
+    let manifest = null;
+    let parts = [];       // { link, buffer, vertexCount, rgba, spec, shininess, localMat }
+    let loadedCount = 0;
+    let totalCount = 0;
+    let totalTriangles = 0;
+    let loadPromise = null;
+
+    function statusObj() {
+      return {
+        state: state,
+        loaded: loadedCount,
+        total: totalCount,
+        triangles: totalTriangles,
+        error: errorMsg,
+      };
+    }
+
+    async function fetchAuth(url) {
+      const headers = {};
+      const tok = token();
+      if (tok) headers["X-Rebot-Token"] = tok;
+      return fetch(url, { headers: headers });
+    }
+
+    async function load() {
+      if (state === "unavailable") return statusObj();
+      if (loadPromise) return loadPromise;
+      state = "loading";
+      errorMsg = "";
+      onProgress(statusObj());
+
+      loadPromise = (async () => {
+        try {
+          const resp = await fetchAuth("/cad/manifest.json");
+          if (!resp.ok) throw new Error("manifest " + resp.status);
+          manifest = await resp.json();
+          if (!manifest || !manifest.available) {
+            state = "unavailable";
+            errorMsg = (manifest && manifest.error) || "CAD STL meshes not installed on host";
+            onProgress(statusObj());
+            return statusObj();
+          }
+          const visuals = (manifest.visuals || []).filter((v) => v && v.available && v.url);
+          totalCount = visuals.length;
+          loadedCount = 0;
+          totalTriangles = 0;
+          parts = [];
+          onProgress(statusObj());
+
+          // Fetch in small concurrent batches so meshes stream smoothly without
+          // stalling WebRTC or blocking the UI thread.
+          const BATCH = 4;
+          for (let i = 0; i < visuals.length; i += BATCH) {
+            const slice = visuals.slice(i, i + BATCH);
+            await Promise.all(slice.map(async (vis) => {
+              const r = await fetchAuth(vis.url);
+              if (!r.ok) return;
+              const buf = await r.arrayBuffer();
+              const parsed = parseBinaryStl(buf);
+              const vbo = gl.createBuffer();
+              gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+              gl.bufferData(gl.ARRAY_BUFFER, parsed.interleaved, gl.STATIC_DRAW);
+
+              const mat = materialParams(vis.material, vis.rgba);
+              const hasOrigin = (vis.xyz && (vis.xyz[0] || vis.xyz[1] || vis.xyz[2]))
+                || (vis.rpy && (vis.rpy[0] || vis.rpy[1] || vis.rpy[2]));
+              const localMat = hasOrigin
+                ? mat4FromRt(G.rpyToMatrix(vis.rpy || [0, 0, 0]), vis.xyz || [0, 0, 0])
+                : null;
+              parts.push({
+                link: vis.link,
+                mesh: vis.mesh,
+                buffer: vbo,
+                vertexCount: parsed.vertexCount,
+                rgba: mat.rgba,
+                spec: mat.spec,
+                shininess: mat.shininess,
+                localMat: localMat,
+              });
+              loadedCount += 1;
+              totalTriangles += parsed.triCount;
+              onProgress(statusObj());
+            }));
+          }
+          state = parts.length > 0 ? "ready" : "unavailable";
+          onProgress(statusObj());
+          return statusObj();
+        } catch (err) {
+          state = "error";
+          errorMsg = String((err && err.message) || err);
+          onProgress(statusObj());
+          return statusObj();
+        }
+      })();
+      return loadPromise;
+    }
+
+    function render(viewProj, eyePos, q, widthPx, heightPx, alpha) {
+      if (!gl || !program || !manifest || !parts.length) return null;
+      const w = Math.max(1, Math.round(widthPx));
+      const h = Math.max(1, Math.round(heightPx));
+      if (glCanvas.width !== w || glCanvas.height !== h) {
+        glCanvas.width = w;
+        glCanvas.height = h;
+      }
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LESS);
+      gl.disable(gl.CULL_FACE);
+      gl.useProgram(program);
+
+      gl.uniformMatrix4fv(loc.uViewProj, false, viewProj);
+      gl.uniform3f(loc.uEye, eyePos[0], eyePos[1], eyePos[2]);
+
+      const { matrices } = computeLinkTransforms(manifest.joints, q, manifest.gripper);
+      const stride = 6 * 4; // 6 floats = 24 bytes
+      const aMul = Number.isFinite(Number(alpha)) ? Number(alpha) : 1.0;
+
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        const linkMat = matrices[part.link];
+        if (!linkMat) continue;
+        const model = part.localMat ? mat4Mul(linkMat, part.localMat) : linkMat;
+        gl.uniformMatrix4fv(loc.uModel, false, model);
+        gl.uniform4f(loc.uColor, part.rgba[0], part.rgba[1], part.rgba[2], part.rgba[3] * aMul);
+        gl.uniform1f(loc.uSpec, part.spec);
+        gl.uniform1f(loc.uShininess, part.shininess);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, part.buffer);
+        gl.enableVertexAttribArray(loc.aPos);
+        gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, stride, 0);
+        gl.enableVertexAttribArray(loc.aNorm);
+        gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, stride, 12);
+        gl.drawArrays(gl.TRIANGLES, 0, part.vertexCount);
+      }
+      return glCanvas;
+    }
+
+    return {
+      load: load,
+      render: render,
+      getStatus: statusObj,
+      get ready() { return parts.length > 0; },
+      get manifest() { return manifest; },
+    };
+  }
+
+  const exported = {
+    create: create,
+    parseBinaryStl: parseBinaryStl,
+    computeLinkTransforms: computeLinkTransforms,
+    makeOrbitViewProj: makeOrbitViewProj,
+    makeTopDownViewProj: makeTopDownViewProj,
+    mat4TransformPoint: mat4TransformPoint,
+    gripperSlideFromQ: gripperSlideFromQ,
+  };
+  if (typeof window !== "undefined") window.CadRenderer = exported;
+  if (typeof module !== "undefined" && module.exports) module.exports = exported;
+})();

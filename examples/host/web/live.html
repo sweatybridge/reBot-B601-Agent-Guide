@@ -225,6 +225,7 @@
         <div class="fused-bar">
           <button class="fused-pill" id="fusedTopBtn" type="button">Top-down</button>
           <button class="fused-pill on" id="fused3dBtn" type="button">3D Orbit</button>
+          <button class="fused-pill on" id="fusedArmBtn" type="button" title="Toggle between full 3D CAD meshes (SolidWorks STL) and lightweight URDF skeleton">Arm: CAD</button>
           <button class="fused-pill on" id="fusedSrcBtn" type="button" title="Toggle fused source: Fused (Cam 1+2) -> Cam 1 -> Cam 2">Source: Fused</button>
           <button class="fused-pill" id="fusedResetBtn" type="button">Reset view</button>
         </div>
@@ -266,6 +267,7 @@
 <script src="/locate.js"></script>
 <script src="/height.js"></script>
 <script src="/markers.js"></script>
+<script src="/cad-renderer.js"></script>
 <script src="/fused-view.js"></script>
 <script>
 "use strict";
@@ -291,6 +293,7 @@ const fusedModeButton = $("#fusedMode");
 const fusedCanvas = $("#fusedCanvas");
 const fusedTopBtn = $("#fusedTopBtn");
 const fused3dBtn = $("#fused3dBtn");
+const fusedArmBtn = $("#fusedArmBtn");
 const fusedSrcBtn = $("#fusedSrcBtn");
 const fusedResetBtn = $("#fusedResetBtn");
 const cam1ModeButton = $("#cam1Mode");
@@ -3266,6 +3269,9 @@ clearButton.addEventListener("click", () => {
 const fusedView = window.FusedView ? window.FusedView.create({
   canvas: fusedCanvas,
   initialMode: state.fusedMode === "topdown" ? "topdown" : "3d",
+  initialArmStyle: "cad",
+  token: () => state.token,
+  onCadStatus: (st) => renderFusedArmBtn(st),
   getConfig: () => (window.RebotConfig ? window.RebotConfig.get() : null),
   getCameras: () => {
     const cfg = window.RebotConfig ? window.RebotConfig.get() : null;
@@ -3350,6 +3356,33 @@ fused3dBtn.addEventListener("click", () => {
   state.fusedMode = "3d";
   applyFusedMode();
 });
+function renderFusedArmBtn(cadSt) {
+  if (!fusedArmBtn || !fusedView) return;
+  const st = cadSt || fusedView.cadStatus || {};
+  const isCad = fusedView.armStyle === "cad";
+  fusedArmBtn.classList.toggle("on", isCad);
+  if (!isCad) {
+    fusedArmBtn.textContent = "Arm: URDF";
+    return;
+  }
+  if (st.state === "loading" && st.total > 0) {
+    fusedArmBtn.textContent = "Arm: CAD (" + st.loaded + "/" + st.total + ")";
+  } else if (st.state === "unavailable") {
+    fusedArmBtn.textContent = "Arm: URDF (no STL)";
+    fusedArmBtn.classList.remove("on");
+  } else if (st.state === "error") {
+    fusedArmBtn.textContent = "Arm: CAD (err)";
+  } else {
+    fusedArmBtn.textContent = "Arm: CAD";
+  }
+}
+
+fusedArmBtn.addEventListener("click", () => {
+  if (!fusedView) return;
+  const next = fusedView.armStyle === "cad" ? "urdf" : "cad";
+  fusedView.setArmStyle(next);
+  renderFusedArmBtn();
+});
 fusedSrcBtn.addEventListener("click", () => {
   if (!fusedView) return;
   const next = fusedView.source === "fused" ? "cam1"
@@ -3370,7 +3403,7 @@ async function posePollLoop() {
       if (resp.ok) {
         const data = await resp.json();
         const q = data && data.pose && Array.isArray(data.pose.q) ? data.pose.q : null;
-        if (q && q.length >= 6) state.armPoseQ = q.slice(0, 6);
+        if (q && q.length >= 6) state.armPoseQ = q.slice(0, 7);
       }
     } catch (_err) {
       // Edge/planner offline; keep last pose or omit arm rendering cleanly.
