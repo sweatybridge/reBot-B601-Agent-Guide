@@ -1296,7 +1296,11 @@ def measure_object_height_dual(
         / rebot_ik.GRIPPER["rad_per_mm"]
     )
     suggested_close = round(max(0.0, min(max_jaw_mm, minor_mm - 8.0)), 1)
-    cam2_uv = _project_point(grasp_tip, K2, dist2, T2)
+    centroid_3d = [round(cx3, 4), round(cy3, 4), round(cz3, 4)]
+    cam1_grasp_uv = _project_point(grasp_tip, K1, dist1, T1)
+    cam2_grasp_uv = _project_point(grasp_tip, K2, dist2, T2)
+    cam1_center_uv = _project_point(centroid_3d, K1, dist1, T1)
+    cam2_center_uv = _project_point(centroid_3d, K2, dist2, T2)
 
     return {
         "ok": True,
@@ -1307,7 +1311,7 @@ def measure_object_height_dual(
         "bottom_height_mm": round(max(0.0, bot_h_m * 1000.0), 1),
         "top_z_m": round(float(plane_z) + top_h_m, 4),
         "base_center_m": [round(cx3, 4), round(cy3, 4), round(float(plane_z), 4)],
-        "centroid_3d_m": [round(cx3, 4), round(cy3, 4), round(cz3, 4)],
+        "centroid_3d_m": centroid_3d,
         "suggested_grasp_height_m": grasp_h_m,
         "grasp_tip_3d_m": grasp_tip,
         "major_length_mm": round(major_mm, 1),
@@ -1316,7 +1320,10 @@ def measure_object_height_dual(
         "grasp_yaw_deg": round(grasp_yaw_deg, 1),
         "suggested_close_width_mm": suggested_close,
         "exceeds_jaw_max": bool(minor_mm > max_jaw_mm),
-        "cam2_grasp_uv": [round(float(cam2_uv[0]), 1), round(float(cam2_uv[1]), 1)] if cam2_uv is not None else None,
+        "cam1_grasp_uv": [round(float(cam1_grasp_uv[0]), 1), round(float(cam1_grasp_uv[1]), 1)] if cam1_grasp_uv is not None else None,
+        "cam2_grasp_uv": [round(float(cam2_grasp_uv[0]), 1), round(float(cam2_grasp_uv[1]), 1)] if cam2_grasp_uv is not None else None,
+        "cam1_center_uv": [round(float(cam1_center_uv[0]), 1), round(float(cam1_center_uv[1]), 1)] if cam1_center_uv is not None else None,
+        "cam2_center_uv": [round(float(cam2_center_uv[0]), 1), round(float(cam2_center_uv[1]), 1)] if cam2_center_uv is not None else None,
     }
 
 

@@ -2897,18 +2897,19 @@ async def handle_measure_object(request: web.Request) -> web.Response:
                 except Exception as exc:  # noqa: BLE001 - dual height is additive
                     logging.warning("measure_object dual height failed: %s", exc)
                     dh = {"ok": False, "reason": str(exc)}
-                if dh.get("cam2_grasp_uv") and c2["turns"] != 0:
+                if c2["turns"] != 0:
                     inv2 = (4 - c2["turns"]) % 4
-                    u2, v2 = _rotate_uv_cw(
-                        dh["cam2_grasp_uv"][0], dh["cam2_grasp_uv"][1],
-                        c2["work_w"], c2["work_h"], inv2,
-                    )
-                    dh["cam2_grasp_uv"] = [round(u2, 1), round(v2, 1)]
+                    for uv_k in ("cam2_grasp_uv", "cam2_center_uv"):
+                        pt2 = dh.get(uv_k)
+                        if isinstance(pt2, list) and len(pt2) == 2:
+                            u2, v2 = _rotate_uv_cw(pt2[0], pt2[1], c2["work_w"], c2["work_h"], inv2)
+                            dh[uv_k] = [round(u2, 1), round(v2, 1)]
                 measured["dual_height"] = dh
                 if dh.get("ok"):
                     for k in (
                         "object_height_mm", "top_z_m", "base_center_m", "centroid_3d_m",
-                        "suggested_grasp_height_m", "grasp_tip_3d_m", "cam2_grasp_uv",
+                        "suggested_grasp_height_m", "grasp_tip_3d_m",
+                        "cam1_grasp_uv", "cam2_grasp_uv", "cam1_center_uv", "cam2_center_uv",
                     ):
                         if k in dh:
                             measured[k] = dh[k]
@@ -2924,11 +2925,13 @@ async def handle_measure_object(request: web.Request) -> web.Response:
     if turns != 0 and measured.get("found"):
         inv = (4 - turns) % 4
         work_w, work_h = c1["work_w"], c1["work_h"]
-        for key in ("centroid_uv", "lower_third_uv", "seed_uv"):
+        for key in ("centroid_uv", "lower_third_uv", "seed_uv", "cam1_grasp_uv", "cam1_center_uv"):
             pt = measured.get(key)
             if isinstance(pt, list) and len(pt) == 2:
                 ru, rv = _rotate_uv_cw(pt[0], pt[1], work_w, work_h, inv)
                 measured[key] = [round(ru, 1), round(rv, 1)]
+                if isinstance(measured.get("dual_height"), dict) and key in measured["dual_height"]:
+                    measured["dual_height"][key] = measured[key]
         bb = measured.get("bbox_uv")
         if isinstance(bb, list) and len(bb) == 4:
             bx, by, bw, bh = bb

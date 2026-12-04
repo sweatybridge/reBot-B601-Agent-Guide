@@ -34,33 +34,62 @@
     gap: 2px; background: #1d232b; }
   #stages.dual { grid-template-columns: 1fr 1fr; }
   #stages.with-fused { grid-template-rows: 1fr 1fr; }
+  #stages.fused-only { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+  #stages.fused-only #stage, #stages.fused-only #stage2 { display: none; }
   #stages:not(.dual) #stage2 { display: none; }
-  #stages:not(.with-fused) #fusedStage { display: none; }
+  #stages:not(.with-fused):not(.fused-only) #fusedStage { display: none; }
   #fusedStage { grid-column: 1 / -1; position: relative; min-width: 0; min-height: 0;
     background: #0b0e13; overflow: hidden; touch-action: none; user-select: none; }
   #fusedCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
   #fusedCanvas:active { cursor: grabbing; }
+  .seg { display: inline-flex; align-items: center; background: #0f1318;
+    border: 1px solid #262c34; border-radius: 999px; padding: 2px; gap: 2px; }
+  .seg button { font: inherit; font-size: 11.5px; font-weight: 600; color: #9aa4b2;
+    background: transparent; border: 0; border-radius: 999px; padding: 3px 9px;
+    cursor: pointer; touch-action: manipulation; }
+  .seg button.on { background: #233042; color: #7cc0ff; }
+  .pop-wrap { position: relative; display: inline-flex; }
+  .pop-menu { position: absolute; top: calc(100% + 6px); left: 0; z-index: 40;
+    min-width: 205px; padding: 8px; border-radius: 12px;
+    background: rgba(18, 22, 28, 0.96); border: 1px solid #2d3643;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .55);
+    display: flex; flex-direction: column; gap: 6px; backdrop-filter: blur(8px); }
+  .pop-menu[hidden] { display: none; }
+  .pop-menu .chip, .pop-menu .fused-pill { width: 100%; text-align: left;
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; }
+  .pop-label { font-size: 10.5px; font-weight: 600; letter-spacing: .04em;
+    text-transform: uppercase; color: #6e7b8b; padding: 2px 4px 0; }
   .fused-bar {
     position: absolute; top: 8px; left: 8px; z-index: 9;
-    display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap;
+    display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
   }
+  .fused-bar .seg { background: rgba(14, 18, 24, 0.88); border-color: #2b333e; }
   .fused-pill {
     font: inherit; font-size: 11px; font-weight: 600; color: #cfd8e3;
-    background: rgba(16, 20, 26, 0.86); border: 1px solid #2b333e; border-radius: 999px;
-    padding: 3px 9px; cursor: pointer;
+    background: rgba(16, 20, 26, 0.88); border: 1px solid #2b333e; border-radius: 999px;
+    padding: 4px 10px; cursor: pointer;
   }
   .fused-pill.on { border-color: #4ea1ff; color: #4ea1ff; }
   .cam-stage { min-width: 0; min-height: 0; background: #000; position: relative;
     overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
   .cam-stage.adjusting { cursor: ns-resize; }
   .cam-badge {
-    position: absolute; top: 8px; right: 8px; z-index: 8; pointer-events: none;
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
-    background: rgba(16, 20, 26, 0.82); border: 1px solid #2b333e; color: #cfd8e3;
+    position: absolute; top: 8px; right: 8px; z-index: 8; pointer-events: auto;
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 4px 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    background: rgba(16, 20, 26, 0.86); border: 1px solid #2b333e; color: #cfd8e3;
     font-variant-numeric: tabular-nums;
   }
-  .cam-badge .cam-dot { width: 7px; height: 7px; border-radius: 50%; background: #626d7d; }
+  .cam-badge-btn { font: inherit; font-size: 11px; font-weight: 600; color: inherit;
+    background: transparent; border: 0; padding: 2px 5px; border-radius: 999px;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+  .cam-badge-btn:hover { background: rgba(255, 255, 255, .08); color: #fff; }
+  .cam-badge-act { font: inherit; font-size: 10.5px; font-weight: 600; color: #9aa4b2;
+    background: rgba(255, 255, 255, .05); border: 1px solid #2e3744; border-radius: 999px;
+    padding: 2px 7px; cursor: pointer; }
+  .cam-badge-act:hover { border-color: #4ea1ff; color: #7cc0ff; }
+  .cam-badge-act:disabled { opacity: .45; cursor: default; }
+  .cam-badge .cam-dot { width: 7px; height: 7px; border-radius: 50%; background: #626d7d; flex: 0 0 auto; }
   .cam-badge .cam-dot.ok { background: #45c98a; }
   .cam-badge .cam-dot.wait { background: #f0b429; }
   video { width: 100%; height: 100%; object-fit: contain; display: block; }
@@ -182,25 +211,27 @@
 <div id="left">
 <header>
   <span id="dot"></span>
-  <strong>Phone preview</strong>
+  <strong>B601 live</strong>
   <span class="chips">
     <span class="height-badge" id="heightBadge"
           title="Drag up or down in the preview to set the arm height">4 cm</span>
-    <button class="chip on" id="viewMode" type="button"
-            title="Show both Cam 1 and Cam 2 side-by-side, or Cam 1 only">View: Dual</button>
-    <button class="chip on" id="fusedMode" type="button"
-            title="Cycle fused workbench view: Top-down BEV -> 3D Orbit -> Off">Fused: 3D</button>
-    <button class="chip on" id="cam1Mode" type="button"
-            title="Toggle Cam 1 between fixed rig and live handheld base-tag tracking">Cam 1: fixed</button>
-    <button class="chip" id="cam2Mode" type="button"
-            title="Toggle Cam 2 between fixed rig and live handheld base-tag tracking">Cam 2: handheld</button>
-    <button class="chip" id="reach" type="button">Reach: off</button>
-    <button class="chip" id="gripperMode" type="button">Gripper: horizontal</button>
-    <button class="chip on" id="gripWidth" type="button"
-            title="Toggle jaw close width: snug (20 mm) for plush/small objects vs wide (49 mm)">Grip: 20 mm</button>
-    <button class="chip" id="tapMode" type="button">Tap: plan</button>
-    <button class="chip" id="viaMode" type="button" hidden>Via: off</button>
-    <button class="chip" id="clear" type="button" disabled>Clear marker</button>
+    <span class="seg" id="layoutSeg" role="group" aria-label="Viewport layout">
+      <button type="button" class="on" data-layout="all" title="Dual cameras + fused 3D view">All</button>
+      <button type="button" data-layout="cams" title="Dual cameras only">Cams</button>
+      <button type="button" data-layout="fused" title="Full-size fused 3D / top-down view">3D</button>
+    </span>
+    <span class="pop-wrap">
+      <button class="chip" id="armMenuBtn" type="button" aria-expanded="false"
+              title="Gripper orientation, jaw width, reach band, and tap mode">Arm: horiz · 20 mm ▾</button>
+      <div class="pop-menu" id="armMenu" hidden>
+        <div class="pop-label">Arm &amp; Tap</div>
+        <button class="chip" id="gripperMode" type="button">Gripper: horizontal</button>
+        <button class="chip on" id="gripWidth" type="button"
+                title="Toggle jaw close width: snug (20 mm) for plush/small objects vs wide (49 mm)">Grip: 20 mm</button>
+        <button class="chip" id="reach" type="button">Reach: off</button>
+        <button class="chip" id="tapMode" type="button">Tap: plan</button>
+      </div>
+    </span>
   </span>
   <span id="state">idle</span>
 </header>
@@ -210,25 +241,45 @@
         <video id="video" autoplay muted playsinline></video>
         <canvas id="reachCanvas" class="reach-canvas" aria-hidden="true"></canvas>
         <div id="markers" class="markers-layer" aria-hidden="true"></div>
-        <div class="cam-badge" id="cam1Badge"><span class="cam-dot" id="cam1Dot"></span><span id="cam1Label">Cam 1 · fixed</span></div>
-        <div id="hint" class="stage-hint"><span><b>Cam 1</b> — Start the camera and "Live preview" on phone 1 (Stream: Cam 1), then press <b>Connect</b>. Supports fixed rig or live handheld base-tag tracking.</span></div>
+        <div class="cam-badge" id="cam1Badge">
+          <button class="cam-badge-btn" id="cam1Mode" type="button"
+                  title="Click to toggle Cam 1 between fixed rig and live handheld base-tag tracking">
+            <span class="cam-dot" id="cam1Dot"></span><span id="cam1Label">Cam 1 · fixed</span>
+          </button>
+        </div>
+        <div id="hint" class="stage-hint"><span><b>Cam 1</b> — Start streaming on phone 1 (Cam 1), then press <b>Connect</b>. Click the corner badge to switch fixed/handheld.</span></div>
       </main>
       <section id="stage2" class="cam-stage" aria-label="Camera 2 preview">
         <video id="video2" autoplay muted playsinline></video>
         <canvas id="reachCanvas2" class="reach-canvas" aria-hidden="true"></canvas>
         <div id="markers2" class="markers-layer" aria-hidden="true"></div>
-        <div class="cam-badge" id="cam2Badge"><span class="cam-dot" id="cam2Dot"></span><span id="cam2Label">Cam 2 · handheld</span></div>
-        <div id="hint2" class="stage-hint"><span><b>Cam 2</b> — Open the capture page on phone 2 with <code>?cam=cam2</code> (or tap <b>Stream: Cam 2</b>) and enable "Live preview". Works as a second fixed camera (<b>Fit Cam 2 rig</b>) or handheld tag camera.</span></div>
+        <div class="cam-badge" id="cam2Badge">
+          <button class="cam-badge-btn" id="cam2Mode" type="button"
+                  title="Click to toggle Cam 2 between fixed rig and live handheld base-tag tracking">
+            <span class="cam-dot" id="cam2Dot"></span><span id="cam2Label">Cam 2 · handheld</span>
+          </button>
+          <button class="cam-badge-act" id="fitCam2" type="button" title="Fit Cam 2 fixed rig from the base tag visible in Cam 2">Fit rig</button>
+          <button class="cam-badge-act" id="connect2" type="button" title="Connect or reconnect Cam 2 (/whep2)">↻</button>
+        </div>
+        <div id="hint2" class="stage-hint"><span><b>Cam 2</b> — Start streaming on phone 2 (Cam 2), then tap <b>Fit rig</b> on the corner badge for fixed mode or keep a tag in view for handheld.</span></div>
       </section>
       <section id="fusedStage" aria-label="Fused top-down and 3D workbench view">
         <canvas id="fusedCanvas"></canvas>
         <div class="fused-bar">
-          <button class="fused-pill" id="fusedTopBtn" type="button">Top-down</button>
-          <button class="fused-pill on" id="fused3dBtn" type="button">3D Orbit</button>
-          <button class="fused-pill on" id="fusedArmBtn" type="button" title="Toggle between full 3D CAD meshes (SolidWorks STL) and lightweight URDF skeleton">Arm: CAD</button>
-          <button class="fused-pill on" id="fusedObjBtn" type="button" title="Toggle live dual-camera 3D object height reconstruction (Visual Hull)">3D Objects: On</button>
-          <button class="fused-pill on" id="fusedSrcBtn" type="button" title="Toggle fused source: Fused (Cam 1+2) -> Cam 1 -> Cam 2">Source: Fused</button>
-          <button class="fused-pill" id="fusedResetBtn" type="button">Reset view</button>
+          <span class="seg" role="group" aria-label="Fused projection">
+            <button id="fusedTopBtn" type="button">2D</button>
+            <button id="fused3dBtn" class="on" type="button">3D</button>
+          </span>
+          <span class="pop-wrap">
+            <button class="fused-pill" id="fusedLayersBtn" type="button" aria-expanded="false">Layers ▾</button>
+            <div class="pop-menu" id="fusedLayersMenu" hidden>
+              <div class="pop-label">3D Layers</div>
+              <button class="fused-pill on" id="fusedArmBtn" type="button" title="Toggle between full 3D CAD meshes (SolidWorks STL) and lightweight URDF skeleton">Arm: CAD</button>
+              <button class="fused-pill on" id="fusedObjBtn" type="button" title="Toggle live dual-camera 3D object height reconstruction (Visual Hull)">3D Objects: On</button>
+              <button class="fused-pill on" id="fusedSrcBtn" type="button" title="Toggle fused source: Fused (Cam 1+2) -> Cam 1 -> Cam 2">Source: Fused</button>
+            </div>
+          </span>
+          <button class="fused-pill" id="fusedResetBtn" type="button" title="Reset camera view">↺</button>
         </div>
       </section>
     </div>
@@ -236,11 +287,10 @@
   </div>
 <footer>
   <button class="primary" id="connect" type="button">Connect</button>
-  <button id="connect2" type="button" title="Connect or reconnect Cam 2 (/whep2) independently">Cam 2</button>
-  <button id="fitCam2" type="button" title="Fit Cam 2 fixed rig from the base tag visible in Cam 2">Fit Cam 2 rig</button>
-  <button id="disconnect" type="button" disabled>Disconnect</button>
-  <button id="move" type="button" hidden>Move arm</button>
+  <button id="move" class="primary" type="button" hidden>Move arm</button>
   <button id="undo" type="button" hidden>Undo</button>
+  <button id="viaMode" type="button" hidden>Via: off</button>
+  <button id="clear" type="button" hidden disabled>Clear</button>
 </footer>
 </div>
 <aside id="chat" aria-label="Agent chat">
@@ -286,18 +336,22 @@ const tapStatus = $("#tapStatus");
 const connectButton = $("#connect");
 const connect2Button = $("#connect2");
 const fitCam2Button = $("#fitCam2");
-const disconnectButton = $("#disconnect");
 const moveButton = $("#move");
 const undoButton = $("#undo");
-const viewModeButton = $("#viewMode");
-const fusedModeButton = $("#fusedMode");
+const layoutSeg = $("#layoutSeg");
+const armMenuBtn = $("#armMenuBtn");
+const armMenu = $("#armMenu");
 const fusedCanvas = $("#fusedCanvas");
 const fusedTopBtn = $("#fusedTopBtn");
 const fused3dBtn = $("#fused3dBtn");
+const fusedLayersBtn = $("#fusedLayersBtn");
+const fusedLayersMenu = $("#fusedLayersMenu");
 const fusedArmBtn = $("#fusedArmBtn");
 const fusedObjBtn = $("#fusedObjBtn");
 const fusedSrcBtn = $("#fusedSrcBtn");
 const fusedResetBtn = $("#fusedResetBtn");
+const cam1Badge = $("#cam1Badge");
+const cam2Badge = $("#cam2Badge");
 const cam1ModeButton = $("#cam1Mode");
 const cam2ModeButton = $("#cam2Mode");
 const reachButton = $("#reach");
@@ -330,8 +384,9 @@ const HINT_DISABLED = "live preview is disabled on the host (--no-whip)";
 const state = {
   token: "",
   health: null,
-  dualView: true,           // show both Cam 1 and Cam 2 side-by-side by default
-  fusedMode: "3d",          // "3d" | "topdown" | "off"
+  layout: "all",            // "all" (Dual+3D) | "cams" (Dual only) | "fused" (3D full pane)
+  dualView: true,           // kept in sync with layout
+  fusedMode: "3d",          // "3d" | "topdown"
   showHeightfield: true,    // live dual-camera 3D Visual Hull object heightfield
   armPoseQ: null,           // latest [q1..q6] from /pose for live 3D arm rendering
   cam1Mode: "fixed",        // "fixed" | "handheld"
@@ -483,13 +538,9 @@ function setCamMode(camKey, mode, announce) {
   const norm = mode === "handheld" ? "handheld" : "fixed";
   if (camKey === "cam2") {
     state.cam2Mode = norm;
-    cam2ModeButton.textContent = "Cam 2: " + norm;
-    cam2ModeButton.classList.toggle("on", norm === "fixed");
     if (reachOverlay2) reachOverlay2.refresh();
   } else {
     state.cam1Mode = norm;
-    cam1ModeButton.textContent = "Cam 1: " + norm;
-    cam1ModeButton.classList.toggle("on", norm === "fixed");
     if (window.TapPlanner) TapPlanner.setMode(norm);
     if (reachOverlay) reachOverlay.refresh();
   }
@@ -500,10 +551,17 @@ function setCamMode(camKey, mode, announce) {
   }
 }
 
+function renderConnectButton() {
+  const live = Boolean(pc || pc2);
+  connectButton.textContent = live ? "Disconnect" : "Connect";
+  connectButton.classList.toggle("primary", !live);
+}
+
 function renderHost() {
+  renderConnectButton();
   // While a media session exists, its own state owns the header and the button.
   if (pc || pc2) {
-    disconnectButton.disabled = false;
+    connectButton.disabled = false;
     return;
   }
   const health = state.health;
@@ -837,21 +895,36 @@ async function planFromTap(camKey, tapped) {
 
 /* --------------------------------------------------------------- actions */
 
+function renderArmSummary() {
+  if (!armMenuBtn) return;
+  const bits = [
+    state.topDown ? "top-down" : "horiz",
+    state.snugGrip ? "20 mm" : "49 mm",
+  ];
+  if (state.tapMode === "markers") bits.push("markers");
+  if (reachOverlay && reachOverlay.visible) bits.push("reach");
+  armMenuBtn.textContent = "Arm: " + bits.join(" · ") + " ▾";
+  armMenuBtn.classList.toggle("on", state.topDown || state.tapMode === "markers" || Boolean(reachOverlay && reachOverlay.visible));
+}
+
 function renderAction() {
   const markers = state.tapMode === "markers";
-  const cantRun = state.busy || markersOverlay.busy || markersOverlay.count === 0;
+  const hasMarkers = markersOverlay.count > 0;
+  const cantRun = state.busy || markersOverlay.busy || !hasMarkers;
   moveButton.hidden = !markers;
   undoButton.hidden = !markers;
   viaModeButton.hidden = !markers;
+  clearButton.hidden = !markers;
   moveButton.textContent = (state.busy && state.busyAction !== "undo")
     ? (state.busyText || "Planning...") : "Move arm";
   moveButton.disabled = cantRun;
   undoButton.textContent = (state.busy && state.busyAction === "undo")
     ? (state.busyText || "Planning...") : "Undo";
   undoButton.disabled = cantRun;
-  clearButton.disabled = state.busy || markersOverlay.count === 0;
+  clearButton.disabled = state.busy || !hasMarkers;
   tapModeButton.disabled = state.busy;
   viaModeButton.disabled = state.busy;
+  renderArmSummary();
 }
 
 function applyTapMode() {
@@ -894,6 +967,7 @@ function setTopDownMode(nextTopDown, silent) {
   }
   gripperModeButton.textContent = "Gripper: " + (state.topDown ? "top-down" : "horizontal");
   gripperModeButton.classList.toggle("on", state.topDown);
+  renderArmSummary();
   reachOverlay.setHeight(heightControl.height);
   reachOverlay.setToolAxis(currentToolAxis());
   reachOverlay2.setHeight(heightControl.height);
@@ -1125,14 +1199,14 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "triangulate_pixel",
-      description: "Exact 3D triangulation of one physical point seen in BOTH Cam 1 at (u1, v1) and Cam 2 at (u2, v2). Requires both cameras to have an active pose (fixed rig or live handheld tag). Solves exact (x, y, z) and height_m above the worktop without guessing object height, plus ray skew_mm and reachability.",
+      description: "Exact 3D triangulation of one physical point seen in BOTH Cam 1 at (u1, v1) and Cam 2 at (u2, v2). Aim at the center of the target object in BOTH views to resolve its exact parallax-free 3D center (x, y, z) and height_m above the worktop without guessing height, plus ray skew_mm and reachability.",
       parameters: {
         type: "object",
         properties: {
-          u1: { type: "number", description: "column pixel in Cam 1" },
-          v1: { type: "number", description: "row pixel in Cam 1" },
-          u2: { type: "number", description: "column pixel in Cam 2" },
-          v2: { type: "number", description: "row pixel in Cam 2" },
+          u1: { type: "number", description: "column pixel at the object center in Cam 1" },
+          v1: { type: "number", description: "row pixel at the object center in Cam 1" },
+          u2: { type: "number", description: "column pixel at the same object center in Cam 2" },
+          v2: { type: "number", description: "row pixel at the same object center in Cam 2" },
         },
         required: ["u1", "v1", "u2", "v2"],
       },
@@ -1142,7 +1216,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "measure_object",
-      description: "Read-only classical CV measurement around a rough pixel (u, v) on an object in cam1 (default) or cam2. Masks out the robot arm, segments the object via empty-bench background diff or local Lab contrast, and returns sub-pixel centroid_uv, lower_third_uv (recommended grasp pixel), metric minor_width_mm / major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags. When both cameras are active, automatically runs dual-camera 3D visual-hull carving and also returns true object_height_mm, top_z_m, base_center_m, suggested_grasp_height_m, and zero-parallax width/yaw.",
+      description: "Read-only classical CV measurement around a rough pixel (u, v) on an object in cam1 (default) or cam2. Masks out the robot arm, segments the object via empty-bench background diff or local Lab contrast, and returns sub-pixel centroid_uv, lower_third_uv, metric minor_width_mm / major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags. When both cameras are active, automatically runs dual-camera 3D visual-hull carving and also returns true object_height_mm, top_z_m, centroid_3d_m, suggested_grasp_height_m, cam1_center_uv / cam2_center_uv, cam1_grasp_uv / cam2_grasp_uv, and zero-parallax width/yaw.",
       parameters: {
         type: "object",
         properties: {
@@ -1160,16 +1234,16 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "add_marker",
-      description: "Queue a numbered target at an image pixel (from cam1 or cam2, or triangulated across both views when u2 and v2 are also provided); it appears on both views. By default markers alternate gripper (odd = grasp/close, even = release/open), or you can set action explicitly (grasp, release, press, slide_to, hover, keep), base-frame yaw_deg, and per-marker close_width_mm.",
+      description: "Queue a numbered target at an image pixel (preferred when both cameras see the object: pass the object center in Cam 1 as (u, v) AND the same object center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views); the pin appears on both views. By default markers alternate gripper (odd = grasp/close, even = release/open), or you can set action explicitly (grasp, release, press, slide_to, hover, keep), base-frame yaw_deg, and per-marker close_width_mm.",
       parameters: {
         type: "object",
         properties: {
-          u: { type: "number", description: "image column in pixels (in camera, or Cam 1 if u2/v2 are also given)" },
-          v: { type: "number", description: "image row in pixels (for grasping, aim at the lower third of the object, near its base)" },
-          height_m: { type: "number", description: "approach height above the worktop in metres; omit if triangulating with u2/v2" },
-          camera: { type: "string", enum: ["cam1", "cam2"], description: "which camera (u, v) came from; default cam1" },
-          u2: { type: "number", description: "optional Cam 2 column pixel of the same physical point to triangulate exact 3D position with Cam 1 (u, v)" },
-          v2: { type: "number", description: "optional Cam 2 row pixel of the same physical point to triangulate exact 3D position with Cam 1 (u, v)" },
+          u: { type: "number", description: "image column in pixels (Cam 1 object center when triangulating with u2/v2, or in `camera` for single-view)" },
+          v: { type: "number", description: "image row in pixels (when triangulating with u2/v2 across both cameras, aim at the center of the object in BOTH views; only use lower third when aiming from a single camera)" },
+          height_m: { type: "number", description: "optional approach height above the worktop in metres; omit when triangulating with u2/v2 to use the exact triangulated 3D height (or pass a verified reachable height to adjust z while keeping the triangulated x, y)" },
+          camera: { type: "string", enum: ["cam1", "cam2"], description: "which camera (u, v) came from when single-view; ignored when u2/v2 are provided; default cam1" },
+          u2: { type: "number", description: "Cam 2 column pixel at the center of the same object to triangulate exact 3D position with Cam 1 (u, v)" },
+          v2: { type: "number", description: "Cam 2 row pixel at the center of the same object to triangulate exact 3D position with Cam 1 (u, v)" },
           action: { type: "string", enum: ["grasp", "release", "press", "slide_to", "hover", "keep"], description: "optional per-marker action: grasp (stage + close), release (open), press (close above + vertical press down + lift), slide_to (direct lateral move keeping gripper), hover/keep (move without changing gripper). Omit for default odd=grasp, even=release." },
           yaw_deg: { type: "number", description: "optional tool yaw in base-frame degrees (e.g. grasp_yaw_deg from measure_object); omit for natural radial azimuth" },
           close_width_mm: { type: "number", description: "optional jaw closing width in mm for grasp or press (e.g. suggested_close_width_mm from measure_object); omit for default" },
@@ -1527,11 +1601,11 @@ function systemPrompt() {
     "",
     "Tools:",
     "- rig(): active cameras (cam1, cam2, fixed or handheld), base tags, camera matrix, worktop plane, height floor, reach band, queued markers.",
-    "- measure_object(u, v, height_m?, search_radius_px?, camera?): classical CV sub-pixel measurement around a rough object pixel; returns lower_third_uv, centroid_uv, minor_width_mm, major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and (when both cameras are active) automatic dual-camera 3D object_height_mm, top_z_m, and suggested_grasp_height_m.",
+    "- measure_object(u, v, height_m?, search_radius_px?, camera?): classical CV sub-pixel measurement around a rough object pixel; returns lower_third_uv, centroid_uv, minor_width_mm, major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and (when both cameras are active) automatic dual-camera 3D object_height_mm, top_z_m, suggested_grasp_height_m, cam1_center_uv / cam2_center_uv, and cam1_grasp_uv / cam2_grasp_uv.",
     "- pixel_to_arm(u, v, height_m?, camera?): read-only check of the tool-tip point for a pixel in cam1 or cam2, whether it is reachable, and if out of range, suggested_height_m / suggested_pixel.",
-    "- triangulate_pixel(u1, v1, u2, v2): when BOTH Cam 1 and Cam 2 have active poses, triangulate one physical point seen in both views to exact 3D (x, y, z) and height_m without guessing height.",
+    "- triangulate_pixel(u1, v1, u2, v2): when BOTH Cam 1 and Cam 2 have active poses, triangulate the object's center seen in both views to exact parallax-free 3D (x, y, z) and height_m without guessing height.",
     "- arm_to_pixel(x, y, z, camera?): where an arm point lands in Cam 1 (and Cam 2 when active); use it to check yourself.",
-    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, camera?, u2?, v2?): queue a numbered target; defaults to odd=grasp, even=release. Pass camera='cam2' to aim from Cam 2, or pass u2 & v2 to triangulate across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, or action='hover'/'keep' to move without changing the gripper.",
+    "- add_marker(u, v, height_m?, action?, yaw_deg?, close_width_mm?, camera?, u2?, v2?): queue a numbered target; defaults to odd=grasp, even=release. When the object is visible in both cameras, pass its center in Cam 1 as (u, v) AND its center in Cam 2 as (u2, v2) to triangulate the exact 3D center across both views. Pass action='press' for closed-gripper vertical presses (buttons/bells/staplers), action='slide_to' for direct lateral slides, or action='hover'/'keep' to move without changing the gripper.",
     "- add_via(u, v, height_m?, camera?): attach a pass-through point to the last marker; the arm",
     "  crosses it without stopping on the way to that marker (max 5 per marker).",
     "- clear_markers(): drop the queued targets.",
@@ -1539,20 +1613,28 @@ function systemPrompt() {
     "- capture_view(): get fresh camera frame(s) (Cam 1 and Cam 2 when connected, with pixel grids and queued marker pins), delivered in the next user message.",
     "",
     "Grasping, geometry & closed-loop rules:",
-    "- Before grasping an object, call measure_object(u, v) on your rough visual estimate when practical: use lower_third_uv as the aim pixel (or lower third of the object if measure_object returns found: false), pass grasp_yaw_deg when elongated is true, and pass suggested_close_width_mm if the object fits the jaws.",
-    "- Start at the lowest practical height (default_height_m / height_floor_m) and keep height_m as low as reachable so the arm grabs the lower part of the object.",
-    "- If pixel_to_arm returns inside_band: false, do NOT stop or ask the user to adjust the height. Read reason, suggested_height_m, and suggested_pixel from the tool result:",
-    "  * When suggested_height_m is given, immediately re-check with pixel_to_arm at (suggested_pixel or the lower-body pixel, height_m=suggested_height_m) and use that lowest reachable height.",
+    ...(hasCam2 ? [
+      "- DUAL-CAMERA TARGETING (preferred whenever an object is visible in BOTH Cam 1 and Cam 2):",
+      "  * Place grasp markers on the CENTER of the object as seen from BOTH cameras — pass Cam 1's object center (u, v) AND Cam 2's object center (u2, v2) to triangulate_pixel(u1, v1, u2, v2) and add_marker(u, v, u2=..., v2=...) (omit height_m so triangulation resolves the true 3D height with zero parallax; do NOT shift down to the bottom edge when triangulating across both views).",
+      "  * Call measure_object(u, v) when practical to get dual-camera 3D object_height_mm, cam1_center_uv / cam2_center_uv (or cam1_grasp_uv / cam2_grasp_uv for tall objects), grasp_yaw_deg when elongated is true, and suggested_close_width_mm if the object fits the jaws.",
+      "  * When verifying with capture_view(), confirm each numbered marker pin sits centered on the object in BOTH Cam 1 and Cam 2; if a pin looks centered in one camera but off to the side in the other, its 3D (x, y, z) is misaligned — clear and re-triangulate from the object center in both views.",
+      "  * Only fall back to single-camera lower_third_uv / low height_m aiming when the target is visible in only one camera (or for placing on a flat empty worktop spot, where single-view at floor height or dual-view triangulation both work).",
+    ] : [
+      "- Before grasping an object, call measure_object(u, v) on your rough visual estimate when practical: use lower_third_uv as the aim pixel (or lower third of the object if measure_object returns found: false), pass grasp_yaw_deg when elongated is true, and pass suggested_close_width_mm if the object fits the jaws.",
+      "- Start at the lowest practical height (default_height_m / height_floor_m) and keep height_m as low as reachable so the arm grabs the lower part of the object.",
+    ]),
+    "- If triangulate_pixel or pixel_to_arm returns inside_band: false, do NOT stop or ask the user to adjust the height. Read reason, suggested_height_m, and suggested_pixel from the tool result:",
+    "  * When suggested_height_m is given, immediately re-check reachability at height_m=suggested_height_m (keeping the triangulated u, v, u2, v2 center when using two cameras) and pass that verified reachable height_m to add_marker.",
     "  * Only tell the user a target is unreachable when reachable_heights_m is null.",
-    "- Pass height_m explicitly to add_marker once you have verified a reachable height.",
+    "- Pass height_m explicitly to add_marker for single-camera targets (and for dual-camera targets only when adjusting a triangulated height to stay inside the reach band).",
     "- After move_arm(true), read effect in the tool result:",
     "  * If effect.status is \"contradicted\" with confidence \"high\" (e.g. object_still_at_pick or object_missing_at_place), do NOT claim the pick/place succeeded. Call capture_view() (and measure_object() to re-localize), clear_markers(), adjust once, and retry at most once before reporting the failure honestly.",
     "  * If effect.status is \"unknown\" (e.g. occluded), report that the arm finished its motion without claiming visual confirmation.",
     "- For multi-object tasks (stacking, sorting in a row), execute one object at a time and call capture_view() / measure_object() after each placement so the next object aligns to where the previous one actually landed.",
     "",
-    "Work in this order: call rig() if needed, check target pixels with pixel_to_arm (adjusting height autonomously if inside_band is false), add the markers,",
-    "optionally call capture_view() to visually verify pins sit on the lower part of the object,",
-    "plan with move_arm(false) and read the summary, then move with move_arm(true).",
+    hasCam2
+      ? "Work in this order: call rig() if needed, check object centers across both views with triangulate_pixel (and measure_object for width/yaw/height), add the markers with (u, v, u2, v2), optionally call capture_view() to confirm pins sit centered on the object in BOTH views, plan with move_arm(false) and read the summary, then move with move_arm(true)."
+      : "Work in this order: call rig() if needed, check target pixels with pixel_to_arm (adjusting height autonomously if inside_band is false), add the markers, optionally call capture_view() to visually verify pins sit on the lower part of the object, plan with move_arm(false) and read the summary, then move with move_arm(true).",
     "If move_arm returns adjusted: true, do NOT call clear_markers() — the page already applied the planner's advice without moving the arm:",
     "- When advice.kind is \"tool_axis\" (only gripper orientation changed), call move_arm(false) to confirm the plan, then move_arm(true).",
     "- When advice.kind is \"tip\" (marker snapped to adjusted_pixel), check advice.distance_mm and adjusted_pixel (or call capture_view() to inspect the moved pin): if it still lands on the target object, call move_arm(false) then move_arm(true); if it shifted off the object, tell the user it is unreachable instead of executing a miss.",
@@ -2245,7 +2327,8 @@ async function toolAddMarker(args) {
       config.plane_z
     );
     const floor = heightFloor(config);
-    usedHeight = Math.max(floor, triInfo.height_m);
+    const hasExplicitH = args.height_m !== undefined && args.height_m !== null && args.height_m !== "";
+    usedHeight = hasExplicitH ? Math.max(floor, heightFrom(args)) : Math.max(floor, triInfo.height_m);
     tip = [triInfo.tip[0], triInfo.tip[1], Number(config.plane_z) + usedHeight];
     heightControl.setHeight(usedHeight);
     meta.camera = "dual";
@@ -3056,16 +3139,14 @@ async function connectCam1() {
     if (!response.ok) throw new Error("whep " + response.status + ": " + (await response.text()).slice(0, 120));
     sessionUrl = response.headers.get("Location");
     await connection.setRemoteDescription({ type: "answer", sdp: await response.text() });
-    connectButton.textContent = "Reconnect";
-    disconnectButton.disabled = false;
+    renderConnectButton();
   } catch (error) {
     setState("failed", "");
     hint.hidden = false;
     hint.textContent = String(error.message || error);
     await disconnectCam1();
   } finally {
-    if (pc) connectButton.disabled = true;
-    else renderHost();
+    renderHost();
     renderCamBadges();
   }
 }
@@ -3073,7 +3154,7 @@ async function connectCam1() {
 async function connectCam2(silent) {
   if (pc2) await disconnectCam2();
   connect2Button.disabled = true;
-  connect2Button.textContent = "Cam 2…";
+  connect2Button.textContent = "…";
   const connection = new RTCPeerConnection({ iceServers: [] });
   pc2 = connection;
   connection.addTransceiver("video", { direction: "recvonly" });
@@ -3083,10 +3164,8 @@ async function connectCam2(silent) {
   };
   connection.onconnectionstatechange = () => {
     renderCamBadges();
-    if (connection.connectionState === "connected") {
-      connect2Button.textContent = "Reconnect Cam 2";
-      disconnectButton.disabled = false;
-    } else if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
+    renderConnectButton();
+    if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
       hint2.hidden = false;
       hint2.innerHTML = HINT2_START_HTML;
     }
@@ -3108,8 +3187,7 @@ async function connectCam2(silent) {
     if (!response.ok) throw new Error("whep2 " + response.status + ": " + (await response.text()).slice(0, 120));
     sessionUrl2 = response.headers.get("Location");
     await connection.setRemoteDescription({ type: "answer", sdp: await response.text() });
-    connect2Button.textContent = "Reconnect Cam 2";
-    disconnectButton.disabled = false;
+    renderConnectButton();
   } catch (error) {
     await disconnectCam2();
     hint2.hidden = false;
@@ -3118,7 +3196,8 @@ async function connectCam2(silent) {
     }
   } finally {
     connect2Button.disabled = false;
-    if (!pc2) connect2Button.textContent = "Cam 2";
+    connect2Button.textContent = "↻";
+    renderHost();
     renderCamBadges();
   }
 }
@@ -3173,11 +3252,11 @@ async function disconnectCam2() {
       } catch (error) { /* best effort */ }
     }
   }
-  connect2Button.textContent = "Cam 2";
+  connect2Button.textContent = "↻";
 }
 
 async function disconnect() {
-  disconnectButton.disabled = true;
+  connectButton.disabled = true;
   await Promise.allSettled([disconnectCam1(), disconnectCam2()]);
   setState("idle", "");
   renderHost();
@@ -3186,7 +3265,7 @@ async function disconnect() {
 
 async function fitCam2Rig() {
   fitCam2Button.disabled = true;
-  fitCam2Button.textContent = "Fitting Cam 2…";
+  fitCam2Button.textContent = "Fitting…";
   try {
     const payload = { camera: "cam2" };
     const raw = grabRawFrame("cam2");
@@ -3215,27 +3294,61 @@ async function fitCam2Rig() {
     status("Fit Cam 2 rig failed: " + err.message, "bad");
   } finally {
     fitCam2Button.disabled = false;
-    fitCam2Button.textContent = "Fit Cam 2 rig";
+    fitCam2Button.textContent = "Fit rig";
     renderCamBadges();
   }
 }
 
+// Keep corner badge clicks from bubbling into the stage tap/height gesture.
+for (const badge of [cam1Badge, cam2Badge]) {
+  if (!badge) continue;
+  badge.addEventListener("pointerdown", (e) => e.stopPropagation());
+  badge.addEventListener("pointerup", (e) => e.stopPropagation());
+}
+
+// Lightweight click-away popovers for Arm settings & 3D Layers.
+const POPOVERS = [
+  { btn: armMenuBtn, menu: armMenu },
+  { btn: fusedLayersBtn, menu: fusedLayersMenu },
+];
+function closePopovers(except) {
+  for (const p of POPOVERS) {
+    if (!p.menu || p.menu === except) continue;
+    p.menu.hidden = true;
+    if (p.btn) p.btn.setAttribute("aria-expanded", "false");
+  }
+}
+for (const p of POPOVERS) {
+  if (!p.btn || !p.menu) continue;
+  p.btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const nextOpen = p.menu.hidden;
+    closePopovers(p.menu);
+    p.menu.hidden = !nextOpen;
+    p.btn.setAttribute("aria-expanded", String(nextOpen));
+  });
+  p.menu.addEventListener("click", (e) => e.stopPropagation());
+  p.menu.addEventListener("pointerdown", (e) => e.stopPropagation());
+}
+document.addEventListener("click", () => closePopovers(null));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePopovers(null); });
+
 video2.addEventListener("resize", () => { renderCamBadges(); renderMarkersOnCam2(); });
 window.addEventListener("resize", () => renderMarkersOnCam2());
 
-connectButton.addEventListener("click", connect);
+connectButton.addEventListener("click", () => {
+  if (pc || pc2) disconnect();
+  else connect();
+});
 connect2Button.addEventListener("click", () => connectCam2(false));
 fitCam2Button.addEventListener("click", fitCam2Rig);
-disconnectButton.addEventListener("click", disconnect);
 moveButton.addEventListener("click", () => { runSequence(true); });
 undoButton.addEventListener("click", () => { runSequence(true, { reverse: true }); });
-viewModeButton.addEventListener("click", () => {
-  state.dualView = !state.dualView;
-  stagesBox.classList.toggle("dual", state.dualView);
-  viewModeButton.textContent = state.dualView ? "View: Dual" : "View: Cam 1";
-  viewModeButton.classList.toggle("on", state.dualView);
-  if (state.dualView && !pc2 && pc) connectCam2(true);
-  renderMarkersOnCam2();
+layoutSeg.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-layout]");
+  if (!btn) return;
+  state.layout = btn.dataset.layout;
+  applyFusedMode();
 });
 cam1ModeButton.addEventListener("click", () => {
   if (state.busy) return;
@@ -3250,6 +3363,7 @@ reachButton.addEventListener("click", () => {
   if (reachOverlay2.visible !== on) reachOverlay2.toggle();
   reachButton.textContent = "Reach: " + (on ? "on" : "off");
   reachButton.classList.toggle("on", on);
+  renderArmSummary();
   if (!on) {
     status("reach band off", "warn");
     return;
@@ -3268,6 +3382,7 @@ gripWidthButton.addEventListener("click", () => {
   state.snugGrip = !state.snugGrip;
   gripWidthButton.textContent = "Grip: " + (state.snugGrip ? "20 mm" : "49 mm");
   gripWidthButton.classList.toggle("on", state.snugGrip);
+  renderArmSummary();
   status(state.snugGrip
     ? "grip width: snug 20 mm (plush / small objects)"
     : "grip width: wide 49 mm (default grasp_q=2.0)", "warn");
@@ -3374,16 +3489,26 @@ const fusedView = window.FusedView ? window.FusedView.create({
   },
 }) : null;
 
+function isFusedVisible() {
+  return state.layout === "all" || state.layout === "fused";
+}
+
 function applyFusedMode() {
-  const on = state.fusedMode !== "off";
-  stagesBox.classList.toggle("with-fused", on);
-  fusedModeButton.textContent = "Fused: "
-    + (state.fusedMode === "3d" ? "3D" : (state.fusedMode === "topdown" ? "Top-down" : "Off"));
-  fusedModeButton.classList.toggle("on", on);
+  const showFused = isFusedVisible();
+  const fusedOnly = state.layout === "fused";
+  state.dualView = !fusedOnly;
+  stagesBox.classList.toggle("dual", !fusedOnly);
+  stagesBox.classList.toggle("with-fused", state.layout === "all");
+  stagesBox.classList.toggle("fused-only", fusedOnly);
+  if (layoutSeg) {
+    layoutSeg.querySelectorAll("button[data-layout]").forEach((b) => {
+      b.classList.toggle("on", b.dataset.layout === state.layout);
+    });
+  }
   fusedTopBtn.classList.toggle("on", state.fusedMode === "topdown");
   fused3dBtn.classList.toggle("on", state.fusedMode === "3d");
   if (fusedView) {
-    if (on) {
+    if (showFused) {
       fusedView.setMode(state.fusedMode);
       fusedView.start();
     } else {
@@ -3393,11 +3518,6 @@ function applyFusedMode() {
   renderMarkersOnCam2();
 }
 
-fusedModeButton.addEventListener("click", () => {
-  state.fusedMode = state.fusedMode === "3d" ? "topdown"
-    : (state.fusedMode === "topdown" ? "off" : "3d");
-  applyFusedMode();
-});
 fusedTopBtn.addEventListener("click", () => {
   state.fusedMode = "topdown";
   applyFusedMode();
@@ -3453,7 +3573,7 @@ fusedResetBtn.addEventListener("click", () => {
 });
 
 async function posePollLoop() {
-  if (state.fusedMode !== "off" && document.visibilityState === "visible") {
+  if (isFusedVisible() && document.visibilityState === "visible") {
     try {
       const resp = await api("/pose");
       if (resp.ok) {
@@ -3470,7 +3590,7 @@ async function posePollLoop() {
 
 let heightmapInFlight = false;
 async function heightmapPollLoop() {
-  if (fusedView && state.fusedMode !== "off" && state.showHeightfield
+  if (fusedView && isFusedVisible() && state.showHeightfield
       && document.visibilityState === "visible" && !heightmapInFlight) {
     const cfg = window.RebotConfig ? window.RebotConfig.get() : null;
     const c1Cfg = cfg && cfg.cameras && cfg.cameras.cam1 ? cfg.cameras.cam1 : cfg;

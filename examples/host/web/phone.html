@@ -36,9 +36,14 @@
     border-bottom: 1px solid var(--line);
     background: var(--panel);
   }
-  .bar { display: flex; align-items: center; gap: 10px; }
-  .brand { font-weight: 650; letter-spacing: .01em; }
-  .brand small { color: var(--dim); font-weight: 400; margin-left: 6px; }
+  .bar { display: flex; align-items: center; gap: 8px; }
+  .brand { font-weight: 650; letter-spacing: .01em; font-size: 15px; }
+  .seg { display: inline-flex; align-items: center; background: #0f1318;
+    border: 1px solid var(--line); border-radius: 999px; padding: 2px; gap: 2px; }
+  .seg button { font: inherit; font-size: 11.5px; font-weight: 600; color: var(--dim);
+    background: transparent; border: 0; border-radius: 999px; padding: 3px 9px;
+    cursor: pointer; touch-action: manipulation; }
+  .seg button.on { background: #233042; color: #7cc0ff; }
   .dot {
     width: 9px; height: 9px; border-radius: 50%;
     background: var(--bad); flex: 0 0 auto;
@@ -115,11 +120,15 @@
   #hint[hidden] { display: none; }
 
   #log {
-    flex: 0 0 auto; max-height: 23vh; overflow-y: auto;
+    flex: 0 0 auto; max-height: 32px; overflow: hidden; cursor: pointer;
     border-top: 1px solid var(--line); background: var(--panel);
-    padding: 8px 14px; font-size: 12.5px; line-height: 1.45;
+    padding: 6px 14px; font-size: 12px; line-height: 1.45;
+    transition: max-height .18s ease;
   }
-  #log p { margin: 0 0 3px; color: var(--dim); display: flex; gap: 8px; }
+  #log.expanded { max-height: 28vh; overflow-y: auto; }
+  #log p { margin: 0 0 4px; color: var(--dim); display: flex; gap: 8px; }
+  #log:not(.expanded) p:first-child { margin-bottom: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #log:not(.expanded) p:not(:first-child) { display: none; }
   #log time { color: #626d7d; flex: 0 0 auto; font-variant-numeric: tabular-nums; }
   #log p.bad { color: var(--bad); }
   #log p.good { color: var(--good); }
@@ -131,16 +140,20 @@
     padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
     display: grid; gap: 8px;
   }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row[hidden] { display: none; }
+  .drawer { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .drawer[hidden] { display: none; }
   button.action {
-    font: inherit; font-weight: 600; border-radius: 12px; padding: 15px 18px;
+    font: inherit; font-weight: 600; border-radius: 12px; padding: 13px 16px;
     border: 1px solid var(--line); background: #1b2027; color: var(--ink);
-    cursor: pointer; touch-action: manipulation; flex: 1 1 0; min-width: 132px;
+    cursor: pointer; touch-action: manipulation; flex: 1 1 0; min-width: 110px;
   }
   button.action:disabled { opacity: .4; }
   button.action.primary { background: var(--accent); border-color: var(--accent); color: #04121f; }
   button.action.primary:disabled { background: #1b2027; color: var(--dim); border-color: var(--line); }
-  button.action.small { padding: 10px 12px; font-weight: 500; min-width: 0; }
+  button.action.stop { border-color: #6b2b2b; color: #ff9b9b; background: #211518; }
+  button.action.small { padding: 10px 13px; font-weight: 500; min-width: 0; flex: 0 0 auto; }
   details { color: var(--dim); font-size: 12.5px; }
   summary { cursor: pointer; }
   details ol { margin: 6px 0 0; padding-left: 18px; }
@@ -152,7 +165,11 @@
 <header>
   <div class="bar">
     <span class="dot" id="serverDot"></span>
-    <span class="brand">B601 capture <small>phone camera to host</small></span>
+    <span class="brand">B601</span>
+    <span class="seg" id="camSlotSeg" role="group" aria-label="Camera stream slot">
+      <button type="button" data-cam="cam1" class="on">Cam 1</button>
+      <button type="button" data-cam="cam2">Cam 2</button>
+    </span>
     <span class="server" id="serverText" style="margin-left:auto">connecting</span>
   </div>
   <div class="chips" id="chips">
@@ -166,64 +183,47 @@
     <video id="video" playsinline muted autoplay></video>
     <canvas id="reachCanvas" aria-hidden="true"></canvas>
     <div id="markers" aria-hidden="true"></div>
-    <div id="hint">Tap <strong>Start camera</strong>, keep the base tag in frame, then tap the table to place numbered markers. Drag up or down on the preview to set the arm's height.</div>
+    <div id="hint">Tap <strong>Start streaming</strong> to publish this phone to <code>/live</code>. Tap the preview to place markers, or drag up/down to set height.</div>
   </div>
-  <div id="log" aria-live="polite"></div>
+  <div id="log" aria-live="polite" title="Tap to expand or collapse status log"></div>
 </main>
 
 <footer>
-  <div class="row">
-    <button class="action primary" id="start">Start camera</button>
-    <button class="action" id="shot" disabled>Move arm</button>
-    <button class="action small" id="undo" style="flex: 0 0 auto; min-width: 82px;" disabled>Undo</button>
-  </div>
-  <div class="row">
-    <button class="chip" id="streamSlot">Stream: Cam 1</button>
-    <button class="chip" id="camera">Camera: handheld tag</button>
-    <button class="chip" id="reach">Reach: off</button>
-    <button class="chip" id="gripperMode">Gripper: horizontal</button>
-    <button class="chip" id="calib">Calibration mode: off</button>
-    <button class="chip" id="live">Live preview: off</button>
-    <button class="chip" id="lock">Lock focus: -</button>
-    <button class="chip" id="clear">Clear marker</button>
+  <div class="row" id="markerActions" hidden>
+    <button class="action primary" id="shot" disabled>Move arm</button>
+    <button class="action small" id="undo" disabled>Undo</button>
     <button class="chip" id="via">Via: off</button>
+    <button class="chip" id="clear">Clear</button>
   </div>
-  <details>
-    <summary>How to use</summary>
-    <ol>
-      <li><b>Handheld (the default).</b> The tag is taped to the side of the base. Tap the table
-          to add a numbered marker, up to 10. Each tap is solved in the frame it was taken in, so
-          the phone can move between markers.</li>
-      <li><b>Height.</b> Drag up or down anywhere in the preview: the badge next to the zoom
-          chip is how far above the worktop the arm ends. A tap still adds a marker; only a
-          drag changes the height. Each marker keeps the height it was tapped at, so moving
-          the badge later affects new markers and the Reach band, not markers already placed.
-          The arm refuses a tip below the default hover (4 cm by default), so the drag
-          stops at that floor. The default is 4 cm.</li>
-      <li><b>Move arm</b> plans and runs the markers in order. Amber odd markers close
-          the gripper; green even markers open it, starting fully open. The pins are projected
-          onto the worktop and follow it while Reach is on. The arm returns to where it began.
-          <b>Clear marker</b> undoes the last placement -- the last marker's last via first,
-          then the marker itself; Move arm is disabled with none.</li>
-      <li><b>Via</b> turns taps into pass-through points for reaching the last marker (up to 5,
-          dashed blue pins lettered 1a, 1b, ...). The arm travels through them without
-          stopping on the way to that marker, keeping the gripper as it was. Marker 1's
-          vias shape the leg from the start pose.</li>
-      <li>If the tag is not in frame a marker is refused rather than guessed. Turn the phone
-          until it is, or switch to a fixed camera.</li>
-      <li><b>Fixed camera (optional).</b> Fit the rig once from the workstation's
-          <code>/live</code> page (<b>Rig</b>), then press <b>Camera</b> here to switch. After
-          that markers need no tag.</li>
-      <li><b>Calibration mode</b> turns the Move arm button back into <b>Capture</b> for
-          checkerboard shots.</li>
-      <li><b>Reach</b> paints the band of table markers can be planned in, at the current
-          height. With a fixed rig it is exact; with the base tag in view the phone locates
-          the tag itself. It clears after a few seconds without a detection. By default Reach
-          uses the tag pose alone; add <code>&amp;filter=ekf</code> to the page URL to enable the
-          15-state IMU/EKF, which keeps the band turning and translating between tag frames.</li>
-      <li>Printing the tag and giving the host its position: <code>docs/base-marker.md</code>.</li>
-    </ol>
-  </details>
+  <div class="row">
+    <button class="action primary" id="start">Start streaming</button>
+    <button class="action small" id="moreBtn" type="button" aria-expanded="false">⋯ More</button>
+  </div>
+  <div class="drawer" id="moreDrawer" hidden>
+    <div class="row">
+      <button class="chip" id="camera">Camera: handheld tag</button>
+      <button class="chip" id="reach">Reach: off</button>
+      <button class="chip" id="gripperMode">Gripper: horizontal</button>
+      <button class="chip" id="live">Live preview: off</button>
+      <button class="chip" id="lock">Lock focus: -</button>
+      <button class="chip" id="calib">Calibration mode: off</button>
+      <button class="chip" id="restartCam" hidden>Restart camera</button>
+    </div>
+    <details>
+      <summary>How to use</summary>
+      <ol>
+        <li><b>Tripod streaming (default).</b> Pick <b>Cam 1</b> or <b>Cam 2</b> at the top and tap
+            <b>Start streaming</b> to publish to <code>/live</code> in one tap.</li>
+        <li><b>Handheld tapping.</b> Keep the base tag in frame and tap the table to place numbered
+            markers; drag up/down to set arm height. Marker actions appear automatically once a
+            marker is placed.</li>
+        <li><b>Move arm</b> runs markers in order (amber odd = close, green even = open).
+            <b>Via</b> adds pass-through waypoints to the last marker; <b>Clear</b> removes the last pin.</li>
+        <li><b>Fixed camera / Calibration.</b> Switch between handheld tag and fixed rig, lock focus,
+            or toggle <b>Calibration mode</b> for checkerboard shots right here in <b>More</b>.</li>
+      </ol>
+    </details>
+  </div>
 </footer>
 
 <script src="/api.js"></script>
@@ -251,7 +251,11 @@ const logBox = $("#log");
 const startButton = $("#start");
 const shotButton = $("#shot");
 const undoButton = $("#undo");
-const streamSlotButton = $("#streamSlot");
+const markerActionsRow = $("#markerActions");
+const camSlotSeg = $("#camSlotSeg");
+const moreBtn = $("#moreBtn");
+const moreDrawer = $("#moreDrawer");
+const restartCamButton = $("#restartCam");
 const cameraButton = $("#camera");
 const calibButton = $("#calib");
 const liveButton = $("#live");
@@ -299,9 +303,10 @@ function whipEndpoint() {
 }
 
 function updateStreamSlotChip() {
-  const is2 = state.cameraKey === "cam2";
-  streamSlotButton.textContent = is2 ? "Stream: Cam 2" : "Stream: Cam 1";
-  streamSlotButton.classList.toggle("on", is2);
+  if (!camSlotSeg) return;
+  camSlotSeg.querySelectorAll("button[data-cam]").forEach((btn) => {
+    btn.classList.toggle("on", btn.dataset.cam === state.cameraKey);
+  });
 }
 
 /* ------------------------------------------------------------------ utils */
@@ -451,6 +456,9 @@ function renderChips() {
         + '<span data-height-slot></span>'
         + "</span>");
     }
+    if (state.pc && state.pc.connectionState === "connected") {
+      chips.push('<span class="chip on">LIVE</span>');
+    }
     if (state.calib) chips.push('<span class="chip on">calib ' + state.calibCount + "</span>");
   }
   if (state.health && state.health.whip === "") {
@@ -487,7 +495,33 @@ async function openStream() {
   }
 }
 
-async function startCamera() {
+async function stopCamera() {
+  markersOverlay.clear();
+  await stopPublish();
+  if (state.stream) {
+    state.stream.getTracks().forEach((track) => track.stop());
+  }
+  state.stream = null;
+  state.track = null;
+  state.pinned = null;
+  video.srcObject = null;
+  hint.hidden = false;
+  markersOverlay.setEnabled(false);
+  if (state.wake) {
+    try { await state.wake.release(); } catch (_err) { /* ignore */ }
+    state.wake = null;
+  }
+  startButton.textContent = "Start streaming";
+  startButton.classList.add("primary");
+  startButton.classList.remove("stop");
+  startButton.disabled = false;
+  if (restartCamButton) restartCamButton.hidden = true;
+  updateStartButton();
+  renderChips();
+  log("camera stopped", "");
+}
+
+async function startCamera(autoPublish) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     log(secureHint(), "bad");
     return;
@@ -513,20 +547,27 @@ async function startCamera() {
     hint.hidden = true;
     markersOverlay.setEnabled(true);
     updateStartButton();
-    startButton.textContent = "Restart camera";
+    startButton.textContent = "Stop streaming";
+    startButton.classList.remove("primary");
+    startButton.classList.add("stop");
     startButton.disabled = false;
+    if (restartCamButton) restartCamButton.hidden = false;
     keepAwake();
     renderChips();
     log("camera ready: " + geometryText(), "good");
-    if (state.pinned) {
-      log("geometry pinned at " + state.pinned.width + "x" + state.pinned.height
-        + ", screen " + state.pinned.angle + " deg; it stays there until you restart",
-        "");
-    }
     applyPreferredFocus();
+    if (autoPublish !== false && !(state.health && state.health.whip === "")) {
+      try {
+        await startPublish();
+      } catch (pubErr) {
+        log("live preview: " + escapeHtml(explain(pubErr)), "warn");
+      }
+    }
   } catch (error) {
     startButton.disabled = false;
-    startButton.textContent = "Start camera";
+    startButton.textContent = "Start streaming";
+    startButton.classList.add("primary");
+    startButton.classList.remove("stop");
     updateStartButton();
     log(escapeHtml(explain(error)), "bad");
   }
@@ -716,17 +757,20 @@ function cameraTurn() {
   const config = window.RebotConfig ? window.RebotConfig.get() : null;
   if (!config || !state.pinned) return undefined;
   const camCfg = (config.cameras && config.cameras[state.cameraKey]) || config;
+  const calibration = camCfg.calibration || config.calibration || {};
+  const shape = calibration.image_size
+    ? window.ReachGeometry.shapeTurn(calibration.image_size, [state.pinned.width, state.pinned.height])
+    : -1;
   const known = camCfg.stream_turn;
   if (known && Number.isFinite(Number(known.turns))) {
-    return (((Math.round(Number(known.turns)) % 4) + 4) % 4);
+    const t = (((Math.round(Number(known.turns)) % 4) + 4) % 4);
+    if (shape < 0 || (t % 2) === (shape % 2)) return t;
   }
-  const calibration = camCfg.calibration || config.calibration || {};
   const boardAngle = Number(calibration.orientation_deg);
   if (state.pinned.angle !== null && Number.isFinite(boardAngle)) {
-    return (((Math.round((state.pinned.angle - boardAngle) / 90) % 4) + 4) % 4);
+    const t = (((Math.round((state.pinned.angle - boardAngle) / 90) % 4) + 4) % 4);
+    if (shape < 0 || (t % 2) === (shape % 2)) return t;
   }
-  const shape = window.ReachGeometry.shapeTurn(calibration.image_size,
-    [state.pinned.width, state.pinned.height]);
   return shape > 0 ? shape : 0;
 }
 
@@ -845,6 +889,7 @@ async function startPublish() {
     const value = pc.connectionState;
     liveButton.textContent = "Live preview: " + value;
     liveButton.classList.toggle("on", value === "connected");
+    renderChips();
     if (value === "failed" || value === "closed") stopPublish();
     if (value === "failed") log("live preview failed: phone and host cannot reach each other (AP isolation?)", "bad");
   };
@@ -970,12 +1015,19 @@ reachOverlay.setHeight(heightControl.height);
 
 function updateStartButton() {
   if (state.calib) {
+    if (markerActionsRow) markerActionsRow.hidden = false;
     shotButton.textContent = state.busy ? "Sending..." : "Capture";
     shotButton.disabled = state.busy || !state.track;
     undoButton.hidden = true;
     undoButton.disabled = true;
+    viaButton.hidden = true;
+    clearButton.hidden = true;
     return;
   }
+  const hasMarkers = markersOverlay.count > 0 || markersOverlay.viaMode;
+  if (markerActionsRow) markerActionsRow.hidden = !hasMarkers;
+  viaButton.hidden = false;
+  clearButton.hidden = false;
   const cantRun = state.busy || !state.track || markersOverlay.busy || markersOverlay.count === 0;
   shotButton.textContent = (state.busy && state.busyAction !== "undo")
     ? (state.busyText || "Planning...") : "Move arm";
@@ -984,6 +1036,7 @@ function updateStartButton() {
   undoButton.textContent = (state.busy && state.busyAction === "undo")
     ? (state.busyText || "Planning...") : "Undo";
   undoButton.disabled = cantRun;
+  clearButton.disabled = state.busy || markersOverlay.count === 0;
 }
 
 function setTopDownMode(nextTopDown, silent) {
@@ -1123,7 +1176,27 @@ startButton.addEventListener("click", () => {
     log("wait for the sequence to finish", "warn");
     return;
   }
-  startCamera();
+  if (state.stream) stopCamera();
+  else startCamera(true);
+});
+if (restartCamButton) {
+  restartCamButton.addEventListener("click", () => {
+    if (state.busy) {
+      log("wait for the sequence to finish", "warn");
+      return;
+    }
+    startCamera(Boolean(state.pc));
+  });
+}
+moreBtn.addEventListener("click", () => {
+  const open = moreDrawer.hidden;
+  moreDrawer.hidden = !open;
+  moreBtn.setAttribute("aria-expanded", String(open));
+  moreBtn.textContent = open ? "✕ Close" : "⋯ More";
+});
+logBox.addEventListener("click", (e) => {
+  if (e.target.closest("a")) return;
+  logBox.classList.toggle("expanded");
 });
 shotButton.addEventListener("click", () => {
   if (state.calib) capture();
@@ -1150,17 +1223,20 @@ viaButton.addEventListener("click", () => {
   markersOverlay.setViaMode(next);
   viaButton.textContent = "Via: " + (next ? "on" : "off");
   viaButton.classList.toggle("on", next);
+  updateStartButton();
   log(next ? "via mode: taps add pass-through points on the way to the last marker"
            : "via mode off: taps add markers again", "warn");
 });
-streamSlotButton.addEventListener("click", async () => {
+camSlotSeg.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-cam]");
+  if (!btn || btn.dataset.cam === state.cameraKey) return;
   if (state.busy) {
     log("wait for the sequence to finish", "warn");
     return;
   }
   const wasPublishing = Boolean(state.pc);
   if (wasPublishing) await stopPublish();
-  state.cameraKey = state.cameraKey === "cam2" ? "cam1" : "cam2";
+  state.cameraKey = btn.dataset.cam === "cam2" ? "cam2" : "cam1";
   localStorage.setItem("rebot.phone.cam", state.cameraKey);
   state.modeInitialized = false;
   state.rigFingerprint = null;
