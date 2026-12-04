@@ -39,6 +39,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import numpy as np
@@ -2639,6 +2640,152 @@ def _rotate_uv_cw(u, v, width, height, turns):
     return u, v
 
 
+async def _prep_vision_cam(app, cam_key, frame_b64=None, turn_raw=None, T_raw=None, q_now=None):
+    """Decode/grab one camera frame, orient it into the calibration grid, and
+    prepare intrinsics, extrinsics, witness background, and kinematic arm mask.
+
+    Returns a dict or None if no frame is available. Raises ValueError if
+    `frame_b64` is supplied but malformed.
+    """
+    import cv2
+
+    slot = _cam_slot(app, cam_key)
+    frame = None
+    if isinstance(frame_b64, str) and frame_b64.strip():
+        payload_b64 = frame_b64.split(",", 1)[1] if "," in frame_b64 else frame_b64
+        try:
+            raw_bytes = base64.b64decode(payload_b64)
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("invalid frame_b64: %s" % exc) from exc
+        if frame is None:
+            raise ValueError("invalid frame_b64: could not decode image")
+    elif slot["camera"]:
+        def _grab_slot():
+            eye = camera_mod.open_source(slot["camera"])
+            try:
+                return eye.read()
+            finally:
+                eye.close()
+        try:
+            frame = await asyncio.to_thread(_grab_slot)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("vision camera grab (%s) failed: %s", cam_key, exc)
+            frame = None
+
+    if frame is None:
+        return None
+
+    orig_h, orig_w = int(frame.shape[0]), int(frame.shape[1])
+
+    calibration = None
+    rig = slot["rig"]
+    caller_T = None
+    if isinstance(T_raw, list) and len(T_raw) == 4:
+        try:
+            cand = np.asarray(T_raw, dtype=float)
+            if cand.shape == (4, 4) and np.all(np.isfinite(cand)):
+                caller_T = cand
+        except Exception:  # noqa: BLE001
+            caller_T = None
+
+    if rig is not None or caller_T is not None:
+        try:
+            calib_path = _resolve_cam_calibration(app, cam_key)
+            calibration = calib_mod.load(calib_path)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("vision calibration load (%s) failed: %s", cam_key, exc)
+
+    turns = None
+    if turn_raw is not None:
+        cand = int(turn_raw) % 4
+        if calibration is None or calib_mod.swapped_shape(calibration.image_size, (orig_w, orig_h)) == (cand % 2 == 1):
+            turns = cand
+    if turns is None:
+        if calibration is not None:
+            st = stream_turn(app, calibration, (orig_w, orig_h), camera_key=cam_key)
+            if st is not None:
+                turns = int(st) % 4
+            elif calib_mod.swapped_shape(calibration.image_size, (orig_w, orig_h)):
+                turns = 1
+            else:
+                turns = 0
+        else:
+            turns = 0
+
+    work_frame = frame
+    if turns == 1:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    elif turns == 2:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_180)
+    elif turns == 3:
+        work_frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    work_h, work_w = int(work_frame.shape[0]), int(work_frame.shape[1])
+
+    K = dist = T_base_cam = arm_mask_img = bg_img = None
+    if (rig is not None or caller_T is not None) and calibration is not None:
+        try:
+            K_raw = np.asarray(calibration.K, dtype=float)
+            dist = np.asarray(calibration.dist, dtype=float).reshape(-1)
+            calib_size = calibration.image_size
+            K = K_raw
+            if calib_size and len(calib_size) >= 2 and (
+                work_w != int(calib_size[0]) or work_h != int(calib_size[1])
+            ):
+                K = calib_mod.scale_K(
+                    K_raw, (int(calib_size[0]), int(calib_size[1])), (work_w, work_h))
+            T_base_cam = caller_T if caller_T is not None else np.asarray(rig.T_base_cam, dtype=float)
+            if q_now is not None and len(q_now) >= 6:
+                try:
+                    arm_pad = max(10, int(round(26.0 * min(work_w, work_h) / 1080.0)))
+                    arm_mask_img = witness.arm_mask(
+                        (work_w, work_h), SimpleNamespace(T_base_cam=T_base_cam),
+                        q_now[:6], K, dist, padding=arm_pad)
+                except Exception:  # noqa: BLE001 - arm mask is best-effort
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("vision calibration prep (%s) failed: %s", cam_key, exc)
+
+    wit = slot["witness"] if caller_T is None else None
+    if wit is not None and getattr(wit, "gray", None) is not None:
+        bg_img = wit.gray
+
+    return {
+        "cam_key": cam_key,
+        "work_frame": work_frame,
+        "orig_w": orig_w,
+        "orig_h": orig_h,
+        "work_w": work_w,
+        "work_h": work_h,
+        "turns": turns,
+        "K": K,
+        "dist": dist,
+        "T_base_cam": T_base_cam,
+        "arm_mask": arm_mask_img,
+        "bg": bg_img,
+    }
+
+
+async def _fetch_arm_q_best_effort(app, body_q=None, timeout=2.0):
+    """Return current 6-joint angles from caller body or planner /pose, or None."""
+    if isinstance(body_q, list) and len(body_q) >= 6:
+        try:
+            vals = [float(v) for v in body_q[:6]]
+            if all(math.isfinite(v) for v in vals):
+                return vals
+        except (TypeError, ValueError):
+            pass
+    try:
+        p_status, p_body = await planner_call(app, "/pose", {}, timeout=timeout, method="GET")
+        if p_status == 200 and isinstance((p_body.get("pose") or {}).get("q"), list):
+            return [float(v) for v in p_body["pose"]["q"][:6]]
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 async def handle_measure_object(request: web.Request) -> web.Response:
     """Classical sub-pixel object geometry around a rough pixel seed (u, v).
 
@@ -2646,9 +2793,12 @@ async def handle_measure_object(request: web.Request) -> web.Response:
     grabs a fresh frame from the configured camera. Reuses the rig's witness
     background frame and kinematic `arm_mask` so colorless/pale objects work
     without hardcoded HSV ranges and the arm itself is never measured.
-    """
-    import cv2
 
+    When a second calibrated camera view is available (via `frame2_b64` or the
+    other camera's fixed rig + RTSP stream), automatically runs dual-camera 3D
+    visual-hull carving to resolve true `object_height_mm`, zero-parallax
+    footprint width/length, and `suggested_grasp_height_m`.
+    """
     app = request.app
     try:
         body = await request.json()
@@ -2667,134 +2817,113 @@ async def handle_measure_object(request: web.Request) -> web.Response:
     height_m = float(app.get("hover_m", 0.0)) if raw_h is None else float(raw_h)
     search_radius_px = int(body.get("search_radius_px") or 120)
     cam_key = _normalize_cam(body.get("camera"))
-    slot = _cam_slot(app, cam_key)
+    plane_z = float(app.get("plane_z", 0.0))
 
-    frame = None
-    frame_b64 = body.get("frame_b64")
-    if isinstance(frame_b64, str) and frame_b64.strip():
-        payload_b64 = frame_b64.split(",", 1)[1] if "," in frame_b64 else frame_b64
-        try:
-            raw_bytes = base64.b64decode(payload_b64)
-            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        except Exception as exc:  # noqa: BLE001
-            raise web.HTTPBadRequest(text="invalid frame_b64: %s" % exc) from exc
-    elif slot["camera"]:
-        def _grab_slot():
-            eye = camera_mod.open_source(slot["camera"])
-            try:
-                return eye.read()
-            finally:
-                eye.close()
-        try:
-            frame = await asyncio.to_thread(_grab_slot)
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("measure_object camera grab (%s) failed: %s", cam_key, exc)
-            frame = None
+    q_now = await _fetch_arm_q_best_effort(app, body.get("q"), timeout=2.5)
+    try:
+        c1 = await _prep_vision_cam(
+            app, cam_key,
+            frame_b64=body.get("frame_b64"),
+            turn_raw=body.get("turn"),
+            T_raw=body.get("T_base_cam"),
+            q_now=q_now,
+        )
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
 
-    if frame is None:
+    if c1 is None:
         return web.json_response(
             {"ok": False, "found": False, "camera": cam_key,
              "error": "no camera frame available to measure"},
             status=503)
 
-    orig_h, orig_w = int(frame.shape[0]), int(frame.shape[1])
-
-    calibration = None
-    rig = slot["rig"]
-    raw_T = body.get("T_base_cam")
-    caller_T = None
-    if isinstance(raw_T, list) and len(raw_T) == 4:
-        try:
-            cand = np.asarray(raw_T, dtype=float)
-            if cand.shape == (4, 4) and np.all(np.isfinite(cand)):
-                caller_T = cand
-        except Exception:  # noqa: BLE001
-            caller_T = None
-    plane_z = float(app.get("plane_z", 0.0))
-    if rig is not None or caller_T is not None:
-        try:
-            calib_path = _resolve_cam_calibration(app, cam_key)
-            calibration = calib_mod.load(calib_path)
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("measure_object calibration load (%s) failed: %s", cam_key, exc)
-
-    raw_turn = body.get("turn")
-    if raw_turn is not None:
-        turns = int(raw_turn) % 4
-    elif calibration is not None:
-        st = stream_turn(app, calibration, (orig_w, orig_h), camera_key=cam_key)
-        if st is not None:
-            turns = int(st) % 4
-        elif calib_mod.swapped_shape(calibration.image_size, (orig_w, orig_h)):
-            turns = 1
-        else:
-            turns = 0
-    else:
-        turns = 0
-
-    # Orient frame to calibration grid if rotated, tracking pixel inverse transform.
-    work_frame = frame
-    su, sv = u, v
-    if turns == 1:
-        work_frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-        su, sv = _rotate_uv_cw(u, v, orig_w, orig_h, 1)
-    elif turns == 2:
-        work_frame = cv2.rotate(frame, cv2.ROTATE_180)
-        su, sv = _rotate_uv_cw(u, v, orig_w, orig_h, 2)
-    elif turns == 3:
-        work_frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        su, sv = _rotate_uv_cw(u, v, orig_w, orig_h, 3)
-
-    work_h, work_w = int(work_frame.shape[0]), int(work_frame.shape[1])
-
-    K = dist = T_base_cam = arm_mask_img = bg_img = None
-    if (rig is not None or caller_T is not None) and calibration is not None:
-        try:
-            K_raw = np.asarray(calibration.K, dtype=float)
-            dist = np.asarray(calibration.dist, dtype=float).reshape(-1)
-            calib_size = calibration.image_size
-            K = K_raw
-            if calib_size and len(calib_size) >= 2 and (
-                work_w != int(calib_size[0]) or work_h != int(calib_size[1])
-            ):
-                K = calib_mod.scale_K(
-                    K_raw, (int(calib_size[0]), int(calib_size[1])), (work_w, work_h))
-            T_base_cam = caller_T if caller_T is not None else np.asarray(rig.T_base_cam, dtype=float)
-            # Best-effort current arm pose for kinematic arm masking (fixed rig only).
-            if rig is not None and caller_T is None:
-                try:
-                    p_status, p_body = await planner_call(app, "/pose", {}, timeout=3, method="GET")
-                    if p_status == 200 and isinstance((p_body.get("pose") or {}).get("q"), list):
-                        q_now = p_body["pose"]["q"][:6]
-                        arm_mask_img = witness.arm_mask((work_w, work_h), rig, q_now, K, dist)
-                except Exception:  # noqa: BLE001 - arm mask is best-effort
-                    pass
-        except Exception as exc:  # noqa: BLE001
-            logging.warning("measure_object calibration prep (%s) failed: %s", cam_key, exc)
-
-    wit = slot["witness"] if caller_T is None else None
-    if wit is not None and getattr(wit, "gray", None) is not None:
-        bg_img = wit.gray
+    turns = c1["turns"]
+    su, sv = _rotate_uv_cw(u, v, c1["orig_w"], c1["orig_h"], turns)
 
     measured = await asyncio.to_thread(
         oracle_vision.measure_object,
-        work_frame,
+        c1["work_frame"],
         (su, sv),
-        background=bg_img,
-        arm_mask=arm_mask_img,
-        K=K,
-        dist=dist,
-        T_base_cam=T_base_cam,
+        background=c1["bg"],
+        arm_mask=c1["arm_mask"],
+        K=c1["K"],
+        dist=c1["dist"],
+        T_base_cam=c1["T_base_cam"],
         plane_z=plane_z,
         height_m=height_m,
         search_radius_px=search_radius_px,
     )
     measured["camera"] = cam_key
 
-    # Map pixel coordinates back into caller's original frame orientation if rotated.
+    # Dual-camera 3D height & zero-parallax footprint when the other camera is available.
+    if measured.get("found") and c1["K"] is not None and c1["T_base_cam"] is not None:
+        other_key = "cam2" if cam_key == "cam1" else "cam1"
+        other_slot = _cam_slot(app, other_key)
+        has_frame2 = isinstance(body.get("frame2_b64"), str) and bool(body["frame2_b64"].strip())
+        has_rtsp2 = other_slot["rig"] is not None and bool(other_slot["camera"])
+        if has_frame2 or has_rtsp2:
+            try:
+                c2 = await _prep_vision_cam(
+                    app, other_key,
+                    frame_b64=body.get("frame2_b64") if has_frame2 else None,
+                    turn_raw=body.get("turn2"),
+                    T_raw=body.get("T2_base_cam"),
+                    q_now=q_now,
+                )
+            except ValueError as exc:
+                logging.warning("measure_object secondary frame (%s) invalid: %s", other_key, exc)
+                c2 = None
+            if c2 is not None and c2["K"] is not None and c2["T_base_cam"] is not None:
+                try:
+                    dh = await asyncio.to_thread(
+                        oracle_vision.measure_object_height_dual,
+                        c1["work_frame"],
+                        (su, sv),
+                        K1=c1["K"],
+                        dist1=c1["dist"],
+                        T1=c1["T_base_cam"],
+                        frame2=c2["work_frame"],
+                        K2=c2["K"],
+                        dist2=c2["dist"],
+                        T2=c2["T_base_cam"],
+                        background1=c1["bg"],
+                        background2=c2["bg"],
+                        arm_mask1=c1["arm_mask"],
+                        arm_mask2=c2["arm_mask"],
+                        plane_z=plane_z,
+                        search_radius_px=max(search_radius_px, 140),
+                        m1=measured,
+                    )
+                except Exception as exc:  # noqa: BLE001 - dual height is additive
+                    logging.warning("measure_object dual height failed: %s", exc)
+                    dh = {"ok": False, "reason": str(exc)}
+                if dh.get("cam2_grasp_uv") and c2["turns"] != 0:
+                    inv2 = (4 - c2["turns"]) % 4
+                    u2, v2 = _rotate_uv_cw(
+                        dh["cam2_grasp_uv"][0], dh["cam2_grasp_uv"][1],
+                        c2["work_w"], c2["work_h"], inv2,
+                    )
+                    dh["cam2_grasp_uv"] = [round(u2, 1), round(v2, 1)]
+                measured["dual_height"] = dh
+                if dh.get("ok"):
+                    for k in (
+                        "object_height_mm", "top_z_m", "base_center_m", "centroid_3d_m",
+                        "suggested_grasp_height_m", "grasp_tip_3d_m", "cam2_grasp_uv",
+                    ):
+                        if k in dh:
+                            measured[k] = dh[k]
+                    for k in (
+                        "major_length_mm", "minor_width_mm", "elongated",
+                        "grasp_yaw_deg", "suggested_close_width_mm", "exceeds_jaw_max",
+                    ):
+                        if k in dh and dh[k] is not None:
+                            measured[k] = dh[k]
+                    measured["parallax_corrected"] = False
+
+    # Map Cam-1 pixel coordinates back into caller's original frame orientation if rotated.
     if turns != 0 and measured.get("found"):
         inv = (4 - turns) % 4
+        work_w, work_h = c1["work_w"], c1["work_h"]
         for key in ("centroid_uv", "lower_third_uv", "seed_uv"):
             pt = measured.get(key)
             if isinstance(pt, list) and len(pt) == 2:
@@ -2817,6 +2946,83 @@ async def handle_measure_object(request: web.Request) -> web.Response:
             ]
 
     return web.json_response(measured)
+
+
+async def handle_heightmap(request: web.Request) -> web.Response:
+    """Full-bench dual-camera 3D visual-hull heightfield reconstruction.
+
+    Accepts optional JSON with `frame1_b64`, `frame2_b64`, `turn1`, `turn2`,
+    `T1_base_cam`, `T2_base_cam`, `q`, `nx`, `ny`, `nz`, `z_max_m`, `bounds`.
+    Missing frames fall back to the configured RTSP cameras on cam1/cam2.
+    """
+    app = request.app
+    try:
+        raw_text = await request.text()
+        body = json.loads(raw_text) if raw_text.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+
+    q_now = await _fetch_arm_q_best_effort(app, body.get("q"), timeout=1.5)
+    try:
+        c1 = await _prep_vision_cam(
+            app, "cam1",
+            frame_b64=body.get("frame1_b64"),
+            turn_raw=body.get("turn1"),
+            T_raw=body.get("T1_base_cam"),
+            q_now=q_now,
+        )
+        c2 = await _prep_vision_cam(
+            app, "cam2",
+            frame_b64=body.get("frame2_b64"),
+            turn_raw=body.get("turn2"),
+            T_raw=body.get("T2_base_cam"),
+            q_now=q_now,
+        )
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    if c1 is None or c2 is None:
+        missing = "cam1" if c1 is None else "cam2"
+        return web.json_response(
+            {"ok": False, "error": "both cameras need a frame (%s missing)" % missing},
+            status=422)
+    if c1["K"] is None or c1["T_base_cam"] is None or c2["K"] is None or c2["T_base_cam"] is None:
+        missing = "cam1" if (c1["K"] is None or c1["T_base_cam"] is None) else "cam2"
+        return web.json_response(
+            {"ok": False, "error": "both cameras need calibrated pose (%s uncalibrated)" % missing},
+            status=422)
+
+    nx = max(16, min(120, int(body.get("nx") or 64)))
+    ny = max(16, min(140, int(body.get("ny") or 80)))
+    nz = max(8, min(60, int(body.get("nz") or 30)))
+    z_max_m = max(0.05, min(0.40, float(body.get("z_max_m") or 0.24)))
+    bounds = body.get("bounds") if isinstance(body.get("bounds"), dict) else None
+    plane_z = float(app.get("plane_z", 0.0))
+
+    res = await asyncio.to_thread(
+        oracle_vision.reconstruct_heightfield_dual,
+        c1["work_frame"],
+        K1=c1["K"],
+        dist1=c1["dist"],
+        T1=c1["T_base_cam"],
+        frame2=c2["work_frame"],
+        K2=c2["K"],
+        dist2=c2["dist"],
+        T2=c2["T_base_cam"],
+        background1=c1["bg"],
+        background2=c2["bg"],
+        arm_mask1=c1["arm_mask"],
+        arm_mask2=c2["arm_mask"],
+        plane_z=plane_z,
+        bounds=bounds,
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        z_max_m=z_max_m,
+    )
+    return web.json_response(res)
 
 
 async def trace_blob(app, data):
@@ -4173,8 +4379,12 @@ def marker_from_still(app, frame, q=None, commit=True, camera_key="cam1", turn_o
     try:
         calibration_path = _resolve_cam_calibration(app, cam_key)
         base = calib_mod.load(calibration_path)
-        turn = (int(turn_override) % 4 if turn_override is not None
-                else stream_turn(app, base, (frame.shape[1], frame.shape[0]), camera_key=cam_key))
+        frame_size = (frame.shape[1], frame.shape[0])
+        swapped = calib_mod.swapped_shape(base.image_size, frame_size)
+        if turn_override is not None and swapped == (int(turn_override) % 2 == 1):
+            turn = int(turn_override) % 4
+        else:
+            turn = stream_turn(app, base, frame_size, camera_key=cam_key)
         frame, calibration, turn = locator.upright_frame(
             calibration_path, frame, turn)
     except (calib_mod.CalibError, web.HTTPException) as error:
@@ -4874,6 +5084,7 @@ def build_app(args) -> web.Application:
     app.router.add_post("/sequence", handle_sequence)
     app.router.add_post("/execute", handle_execute)
     app.router.add_post("/measure_object", handle_measure_object)
+    app.router.add_post("/heightmap", handle_heightmap)
     app.router.add_post("/agent", handle_agent)
     app.router.add_post("/trace", handle_trace)
     app.router.add_get("/trace/{sid}/events", handle_trace_read)

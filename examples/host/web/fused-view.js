@@ -304,6 +304,78 @@
     return { indices: indices, weights: weights };
   }
 
+  /* -------------------------------------------- 3D heightfield helpers */
+
+  function decodeBase64Bytes(b64) {
+    if (typeof b64 !== "string" || !b64.length) return new Uint8Array(0);
+    if (typeof atob === "function") {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(b64, "base64");
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    return new Uint8Array(0);
+  }
+
+  function decodeHeightfield(doc) {
+    if (!doc || !doc.ok || !doc.bounds) return null;
+    const nx = Number(doc.nx) || 0;
+    const ny = Number(doc.ny) || 0;
+    if (nx < 2 || ny < 2) return null;
+    const heights = decodeBase64Bytes(doc.height_mm_b64);
+    const rgb = decodeBase64Bytes(doc.rgb_b64);
+    if (heights.length < nx * ny) return null;
+    const b = doc.bounds;
+    const xMin = Number(b.x_min);
+    const xMax = Number(b.x_max);
+    const yMin = Number(b.y_min);
+    const yMax = Number(b.y_max);
+    if (![xMin, xMax, yMin, yMax].every(Number.isFinite) || xMax <= xMin || yMax <= yMin) {
+      return null;
+    }
+    return {
+      nx: nx,
+      ny: ny,
+      planeZ: Number(doc.plane_z) || 0,
+      zMaxMm: Number(doc.z_max_mm) || 240,
+      bounds: { xMin: xMin, xMax: xMax, yMin: yMin, yMax: yMax },
+      dx: (xMax - xMin) / (nx - 1),
+      dy: (yMax - yMin) / (ny - 1),
+      heights: heights,
+      rgb: rgb.length >= nx * ny * 3 ? rgb : null,
+      objects: Array.isArray(doc.objects) ? doc.objects : [],
+      updatedAt: Date.now(),
+    };
+  }
+
+  function sampleHeightAt(hf, x, y) {
+    if (!hf || !hf.heights) return 0;
+    const b = hf.bounds;
+    if (x < b.xMin - hf.dx || x > b.xMax + hf.dx || y < b.yMin - hf.dy || y > b.yMax + hf.dy) {
+      return 0;
+    }
+    const fx = (x - b.xMin) / (b.xMax - b.xMin) * (hf.nx - 1);
+    const fy = (y - b.yMin) / (b.yMax - b.yMin) * (hf.ny - 1);
+    const cx = Math.round(fx);
+    const cy = Math.round(fy);
+    let maxMm = 0;
+    for (let dx = -1; dx <= 1; dx += 1) {
+      const ix = cx + dx;
+      if (ix < 0 || ix >= hf.nx) continue;
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const iy = cy + dy;
+        if (iy < 0 || iy >= hf.ny) continue;
+        const v = hf.heights[ix * hf.ny + iy];
+        if (v > maxMm) maxMm = v;
+      }
+    }
+    return maxMm >= 10 ? maxMm * 0.001 : 0;
+  }
+
   /* -------------------------------------------- textured triangle helper */
 
   function drawTexturedTriangle(ctx, img, x0, y0, x1, y1, x2, y2, u0, v0, u1, v1, u2, v2) {
@@ -361,6 +433,8 @@
     let viewMode = options.initialMode === "3d" ? "3d" : "topdown"; // "topdown" | "3d"
     let sourceFilter = "fused"; // "fused" | "cam1" | "cam2"
     let armStyle = options.initialArmStyle === "urdf" ? "urdf" : "cad"; // "cad" | "urdf"
+    let showHeightfield = options.initialShowHeightfield !== false;
+    let heightfield = null;
     let rafId = 0;
     let lastDrawAt = 0;
     let hoverPoint = null;
@@ -734,6 +808,168 @@
       }
     }
 
+    function fillQuad3D(proj, pts, fillStyle, strokeStyle) {
+      const s0 = proj.project(pts[0]);
+      const s1 = proj.project(pts[1]);
+      const s2 = proj.project(pts[2]);
+      const s3 = proj.project(pts[3]);
+      if (!s0 || !s1 || !s2 || !s3) return;
+      ctx.beginPath();
+      ctx.moveTo(s0.x, s0.y);
+      ctx.lineTo(s1.x, s1.y);
+      ctx.lineTo(s2.x, s2.y);
+      ctx.lineTo(s3.x, s3.y);
+      ctx.closePath();
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+      if (strokeStyle) {
+        ctx.strokeStyle = strokeStyle;
+        ctx.lineWidth = 0.6;
+        ctx.stroke();
+      }
+    }
+
+    function drawHeightfield(proj, planeZ) {
+      if (!showHeightfield || !heightfield) return;
+      const hf = heightfield;
+      const b = hf.bounds;
+      const z0 = Number.isFinite(hf.planeZ) ? hf.planeZ : planeZ;
+      const hx = hf.dx * 0.52;
+      const hy = hf.dy * 0.52;
+
+      if (proj.mode === "3d") {
+        const eye = proj.cam.eye;
+        const cells = [];
+        for (let ix = 0; ix < hf.nx; ix += 1) {
+          const wx = b.xMin + ix * hf.dx;
+          const rowOff = ix * hf.ny;
+          for (let iy = 0; iy < hf.ny; iy += 1) {
+            const hMm = hf.heights[rowOff + iy];
+            if (hMm < 10) continue;
+            const wy = b.yMin + iy * hf.dy;
+            const z1 = z0 + hMm * 0.001;
+            const dx = wx - eye[0];
+            const dy = wy - eye[1];
+            const dz = 0.5 * (z0 + z1) - eye[2];
+            const idx3 = (rowOff + iy) * 3;
+            const r = hf.rgb ? hf.rgb[idx3] : 120;
+            const g = hf.rgb ? hf.rgb[idx3 + 1] : 185;
+            const bl = hf.rgb ? hf.rgb[idx3 + 2] : 225;
+            cells.push({
+              wx: wx, wy: wy, z1: z1,
+              dist2: dx * dx + dy * dy + dz * dz,
+              r: r, g: g, b: bl,
+            });
+          }
+        }
+        cells.sort((a, c) => c.dist2 - a.dist2);
+
+        ctx.save();
+        for (let i = 0; i < cells.length; i += 1) {
+          const c = cells[i];
+          const xLo = c.wx - hx;
+          const xHi = c.wx + hx;
+          const yLo = c.wy - hy;
+          const yHi = c.wy + hy;
+          const shade = (f) => "rgb("
+            + Math.min(255, Math.round(c.r * f)) + ","
+            + Math.min(255, Math.round(c.g * f)) + ","
+            + Math.min(255, Math.round(c.b * f)) + ")";
+
+          // Only draw side faces visible from eye position (painter's order).
+          if (eye[0] >= c.wx) {
+            fillQuad3D(proj, [
+              [xHi, yLo, z0], [xHi, yHi, z0], [xHi, yHi, c.z1], [xHi, yLo, c.z1],
+            ], shade(0.76));
+          } else {
+            fillQuad3D(proj, [
+              [xLo, yLo, z0], [xLo, yHi, z0], [xLo, yHi, c.z1], [xLo, yLo, c.z1],
+            ], shade(0.62));
+          }
+          if (eye[1] >= c.wy) {
+            fillQuad3D(proj, [
+              [xLo, yHi, z0], [xHi, yHi, z0], [xHi, yHi, c.z1], [xLo, yHi, c.z1],
+            ], shade(0.70));
+          } else {
+            fillQuad3D(proj, [
+              [xLo, yLo, z0], [xHi, yLo, z0], [xHi, yLo, c.z1], [xLo, yLo, c.z1],
+            ], shade(0.56));
+          }
+          // Top face.
+          fillQuad3D(proj, [
+            [xLo, yLo, c.z1], [xHi, yLo, c.z1], [xHi, yHi, c.z1], [xLo, yHi, c.z1],
+          ], shade(1.06), "rgba(255,255,255,0.12)");
+        }
+        ctx.restore();
+      } else {
+        // Top-down BEV: subtle height-tinted footprint overlay.
+        ctx.save();
+        for (let ix = 0; ix < hf.nx; ix += 1) {
+          const wx = b.xMin + ix * hf.dx;
+          const rowOff = ix * hf.ny;
+          for (let iy = 0; iy < hf.ny; iy += 1) {
+            const hMm = hf.heights[rowOff + iy];
+            if (hMm < 10) continue;
+            const wy = b.yMin + iy * hf.dy;
+            const alpha = clamp(0.18 + (hMm / 200) * 0.34, 0.18, 0.52);
+            const tl = proj.project([wx + hx, wy + hy, z0]);
+            const br = proj.project([wx - hx, wy - hy, z0]);
+            if (!tl || !br) continue;
+            ctx.fillStyle = "rgba(56, 189, 248, " + alpha.toFixed(2) + ")";
+            ctx.fillRect(
+              Math.min(tl.x, br.x), Math.min(tl.y, br.y),
+              Math.abs(br.x - tl.x) + 0.5, Math.abs(br.y - tl.y) + 0.5
+            );
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    function drawHeightfieldLabels(proj) {
+      if (!showHeightfield || !heightfield || !heightfield.objects.length) return;
+      ctx.save();
+      ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Consolas, monospace";
+      for (const obj of heightfield.objects) {
+        if (!obj || !Array.isArray(obj.base_xy_m)) continue;
+        const cx = Number(obj.base_xy_m[0]);
+        const cy = Number(obj.base_xy_m[1]);
+        const topZ = Number(obj.top_z_m) || 0;
+        const hMm = Number(obj.height_mm) || 0;
+        if (hMm < 10) continue;
+        const topPt = [cx, cy, topZ];
+        const labelPt = proj.mode === "3d" ? [cx, cy, topZ + 0.022] : [cx, cy, topZ];
+        if (proj.mode === "3d") {
+          drawLine3D(proj, topPt, labelPt, "rgba(250, 204, 21, 0.78)", 1.2);
+        }
+        const sp = proj.project(labelPt);
+        if (!sp) continue;
+        const text = (hMm / 10).toFixed(1) + " cm";
+        const tw = ctx.measureText(text).width;
+        const pw = tw + 20;
+        const ph = 18;
+        const px = sp.x - pw * 0.5;
+        const py = sp.y - ph - 2;
+        ctx.fillStyle = "rgba(11, 14, 19, 0.84)";
+        ctx.strokeStyle = "rgba(250, 204, 21, 0.75)";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(px, py, pw, ph, 5) : ctx.rect(px, py, pw, ph);
+        ctx.fill();
+        ctx.stroke();
+        const col = Array.isArray(obj.rgb) && obj.rgb.length === 3
+          ? ("rgb(" + obj.rgb[0] + "," + obj.rgb[1] + "," + obj.rgb[2] + ")")
+          : "#facc15";
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(px + 8, py + ph * 0.5, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#fef08a";
+        ctx.fillText(text, px + 15, py + 12.5);
+      }
+      ctx.restore();
+    }
+
     function drawReachBand(proj, config, height) {
       const band = getBand(config, height);
       if (!band) return;
@@ -1003,9 +1239,16 @@
       if (!hoverPoint) return;
       const sp = proj.project(hoverPoint);
       if (!sp) return;
+      const objH = showHeightfield ? sampleHeightAt(heightfield, hoverPoint[0], hoverPoint[1]) : 0;
       if (proj.mode === "3d") {
         drawLine3D(proj, hoverPoint, [hoverPoint[0], hoverPoint[1], planeZ],
           "rgba(56, 189, 248, 0.65)", 1, [2, 2]);
+        if (objH >= 0.01) {
+          drawLine3D(proj,
+            [hoverPoint[0], hoverPoint[1], planeZ],
+            [hoverPoint[0], hoverPoint[1], planeZ + objH],
+            "rgba(250, 204, 21, 0.9)", 2.2);
+        }
       }
       ctx.save();
       ctx.strokeStyle = "rgba(56, 189, 248, 0.9)";
@@ -1017,7 +1260,8 @@
       ctx.stroke();
       const label = "x=" + (hoverPoint[0] * 100).toFixed(1)
         + " y=" + (hoverPoint[1] * 100).toFixed(1)
-        + " z=" + (hoverPoint[2] * 100).toFixed(1) + " cm";
+        + " z=" + (hoverPoint[2] * 100).toFixed(1) + " cm"
+        + (objH >= 0.01 ? (" · obj H=" + (objH * 100).toFixed(1) + " cm") : "");
       ctx.font = "600 11px ui-monospace, SFMono-Regular, Consolas, monospace";
       const tw = ctx.measureText(label).width;
       const bx = clamp(sp.x + 12, 8, canvas.getBoundingClientRect().width - tw - 18);
@@ -1053,9 +1297,11 @@
       drawTablePlane(proj, planeZ);
       drawGridAndAxes(proj, planeZ);
       drawBaseTags(proj, config);
+      drawHeightfield(proj, planeZ);
       drawReachBand(proj, config, height);
       drawCameraFrustums(proj, cams, planeZ);
       drawRobotArm(proj, getArmJoints(), planeZ, size);
+      drawHeightfieldLabels(proj);
       drawMarkers(proj, getMarkers(), planeZ);
       drawHoverReticle(proj, planeZ);
 
@@ -1071,9 +1317,12 @@
       const armTag = armStyle === "cad"
         ? (cadRenderer && cadRenderer.ready ? "CAD" : "CAD loading…")
         : "URDF";
+      const objTag = showHeightfield
+        ? (heightfield ? (" · 3D: " + heightfield.objects.length + " obj") : " · 3D: scanning")
+        : "";
       ctx.font = "500 11px system-ui, -apple-system, sans-serif";
       ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
-      ctx.fillText(srcText + " · " + armTag + " · " + modeText, 10, size.height - 10);
+      ctx.fillText(srcText + " · " + armTag + objTag + " · " + modeText, 10, size.height - 10);
 
       rafId = requestAnimationFrame(render);
     }
@@ -1157,7 +1406,12 @@
         const pt = proj.unproject(sx, sy, z);
         if (pt && pt[0] >= BOUNDS.xMin && pt[0] <= BOUNDS.xMax
             && pt[1] >= BOUNDS.yMin && pt[1] <= BOUNDS.yMax) {
-          onPick({ tip: pt, x: pt[0], y: pt[1], z: pt[2] });
+          let objH = showHeightfield ? sampleHeightAt(heightfield, pt[0], pt[1]) : 0;
+          if (!objH && showHeightfield && heightfield) {
+            const pt0 = proj.unproject(sx, sy, planeZ);
+            if (pt0) objH = sampleHeightAt(heightfield, pt0[0], pt0[1]);
+          }
+          onPick({ tip: pt, x: pt[0], y: pt[1], z: pt[2], objectHeightM: objH });
         }
       }
     });
@@ -1201,10 +1455,21 @@
           cadRenderer.load();
         }
       },
+      setHeightfield: function (doc) {
+        heightfield = doc ? decodeHeightfield(doc) : null;
+      },
+      setShowHeightfield: function (on) {
+        showHeightfield = !!on;
+      },
+      sampleHeightAt: function (x, y) {
+        return sampleHeightAt(heightfield, x, y);
+      },
       resetCamera: resetCamera,
       get mode() { return viewMode; },
       get source() { return sourceFilter; },
       get armStyle() { return armStyle; },
+      get showHeightfield() { return showHeightfield; },
+      get heightfield() { return heightfield; },
       get cadStatus() { return cadRenderer ? cadRenderer.getStatus() : { state: "unavailable" }; },
       get active() { return active; },
     };
@@ -1224,6 +1489,8 @@
     buildTableLut: buildTableLut,
     cameraFrustumCorners: cameraFrustumCorners,
     projectBaseToVideoPixel: projectBaseToVideoPixel,
+    decodeHeightfield: decodeHeightfield,
+    sampleHeightAt: sampleHeightAt,
   };
   if (typeof window !== "undefined") window.FusedView = exported;
   if (typeof module !== "undefined" && module.exports) module.exports = exported;

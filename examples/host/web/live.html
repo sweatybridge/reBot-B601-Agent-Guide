@@ -226,6 +226,7 @@
           <button class="fused-pill" id="fusedTopBtn" type="button">Top-down</button>
           <button class="fused-pill on" id="fused3dBtn" type="button">3D Orbit</button>
           <button class="fused-pill on" id="fusedArmBtn" type="button" title="Toggle between full 3D CAD meshes (SolidWorks STL) and lightweight URDF skeleton">Arm: CAD</button>
+          <button class="fused-pill on" id="fusedObjBtn" type="button" title="Toggle live dual-camera 3D object height reconstruction (Visual Hull)">3D Objects: On</button>
           <button class="fused-pill on" id="fusedSrcBtn" type="button" title="Toggle fused source: Fused (Cam 1+2) -> Cam 1 -> Cam 2">Source: Fused</button>
           <button class="fused-pill" id="fusedResetBtn" type="button">Reset view</button>
         </div>
@@ -294,6 +295,7 @@ const fusedCanvas = $("#fusedCanvas");
 const fusedTopBtn = $("#fusedTopBtn");
 const fused3dBtn = $("#fused3dBtn");
 const fusedArmBtn = $("#fusedArmBtn");
+const fusedObjBtn = $("#fusedObjBtn");
 const fusedSrcBtn = $("#fusedSrcBtn");
 const fusedResetBtn = $("#fusedResetBtn");
 const cam1ModeButton = $("#cam1Mode");
@@ -330,6 +332,7 @@ const state = {
   health: null,
   dualView: true,           // show both Cam 1 and Cam 2 side-by-side by default
   fusedMode: "3d",          // "3d" | "topdown" | "off"
+  showHeightfield: true,    // live dual-camera 3D Visual Hull object heightfield
   armPoseQ: null,           // latest [q1..q6] from /pose for live 3D arm rendering
   cam1Mode: "fixed",        // "fixed" | "handheld"
   cam2Mode: "handheld",     // "fixed" | "handheld"
@@ -726,13 +729,15 @@ function streamTurnFor(camKey) {
   const height = Number(ctx.video.videoHeight) || 0;
   if (!config || !width || !height) return undefined;
   const camCfg = (config.cameras && config.cameras[key]) || (key === "cam1" ? config : null);
+  const cal = (camCfg && camCfg.calibration) || config.calibration;
+  const shape = (cal && cal.image_size)
+    ? window.ReachGeometry.shapeTurn(cal.image_size, [width, height])
+    : -1;
   const known = camCfg && camCfg.stream_turn;
   if (known && Number.isFinite(Number(known.turns))) {
-    return (((Math.round(Number(known.turns)) % 4) + 4) % 4);
+    const t = (((Math.round(Number(known.turns)) % 4) + 4) % 4);
+    if (shape < 0 || (t % 2) === (shape % 2)) return t;
   }
-  const cal = (camCfg && camCfg.calibration) || config.calibration;
-  if (!cal || !cal.image_size) return undefined;
-  const shape = window.ReachGeometry.shapeTurn(cal.image_size, [width, height]);
   return shape >= 0 ? shape : undefined;
 }
 
@@ -1137,7 +1142,7 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "measure_object",
-      description: "Read-only classical CV measurement around a rough pixel (u, v) on an object in cam1 (default) or cam2. Masks out the robot arm, segments the object via empty-bench background diff or local Lab contrast, and returns sub-pixel centroid_uv, lower_third_uv (recommended grasp pixel), metric minor_width_mm / major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags.",
+      description: "Read-only classical CV measurement around a rough pixel (u, v) on an object in cam1 (default) or cam2. Masks out the robot arm, segments the object via empty-bench background diff or local Lab contrast, and returns sub-pixel centroid_uv, lower_third_uv (recommended grasp pixel), metric minor_width_mm / major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags. When both cameras are active, automatically runs dual-camera 3D visual-hull carving and also returns true object_height_mm, top_z_m, base_center_m, suggested_grasp_height_m, and zero-parallax width/yaw.",
       parameters: {
         type: "object",
         properties: {
@@ -1522,7 +1527,7 @@ function systemPrompt() {
     "",
     "Tools:",
     "- rig(): active cameras (cam1, cam2, fixed or handheld), base tags, camera matrix, worktop plane, height floor, reach band, queued markers.",
-    "- measure_object(u, v, height_m?, search_radius_px?, camera?): classical CV sub-pixel measurement around a rough object pixel; returns lower_third_uv, centroid_uv, minor_width_mm, major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and border_clipped / ambiguous flags.",
+    "- measure_object(u, v, height_m?, search_radius_px?, camera?): classical CV sub-pixel measurement around a rough object pixel; returns lower_third_uv, centroid_uv, minor_width_mm, major_length_mm, base-frame grasp_yaw_deg, suggested_close_width_mm, and (when both cameras are active) automatic dual-camera 3D object_height_mm, top_z_m, and suggested_grasp_height_m.",
     "- pixel_to_arm(u, v, height_m?, camera?): read-only check of the tool-tip point for a pixel in cam1 or cam2, whether it is reachable, and if out of range, suggested_height_m / suggested_pixel.",
     "- triangulate_pixel(u1, v1, u2, v2): when BOTH Cam 1 and Cam 2 have active poses, triangulate one physical point seen in both views to exact 3D (x, y, z) and height_m without guessing height.",
     "- arm_to_pixel(x, y, z, camera?): where an arm point lands in Cam 1 (and Cam 2 when active); use it to check yourself.",
@@ -1675,6 +1680,24 @@ function grabRawFrame(camKey) {
   const context = canvas.getContext("2d");
   context.drawImage(vid, 0, 0, width, height);
   return { url: canvas.toDataURL("image/jpeg", 0.90), width: width, height: height, camera: ctx.key };
+}
+
+function grabSmallRawFrame(camKey, maxDim) {
+  const ctx = cameraContext(camKey || "cam1");
+  const vid = ctx.video;
+  const vw = vid.videoWidth;
+  const vh = vid.videoHeight;
+  if (!vw || !vh) return null;
+  const lim = Number(maxDim) || 640;
+  const s = Math.min(1, lim / Math.max(vw, vh));
+  const w = Math.max(16, Math.round(vw * s));
+  const h = Math.max(16, Math.round(vh * s));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const context = canvas.getContext("2d");
+  context.drawImage(vid, 0, 0, w, h);
+  return { url: canvas.toDataURL("image/jpeg", 0.78), width: w, height: h, camera: ctx.key };
 }
 
 function grabFrame(camKey) {
@@ -2146,6 +2169,21 @@ async function toolMeasureObject(args) {
     payload.search_radius_px = Math.max(32, Math.min(400, Math.round(Number(args.search_radius_px))));
   }
   if (raw && raw.url) payload.frame_b64 = raw.url;
+  if (Array.isArray(state.armPoseQ) && state.armPoseQ.length >= 6) {
+    payload.q = state.armPoseQ.slice(0, 6);
+  }
+  // Attach the other camera's frame + pose when available so the server
+  // automatically resolves true 3D object height & zero-parallax footprint.
+  const otherKey = camKey === "cam2" ? "cam1" : "cam2";
+  const raw2 = grabRawFrame(otherKey);
+  if (raw2 && raw2.url) {
+    const otherCtx = await resolveCamPose(otherKey).catch(() => null);
+    if (otherCtx && Array.isArray(otherCtx.T)) {
+      payload.frame2_b64 = raw2.url;
+      payload.turn2 = streamTurnFor(otherKey);
+      if (otherCtx.mode === "handheld") payload.T2_base_cam = otherCtx.T;
+    }
+  }
   const response = await api("/measure_object", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2428,6 +2466,7 @@ function summariseResult(result) {
   }
   if (result.found === true && Array.isArray(result.lower_third_uv)) {
     let text = "lower3rd (" + result.lower_third_uv.join(", ") + ")";
+    if (Number.isFinite(result.object_height_mm)) text += " · h=" + result.object_height_mm + "mm";
     if (Number.isFinite(result.minor_width_mm)) text += " · w=" + result.minor_width_mm + "mm";
     if (Number.isFinite(result.grasp_yaw_deg)) text += " · yaw=" + result.grasp_yaw_deg + "°";
     if (result.ambiguous) text += " · ambiguous";
@@ -3300,9 +3339,20 @@ const fusedView = window.FusedView ? window.FusedView.create({
   getArmJoints: () => state.armPoseQ,
   onPick: async (picked) => {
     if (!picked || !Array.isArray(picked.tip)) return;
+    let tip = picked.tip.slice(0, 3);
+    let objNote = "";
+    if (Number(picked.objectHeightM) >= 0.015) {
+      const cfg = window.RebotConfig ? window.RebotConfig.get() : null;
+      const planeZ = Number((cfg && cfg.plane_z) || 0);
+      const floor = cfg ? heightFloor(cfg) : 0.015;
+      const autoH = Math.max(floor, Math.min(0.16, Number(picked.objectHeightM) * 0.35));
+      tip = [picked.x, picked.y, planeZ + autoH];
+      objNote = " · auto-h " + Math.round(autoH * 1000) + " mm (obj H=" + Math.round(picked.objectHeightM * 1000) + " mm)";
+    }
     if (state.tapMode === "markers") {
-      if (markersOverlay.viaMode) markersOverlay.addViaTip(picked.tip);
-      else markersOverlay.addTip(picked.tip, { camera: "fused" });
+      if (markersOverlay.viaMode) markersOverlay.addViaTip(tip);
+      else markersOverlay.addTip(tip, { camera: "fused" });
+      if (objNote) status("pinned marker from 3D object" + objNote, "good");
       return;
     }
     try {
@@ -3310,14 +3360,14 @@ const fusedView = window.FusedView ? window.FusedView.create({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          targets: [{ tip: picked.tip, action: "hover" }],
+          targets: [{ tip: tip, action: "hover" }],
           options: gripperPlanOptions(),
         }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.ok) throw new Error(data.error || ("plan failed: " + resp.status));
-      const pt = picked.tip.map((v) => Number(v).toFixed(3)).join(", ");
-      status("fused plan ok: tip [" + pt + "] m (switch to Tap: markers to queue & move)", "good");
+      const pt = tip.map((v) => Number(v).toFixed(3)).join(", ");
+      status("fused plan ok: tip [" + pt + "] m" + objNote + " (switch to Tap: markers to queue & move)", "good");
     } catch (err) {
       status("fused plan failed: " + err.message, "bad");
     }
@@ -3383,6 +3433,12 @@ fusedArmBtn.addEventListener("click", () => {
   fusedView.setArmStyle(next);
   renderFusedArmBtn();
 });
+fusedObjBtn.addEventListener("click", () => {
+  state.showHeightfield = !state.showHeightfield;
+  if (fusedView) fusedView.setShowHeightfield(state.showHeightfield);
+  fusedObjBtn.textContent = "3D Objects: " + (state.showHeightfield ? "On" : "Off");
+  fusedObjBtn.classList.toggle("on", state.showHeightfield);
+});
 fusedSrcBtn.addEventListener("click", () => {
   if (!fusedView) return;
   const next = fusedView.source === "fused" ? "cam1"
@@ -3412,6 +3468,56 @@ async function posePollLoop() {
   setTimeout(posePollLoop, 1500);
 }
 
+let heightmapInFlight = false;
+async function heightmapPollLoop() {
+  if (fusedView && state.fusedMode !== "off" && state.showHeightfield
+      && document.visibilityState === "visible" && !heightmapInFlight) {
+    const cfg = window.RebotConfig ? window.RebotConfig.get() : null;
+    const c1Cfg = cfg && cfg.cameras && cfg.cameras.cam1 ? cfg.cameras.cam1 : cfg;
+    const c2Cfg = cfg && cfg.cameras && cfg.cameras.cam2 ? cfg.cameras.cam2 : null;
+    const T1 = reachOverlay.getPose() || (c1Cfg && c1Cfg.T_base_cam) || (cfg && cfg.T_base_cam) || null;
+    const T2 = reachOverlay2.getPose() || (c2Cfg && c2Cfg.T_base_cam) || null;
+    if (video.videoWidth && video2.videoWidth && Array.isArray(T1) && Array.isArray(T2)) {
+      const f1 = grabSmallRawFrame("cam1", 640);
+      const f2 = grabSmallRawFrame("cam2", 640);
+      if (f1 && f2) {
+        heightmapInFlight = true;
+        try {
+          const payload = {
+            frame1_b64: f1.url,
+            frame2_b64: f2.url,
+            turn1: streamTurnFor("cam1"),
+            turn2: streamTurnFor("cam2"),
+            nx: 64,
+            ny: 80,
+            nz: 28,
+            z_max_m: 0.24,
+          };
+          if (state.cam1Mode === "handheld") payload.T1_base_cam = T1;
+          if (state.cam2Mode === "handheld") payload.T2_base_cam = T2;
+          if (Array.isArray(state.armPoseQ) && state.armPoseQ.length >= 6) {
+            payload.q = state.armPoseQ.slice(0, 6);
+          }
+          const resp = await api("/heightmap", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            if (data && data.ok) fusedView.setHeightfield(data);
+          }
+        } catch (_err) {
+          // Transient error; retry next tick.
+        } finally {
+          heightmapInFlight = false;
+        }
+      }
+    }
+  }
+  setTimeout(heightmapPollLoop, 850);
+}
+
 initToken();
 RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
 RebotTrace.trace("session_start", { page: location.pathname });
@@ -3421,6 +3527,7 @@ renderAgent();
 healthLoop();
 if (window.RebotConfig) window.RebotConfig.load(() => state.token).catch(() => {});
 posePollLoop();
+heightmapPollLoop();
 </script>
 </body>
 </html>

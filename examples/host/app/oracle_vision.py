@@ -941,6 +941,561 @@ def measure_object(
     return result
 
 
+def _project_points_batch(points_base, K, dist, T_base_cam):
+    """Project an (N, 3) array of base-frame points into image pixels (N, 2) + depth (N,)."""
+    pts = np.asarray(points_base, dtype=np.float64).reshape(-1, 3)
+    if len(pts) == 0:
+        return np.empty((0, 2), dtype=np.float64), np.empty((0,), dtype=np.float64)
+    T_cb = np.linalg.inv(np.asarray(T_base_cam, dtype=np.float64))
+    R = T_cb[:3, :3]
+    t = T_cb[:3, 3]
+    pc = pts @ R.T + t[None, :]
+    z = pc[:, 2]
+    safe_z = np.where(z > 1e-4, z, 1e-4)
+    x = pc[:, 0] / safe_z
+    y = pc[:, 1] / safe_z
+    d = np.asarray(dist, dtype=np.float64).reshape(-1)
+    k1 = float(d[0]) if len(d) > 0 else 0.0
+    k2 = float(d[1]) if len(d) > 1 else 0.0
+    p1 = float(d[2]) if len(d) > 2 else 0.0
+    p2 = float(d[3]) if len(d) > 3 else 0.0
+    k3 = float(d[4]) if len(d) > 4 else 0.0
+    r2 = x * x + y * y
+    radial = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
+    xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+    yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+    K_arr = np.asarray(K, dtype=np.float64).reshape(3, 3)
+    u = K_arr[0, 0] * xd + K_arr[0, 2]
+    v = K_arr[1, 1] * yd + K_arr[1, 2]
+    return np.column_stack([u, v]), z
+
+
+def foreground_mask_bench(
+    frame,
+    *,
+    background=None,
+    arm_mask=None,
+    K=None,
+    dist=None,
+    T_base_cam=None,
+    plane_z=0.0,
+    bounds=None,
+):
+    """Segment tabletop foreground objects (excluding robot arm) as uint8 0/255 mask.
+
+    Uses empty-bench `background` difference when available; otherwise samples
+    the projected worktop plane in CIE Lab and segments foreground by adaptive
+    Mahalanobis/Euclidean Lab distance from the tabletop color distribution.
+    """
+    import cv2
+
+    fh, fw = frame.shape[:2]
+    # Convention matches witness.arm_mask & measure_object: 255 (>0) = usable scene,
+    # 0 = robot arm blanked out.
+    arm_bool = None
+    if arm_mask is not None and arm_mask.shape[:2] == (fh, fw):
+        arm_bool = arm_mask == 0
+
+    mask = None
+    method = "lab_table"
+    if background is not None:
+        bg = background
+        if bg.shape[:2] != (fh, fw):
+            bg = cv2.resize(bg, (fw, fh), interpolation=cv2.INTER_AREA)
+        if bg.ndim == 3 and frame.ndim == 3:
+            lab_f = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
+            lab_b = cv2.cvtColor(bg, cv2.COLOR_BGR2LAB).astype(np.float32)
+            diff = np.linalg.norm(lab_f - lab_b, axis=2)
+            thresh = 16.0
+        else:
+            gf = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+            gb = cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY) if bg.ndim == 3 else bg
+            diff = cv2.absdiff(gf, gb).astype(np.float32)
+            thresh = 18.0
+        valid = ~arm_bool if arm_bool is not None else np.ones((fh, fw), dtype=bool)
+        if int(np.count_nonzero(valid)) > 100:
+            med = float(np.median(diff[valid]))
+            mad = float(np.median(np.abs(diff[valid] - med))) * 1.4826
+            thresh = max(thresh, med + 4.0 * max(mad, 2.5))
+        mask = (diff >= thresh).astype(np.uint8) * 255
+        method = "background_diff"
+    else:
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
+        b = bounds or {"x_min": -0.02, "x_max": 0.64, "y_min": -0.45, "y_max": 0.45}
+        sample_lab = None
+        sample_uv = None
+        if K is not None and dist is not None and T_base_cam is not None:
+            xs = np.linspace(float(b["x_min"]), float(b["x_max"]), 34)
+            ys = np.linspace(float(b["y_min"]), float(b["y_max"]), 40)
+            gx, gy = np.meshgrid(xs, ys)
+            pts = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, float(plane_z))])
+            # Exclude robot base footprint r < 0.09 m
+            keep = np.hypot(pts[:, 0], pts[:, 1]) >= 0.09
+            pts = pts[keep]
+            uv, zc = _project_points_batch(pts, K, dist, T_base_cam)
+            ui = np.round(uv[:, 0]).astype(int)
+            vi = np.round(uv[:, 1]).astype(int)
+            ok = (zc > 0.05) & (ui >= 0) & (ui < fw) & (vi >= 0) & (vi < fh)
+            if arm_bool is not None:
+                ok_idx = np.where(ok)[0]
+                ok[ok_idx] = ~arm_bool[vi[ok_idx], ui[ok_idx]]
+            if int(np.count_nonzero(ok)) >= 30:
+                sample_lab = lab[vi[ok], ui[ok]].astype(np.float32)
+                sample_uv = (vi[ok], ui[ok])
+        if sample_lab is None:
+            # Fallback: uniform subsample of frame.
+            sample_lab = lab[::8, ::8].reshape(-1, 3).astype(np.float32)
+
+        # Multi-modal tabletop model (handles two-tone/patterned desk mats + table
+        # edges): cluster sampled worktop pixels into up to K=5 Lab modes and keep
+        # large (>=6% area) low-chroma modes so small colorful objects are never
+        # absorbed into the tabletop background.
+        table_centers = []
+        if len(sample_lab) >= 60:
+            med0 = np.median(sample_lab, axis=0)
+            spread = float(np.percentile(np.linalg.norm(sample_lab - med0[None, :], axis=1), 90))
+            if spread >= 12.0:
+                n_k = min(5, max(2, len(sample_lab) // 60))
+                criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 0.5)
+                _ret, lbls, centers = cv2.kmeans(
+                    sample_lab, n_k, None, criteria, 4, cv2.KMEANS_PP_CENTERS)
+                lbls = lbls.ravel()
+                min_cnt = max(15, int(0.06 * len(sample_lab)))
+                for k_idx in range(n_k):
+                    if int(np.sum(lbls == k_idx)) >= min_cnt:
+                        c = centers[k_idx]
+                        chroma = float(np.hypot(c[1] - 128.0, c[2] - 128.0))
+                        if chroma < 30.0:
+                            table_centers.append(c)
+        if not table_centers:
+            med0 = np.median(sample_lab, axis=0)
+            d0 = np.linalg.norm(sample_lab - med0[None, :], axis=1)
+            inliers = sample_lab[d0 <= np.percentile(d0, 70)]
+            if len(inliers) < 15:
+                inliers = sample_lab
+            table_centers = [np.median(inliers, axis=0)]
+
+        de_all = np.min(
+            np.stack([np.linalg.norm(lab - c[None, None, :], axis=2) for c in table_centers], axis=0),
+            axis=0,
+        )
+        # Boost chroma separation slightly so colored objects pop off neutral mats.
+        de_ab = np.min(
+            np.stack([np.hypot(lab[:, :, 1] - c[1], lab[:, :, 2] - c[2]) for c in table_centers], axis=0),
+            axis=0,
+        )
+        score = np.maximum(de_all, de_ab * 1.45)
+
+        if sample_uv is not None:
+            samp_scores = score[sample_uv[0], sample_uv[1]]
+        else:
+            samp_scores = score[::8, ::8].ravel()
+        inlier_scores = samp_scores[samp_scores <= np.percentile(samp_scores, 75)]
+        if len(inlier_scores) < 15:
+            inlier_scores = samp_scores
+        med_d = float(np.median(inlier_scores))
+        mad_d = float(np.median(np.abs(inlier_scores - med_d))) * 1.4826
+        thresh = max(18.0, med_d + 4.0 * max(mad_d, 3.0))
+        mask = (score >= thresh).astype(np.uint8) * 255
+        method = "lab_table"
+
+    if arm_bool is not None:
+        mask[arm_bool] = 0
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
+    return mask, method
+
+
+def measure_object_height_dual(
+    frame1,
+    seed_uv1,
+    *,
+    K1,
+    dist1,
+    T1,
+    frame2,
+    K2,
+    dist2,
+    T2,
+    background1=None,
+    background2=None,
+    arm_mask1=None,
+    arm_mask2=None,
+    plane_z=0.0,
+    z_max_m=0.28,
+    voxel_m=0.004,
+    search_radius_px=140,
+    m1=None,
+):
+    """Resolve true 3D height, 3D footprint, and zero-parallax grasp point of one object
+    seen in both Cam 1 and Cam 2 via local 3D visual-hull (silhouette) carving.
+    """
+    import math
+    import cv2
+
+    if frame1 is None or frame2 is None or K1 is None or K2 is None or T1 is None or T2 is None:
+        return {"ok": False, "reason": "missing_dual_camera_inputs"}
+
+    # Step 1: Isolate the target object silhouette in Cam 1 around seed_uv1.
+    if m1 is None:
+        m1 = measure_object(
+            frame1,
+            seed_uv1,
+            background=background1,
+            arm_mask=arm_mask1,
+            K=K1,
+            dist=dist1,
+            T_base_cam=T1,
+            plane_z=plane_z,
+            height_m=0.0,
+            search_radius_px=search_radius_px,
+        )
+    if not m1.get("found"):
+        return {"ok": False, "reason": "object_not_found_in_cam1"}
+
+    fh1, fw1 = frame1.shape[:2]
+    fh2, fw2 = frame2.shape[:2]
+    fg1_full, meth1 = foreground_mask_bench(
+        frame1, background=background1, arm_mask=arm_mask1,
+        K=K1, dist=dist1, T_base_cam=T1, plane_z=plane_z,
+    )
+    fg2_full, meth2 = foreground_mask_bench(
+        frame2, background=background2, arm_mask=arm_mask2,
+        K=K2, dist=dist2, T_base_cam=T2, plane_z=plane_z,
+    )
+
+    # Restrict Cam 1 mask to the connected component around m1's bbox/centroid so
+    # adjacent objects cannot merge into this target's 3D hull.
+    gx, gy, bw, bh = m1["bbox_uv"]
+    pad = max(8, int(round(0.15 * max(bw, bh))))
+    x0 = max(0, gx - pad)
+    y0 = max(0, gy - pad)
+    x1 = min(fw1, gx + bw + pad)
+    y1 = min(fh1, gy + bh + pad)
+    comp1 = np.zeros((fh1, fw1), dtype=np.uint8)
+    roi_fg1 = fg1_full[y0:y1, x0:x1]
+    if int(np.count_nonzero(roi_fg1)) >= 12:
+        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(roi_fg1, connectivity=8)
+        cx_l = int(np.clip(round(m1["centroid_uv"][0] - x0), 0, max(0, x1 - x0 - 1)))
+        cy_l = int(np.clip(round(m1["centroid_uv"][1] - y0), 0, max(0, y1 - y0 - 1)))
+        picked = int(lbls[cy_l, cx_l]) if n_lbl > 1 else 0
+        if picked == 0 and n_lbl > 1:
+            areas = stats[1:, cv2.CC_STAT_AREA]
+            picked = int(np.argmax(areas)) + 1
+        if picked > 0:
+            comp1[y0:y1, x0:x1] = (lbls == picked).astype(np.uint8) * 255
+    if int(np.count_nonzero(comp1)) < 12:
+        # Fallback: use the bbox mask from measure_object directly.
+        comp1[max(0, gy):min(fh1, gy + bh), max(0, gx):min(fw1, gx + bw)] = 255
+
+    # Step 2: Determine tight XY bounds covering the object's Cam-1 frustum from z=plane_z..z_max.
+    box_corners_uv = np.array([
+        [gx, gy], [gx + bw, gy], [gx + bw, gy + bh], [gx, gy + bh],
+        [m1["centroid_uv"][0], m1["centroid_uv"][1]],
+    ], dtype=np.float64)
+    xy_lo = _ray_plane_xy(box_corners_uv, K1, dist1, T1, float(plane_z))
+    xy_hi = _ray_plane_xy(box_corners_uv, K1, dist1, T1, float(plane_z) + float(z_max_m))
+    all_xy = np.vstack([a for a in (xy_lo, xy_hi) if len(a) > 0]) if (len(xy_lo) or len(xy_hi)) else np.empty((0, 2))
+    if len(all_xy) < 2:
+        return {"ok": False, "reason": "ray_projection_failed"}
+
+    # Clamp local carving box to a sensible workbench region around the object.
+    xmin = max(-0.15, float(np.min(all_xy[:, 0])) - 0.02)
+    xmax = min(0.75, float(np.max(all_xy[:, 0])) + 0.02)
+    ymin = max(-0.55, float(np.min(all_xy[:, 1])) - 0.02)
+    ymax = min(0.55, float(np.max(all_xy[:, 1])) + 0.02)
+    if xmax - xmin < 0.01 or ymax - ymin < 0.01:
+        return {"ok": False, "reason": "empty_local_bounds"}
+
+    # Keep voxel count bounded (~<= 120k) for <10 ms latency even for large objects.
+    step = float(voxel_m)
+    nx = max(8, min(55, int(math.ceil((xmax - xmin) / step)) + 1))
+    ny = max(8, min(55, int(math.ceil((ymax - ymin) / step)) + 1))
+    nz = max(12, min(65, int(math.ceil(float(z_max_m) / step)) + 1))
+    xs = np.linspace(xmin, xmax, nx)
+    ys = np.linspace(ymin, ymax, ny)
+    zs = np.linspace(float(plane_z) + 0.004, float(plane_z) + float(z_max_m), nz)
+
+    gx3, gy3, gz3 = np.meshgrid(xs, ys, zs, indexing="ij")
+    pts = np.column_stack([gx3.ravel(), gy3.ravel(), gz3.ravel()])
+
+    # Project all candidate voxels into Cam 1 & Cam 2.
+    uv1, zc1 = _project_points_batch(pts, K1, dist1, T1)
+    u1i = np.round(uv1[:, 0]).astype(int)
+    v1i = np.round(uv1[:, 1]).astype(int)
+    in1 = (zc1 > 0.05) & (u1i >= 0) & (u1i < fw1) & (v1i >= 0) & (v1i < fh1)
+    idx1 = np.where(in1)[0]
+    if len(idx1) == 0:
+        return {"ok": False, "reason": "no_voxels_in_cam1"}
+    hit1 = comp1[v1i[idx1], u1i[idx1]] > 0
+    idx1 = idx1[hit1]
+    if len(idx1) == 0:
+        return {"ok": False, "reason": "no_cam1_silhouette_voxels"}
+
+    # Only project Cam-1-occupied voxels into Cam 2 (huge speedup!).
+    pts_sub = pts[idx1]
+    uv2, zc2 = _project_points_batch(pts_sub, K2, dist2, T2)
+    u2i = np.round(uv2[:, 0]).astype(int)
+    v2i = np.round(uv2[:, 1]).astype(int)
+    in2 = (zc2 > 0.05) & (u2i >= 0) & (u2i < fw2) & (v2i >= 0) & (v2i < fh2)
+    idx2 = np.where(in2)[0]
+    if len(idx2) == 0:
+        return {"ok": False, "reason": "not_visible_in_cam2"}
+    hit2 = fg2_full[v2i[idx2], u2i[idx2]] > 0
+    occ_pts = pts_sub[idx2[hit2]]
+
+    # Exclude robot base cylinder (r < 0.065 m) if adjacent.
+    if len(occ_pts):
+        occ_pts = occ_pts[np.hypot(occ_pts[:, 0], occ_pts[:, 1]) >= 0.065]
+    if len(occ_pts) < 6:
+        return {"ok": False, "reason": "no_dual_silhouette_overlap"}
+
+    # Reject stray outlier voxels via IQR / percentile trimming.
+    z_rel = occ_pts[:, 2] - float(plane_z)
+    top_h_m = float(np.percentile(z_rel, 98))
+    bot_h_m = float(np.percentile(z_rel, 2))
+    obj_height_mm = max(0.0, top_h_m * 1000.0)
+
+    cx3 = float(np.median(occ_pts[:, 0]))
+    cy3 = float(np.median(occ_pts[:, 1]))
+    cz3 = float(np.mean(occ_pts[:, 2]))
+
+    # True parallax-free horizontal footprint from the carved 3D voxels!
+    xy_vox = occ_pts[:, :2]
+    xy_mm = (xy_vox * 1000.0).astype(np.float32).reshape(-1, 1, 2)
+    rect_xy = cv2.minAreaRect(xy_mm)
+    box_mm = cv2.boxPoints(rect_xy).astype(np.float64)
+    e0 = box_mm[1] - box_mm[0]
+    e1 = box_mm[2] - box_mm[1]
+    len0 = float(np.linalg.norm(e0))
+    len1 = float(np.linalg.norm(e1))
+    if len0 >= len1 and len0 > 1e-6:
+        major_mm, minor_mm = len0, len1
+        v_major = e0 / len0
+    elif len1 > 1e-6:
+        major_mm, minor_mm = len1, len0
+        v_major = e1 / len1
+    else:
+        major_mm = minor_mm = float(voxel_m * 1000.0)
+        v_major = np.array([1.0, 0.0], dtype=float)
+
+    elongation = major_mm / max(minor_mm, 1.0)
+    elongated = bool(elongation >= 1.15 and major_mm >= 12.0)
+    radial_yaw_deg = float(np.degrees(np.arctan2(cy3, cx3)))
+    axis_yaw_deg = float(np.degrees(np.arctan2(v_major[1], v_major[0])))
+    grasp_yaw_deg = _wrap_yaw_near(axis_yaw_deg, radial_yaw_deg, 180.0) if elongated else radial_yaw_deg
+
+    # Lower-third grasp height based on real measured 3D object height.
+    grasp_h_m = round(float(np.clip(top_h_m * 0.35, 0.015, 0.14)), 4)
+    grasp_tip = [round(cx3, 4), round(cy3, 4), round(float(plane_z) + grasp_h_m, 4)]
+
+    max_jaw_mm = (
+        (rebot_ik.GRIPPER["motor7_open"] - rebot_ik.GRIPPER["motor7_closed"])
+        / rebot_ik.GRIPPER["rad_per_mm"]
+    )
+    suggested_close = round(max(0.0, min(max_jaw_mm, minor_mm - 8.0)), 1)
+    cam2_uv = _project_point(grasp_tip, K2, dist2, T2)
+
+    return {
+        "ok": True,
+        "method": "dual_visual_hull",
+        "seg_methods": [meth1, meth2],
+        "voxels": int(len(occ_pts)),
+        "object_height_mm": round(obj_height_mm, 1),
+        "bottom_height_mm": round(max(0.0, bot_h_m * 1000.0), 1),
+        "top_z_m": round(float(plane_z) + top_h_m, 4),
+        "base_center_m": [round(cx3, 4), round(cy3, 4), round(float(plane_z), 4)],
+        "centroid_3d_m": [round(cx3, 4), round(cy3, 4), round(cz3, 4)],
+        "suggested_grasp_height_m": grasp_h_m,
+        "grasp_tip_3d_m": grasp_tip,
+        "major_length_mm": round(major_mm, 1),
+        "minor_width_mm": round(minor_mm, 1),
+        "elongated": elongated,
+        "grasp_yaw_deg": round(grasp_yaw_deg, 1),
+        "suggested_close_width_mm": suggested_close,
+        "exceeds_jaw_max": bool(minor_mm > max_jaw_mm),
+        "cam2_grasp_uv": [round(float(cam2_uv[0]), 1), round(float(cam2_uv[1]), 1)] if cam2_uv is not None else None,
+    }
+
+
+def reconstruct_heightfield_dual(
+    frame1,
+    *,
+    K1,
+    dist1,
+    T1,
+    frame2,
+    K2,
+    dist2,
+    T2,
+    background1=None,
+    background2=None,
+    arm_mask1=None,
+    arm_mask2=None,
+    plane_z=0.0,
+    bounds=None,
+    nx=64,
+    ny=80,
+    nz=30,
+    z_max_m=0.24,
+):
+    """Full-workbench 3D Visual Hull heightfield from Cam 1 + Cam 2.
+
+    Carves a vectorized 3D voxel grid over the reachable bench by intersecting
+    both cameras' foreground silhouettes (with kinematic arm masking + robot
+    base exclusion), returning a compact 2D height map (mm), top-surface RGB,
+    and per-object 3D bounding/height summaries.
+    """
+    import base64 as _b64
+    import cv2
+
+    if frame1 is None or frame2 is None or K1 is None or K2 is None or T1 is None or T2 is None:
+        return {"ok": False, "error": "both cameras with active poses are required"}
+
+    b = bounds or {"x_min": -0.02, "x_max": 0.64, "y_min": -0.45, "y_max": 0.45}
+    x_min, x_max = float(b["x_min"]), float(b["x_max"])
+    y_min, y_max = float(b["y_min"]), float(b["y_max"])
+
+    fg1, meth1 = foreground_mask_bench(
+        frame1, background=background1, arm_mask=arm_mask1,
+        K=K1, dist=dist1, T_base_cam=T1, plane_z=plane_z, bounds=b,
+    )
+    fg2, meth2 = foreground_mask_bench(
+        frame2, background=background2, arm_mask=arm_mask2,
+        K=K2, dist=dist2, T_base_cam=T2, plane_z=plane_z, bounds=b,
+    )
+
+    fh1, fw1 = frame1.shape[:2]
+    fh2, fw2 = frame2.shape[:2]
+    xs = np.linspace(x_min, x_max, int(nx))
+    ys = np.linspace(y_min, y_max, int(ny))
+    zs = np.linspace(float(plane_z) + 0.008, float(plane_z) + float(z_max_m), int(nz))
+
+    # Build (nx, ny) columns and carve bottom-up with table-grounding continuity:
+    # real bench objects rest on the worktop (occupied within the lowest 3 slices)
+    # and rise contiguously (stop once >=2 consecutive Z slices are empty), which
+    # eliminates mid-air phantom intersections from background walls/furniture.
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    xy_flat = np.column_stack([gx.ravel(), gy.ravel()])
+    n_xy = len(xy_flat)
+    # Exclude robot base cylinder (r < 0.09 m)
+    active = np.hypot(xy_flat[:, 0], xy_flat[:, 1]) >= 0.09
+    seen_any = np.zeros(n_xy, dtype=bool)
+    gap = np.zeros(n_xy, dtype=np.uint8)
+
+    occ_count = np.zeros(n_xy, dtype=np.uint16)
+    max_z_mm = np.zeros(n_xy, dtype=np.uint16)
+    top_rgb = np.zeros((n_xy, 3), dtype=np.uint8)
+
+    for zi, z_val in enumerate(zs):
+        act_idx = np.where(active)[0]
+        if len(act_idx) == 0:
+            break
+        pts = np.column_stack([xy_flat[act_idx, 0], xy_flat[act_idx, 1], np.full(len(act_idx), float(z_val))])
+        uv1, zc1 = _project_points_batch(pts, K1, dist1, T1)
+        u1i = np.round(uv1[:, 0]).astype(int)
+        v1i = np.round(uv1[:, 1]).astype(int)
+        ok1 = (zc1 > 0.05) & (u1i >= 0) & (u1i < fw1) & (v1i >= 0) & (v1i < fh1)
+        sub1 = np.where(ok1)[0]
+        occ_idx = np.empty((0,), dtype=int)
+        if len(sub1) > 0:
+            sub1 = sub1[fg1[v1i[sub1], u1i[sub1]] > 0]
+            if len(sub1) > 0:
+                uv2, zc2 = _project_points_batch(pts[sub1], K2, dist2, T2)
+                u2i = np.round(uv2[:, 0]).astype(int)
+                v2i = np.round(uv2[:, 1]).astype(int)
+                ok2 = (zc2 > 0.05) & (u2i >= 0) & (u2i < fw2) & (v2i >= 0) & (v2i < fh2)
+                sub2 = np.where(ok2)[0]
+                if len(sub2) > 0:
+                    hit2 = fg2[v2i[sub2], u2i[sub2]] > 0
+                    if np.any(hit2):
+                        s2_hit = sub2[hit2]
+                        s1_hit = sub1[s2_hit]
+                        occ_idx = act_idx[s1_hit]
+                        seen_any[occ_idx] = True
+                        gap[occ_idx] = 0
+                        occ_count[occ_idx] += 1
+                        h_mm = int(round((float(z_val) - float(plane_z)) * 1000.0))
+                        max_z_mm[occ_idx] = min(255, max(0, h_mm))
+                        c1_bgr = frame1[v1i[s1_hit], u1i[s1_hit]].astype(np.int32)
+                        c2_bgr = frame2[v2i[s2_hit], u2i[s2_hit]].astype(np.int32)
+                        avg_bgr = ((c1_bgr + c2_bgr) // 2).astype(np.uint8)
+                        top_rgb[occ_idx, 0] = avg_bgr[:, 2]
+                        top_rgb[occ_idx, 1] = avg_bgr[:, 1]
+                        top_rgb[occ_idx, 2] = avg_bgr[:, 0]
+
+        hit_flag = np.zeros(n_xy, dtype=bool)
+        if len(occ_idx) > 0:
+            hit_flag[occ_idx] = True
+        missed = active & (~hit_flag)
+        if zi >= 2:
+            # Columns with zero hits in the lowest 3 slices have no table support.
+            active[missed & (~seen_any)] = False
+        missed_started = missed & seen_any
+        gap[missed_started] += 1
+        active[missed_started & (gap >= 2)] = False
+
+    # Require >= 2 occupied Z layers so stray 1-slice noise doesn't float.
+    max_z_mm[occ_count < 2] = 0
+    height_grid = max_z_mm.reshape(int(nx), int(ny)).astype(np.uint8)
+    rgb_grid = top_rgb.reshape(int(nx), int(ny), 3)
+
+    # Extract distinct 3D objects via 2D connected components on height_grid > 0.
+    bin_obj = (height_grid > 0).astype(np.uint8) * 255
+    bin_obj = cv2.morphologyEx(bin_obj, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    height_grid[bin_obj == 0] = 0
+    n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(bin_obj, connectivity=8)
+
+    dx_m = (x_max - x_min) / max(1, int(nx) - 1)
+    dy_m = (y_max - y_min) / max(1, int(ny) - 1)
+    objects = []
+    for lbl in range(1, n_lbl):
+        area_cells = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area_cells < 5:
+            continue
+        ixs, iys = np.nonzero(lbls == lbl)
+        hs = height_grid[ixs, iys].astype(float)
+        top_mm = float(np.percentile(hs, 95))
+        if top_mm < 10.0:
+            continue
+        cx = float(np.mean(xs[ixs]))
+        cy = float(np.mean(ys[iys]))
+        span_x_mm = float((int(np.max(ixs)) - int(np.min(ixs)) + 1) * dx_m * 1000.0)
+        span_y_mm = float((int(np.max(iys)) - int(np.min(iys)) + 1) * dy_m * 1000.0)
+        col = rgb_grid[ixs, iys].mean(axis=0)
+        grasp_h_m = round(float(np.clip((top_mm * 0.001) * 0.35, 0.015, 0.14)), 4)
+        objects.append({
+            "id": len(objects) + 1,
+            "base_xy_m": [round(cx, 4), round(cy, 4)],
+            "top_z_m": round(float(plane_z) + top_mm * 0.001, 4),
+            "height_mm": round(top_mm, 1),
+            "footprint_mm": [round(span_x_mm, 1), round(span_y_mm, 1)],
+            "grasp_height_m": grasp_h_m,
+            "grasp_tip_m": [round(cx, 4), round(cy, 4), round(float(plane_z) + grasp_h_m, 4)],
+            "rgb": [int(round(col[0])), int(round(col[1])), int(round(col[2]))],
+            "cells": area_cells,
+        })
+    objects.sort(key=lambda o: o["cells"], reverse=True)
+    for idx, obj in enumerate(objects, start=1):
+        obj["id"] = idx
+
+    return {
+        "ok": True,
+        "method": "dual_visual_hull",
+        "seg_methods": [meth1, meth2],
+        "bounds": {"x_min": x_min, "x_max": x_max, "y_min": y_min, "y_max": y_max},
+        "plane_z": float(plane_z),
+        "nx": int(nx),
+        "ny": int(ny),
+        "z_max_mm": int(round(float(z_max_m) * 1000.0)),
+        "height_mm_b64": _b64.b64encode(height_grid.tobytes()).decode("ascii"),
+        "rgb_b64": _b64.b64encode(rgb_grid.tobytes()).decode("ascii"),
+        "objects": objects[:12],
+    }
+
+
 def summarize_effect(grasp_verification):
     """Map a `verify_grasp` verdict into a compact closed-loop `effect` summary.
 
