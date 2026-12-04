@@ -160,10 +160,69 @@
     return parts.join(",");
   }
 
+  function resolveAppliedTurn(turn, calSize, videoW, videoH) {
+    if (Number.isFinite(Number(turn))) {
+      return ((Math.round(Number(turn)) % 4) + 4) % 4;
+    }
+    if (calSize && videoW && videoH && typeof G.shapeTurn === "function") {
+      const s = G.shapeTurn(calSize, [videoW, videoH]);
+      if (s >= 0) return s;
+    }
+    return 0;
+  }
+
+  function cameraFrustumCorners(calibration, T, depth, turn, videoW, videoH) {
+    const d = Number(depth) || 0.09;
+    const origin = [Number(T[0][3]), Number(T[1][3]), Number(T[2][3])];
+    let x0 = -0.065, x1 = 0.065, y0 = -0.042, y1 = 0.042;
+    let calSize = null;
+    if (calibration && Array.isArray(calibration.K) && Array.isArray(calibration.image_size)) {
+      const K = calibration.K;
+      const fx = Number(K[0] && K[0][0]);
+      const fy = Number(K[1] && K[1][1]);
+      const cx = Number(K[0] && K[0][2]);
+      const cy = Number(K[1] && K[1][2]);
+      const W = Number(calibration.image_size[0]);
+      const H = Number(calibration.image_size[1]);
+      calSize = [W, H];
+      if (fx > 1 && fy > 1 && W > 0 && H > 0) {
+        // Exact optical frustum in the calibrated camera frame: preserves real
+        // portrait vs landscape sensor orientation (e.g. 1080x1920 calibrated
+        // phone mounted horizontally has its long 1920 axis along y_cam).
+        const scale = Math.min(1.0, 0.11 / Math.max(
+          Math.abs((W - cx) / fx * d),
+          Math.abs((0 - cx) / fx * d),
+          Math.abs((H - cy) / fy * d),
+          Math.abs((0 - cy) / fy * d),
+          1e-6
+        ));
+        x0 = ((0 - cx) / fx) * d * scale;
+        x1 = ((W - cx) / fx) * d * scale;
+        y0 = ((0 - cy) / fy) * d * scale;
+        y1 = ((H - cy) / fy) * d * scale;
+      }
+    }
+    // Clockwise in calibrated sensor pixels: TL(0), TR(1), BR(2), BL(3).
+    const localCorners = [
+      [x0, y0, d], [x1, y0, d], [x1, y1, d], [x0, y1, d],
+    ];
+    const worldCorners = localCorners.map((p) => [
+      T[0][0] * p[0] + T[0][1] * p[1] + T[0][2] * p[2] + origin[0],
+      T[1][0] * p[0] + T[1][1] * p[1] + T[1][2] * p[2] + origin[1],
+      T[2][0] * p[0] + T[2][1] * p[1] + T[2][2] * p[2] + origin[2],
+    ]);
+    const applied = resolveAppliedTurn(turn, calSize, videoW, videoH);
+    // Top edge of the displayed video frame maps to corner `applied` -> `(applied + 1) % 4`.
+    return {
+      origin: origin,
+      corners: worldCorners,
+      topEdge: [applied % 4, (applied + 1) % 4],
+    };
+  }
+
   function projectBaseToVideoPixel(calibration, T, videoW, videoH, turn, pt) {
-    const applied = Number.isFinite(Number(turn))
-      ? ((Math.round(Number(turn)) % 4) + 4) % 4 : 0;
     const calSize = calibration.image_size;
+    const applied = resolveAppliedTurn(turn, calSize, videoW, videoH);
     const camera = (applied % 2)
       ? G.makeCamera(calibration, calSize[0], calSize[1])
       : G.makeCamera(calibration, videoW, videoH);
@@ -188,9 +247,8 @@
     const weights = new Float32Array(count);
     indices.fill(-1);
 
-    const applied = Number.isFinite(Number(turn))
-      ? ((Math.round(Number(turn)) % 4) + 4) % 4 : 0;
     const calSize = calibration.image_size;
+    const applied = resolveAppliedTurn(turn, calSize, videoW, videoH);
     const camera = (applied % 2)
       ? G.makeCamera(calibration, calSize[0], calSize[1])
       : G.makeCamera(calibration, videoW, videoH);
@@ -710,22 +768,16 @@
         if (!cam || !Array.isArray(cam.T)) continue;
         const T = cam.T;
         const color = colors[cam.key] || "#38bdf8";
-        const origin = [Number(T[0][3]), Number(T[1][3]), Number(T[2][3])];
-        // Frustum pyramid at depth d = 0.09 m in camera frame (+x right, +y down, +z forward).
-        const d = 0.09;
-        const hw = 0.065;
-        const hh = 0.042;
-        const localCorners = [
-          [-hw, -hh, d], [hw, -hh, d], [hw, hh, d], [-hw, hh, d],
-        ];
-        const worldCorners = localCorners.map((p) => [
-          T[0][0] * p[0] + T[0][1] * p[1] + T[0][2] * p[2] + origin[0],
-          T[1][0] * p[0] + T[1][1] * p[1] + T[1][2] * p[2] + origin[1],
-          T[2][0] * p[0] + T[2][1] * p[1] + T[2][2] * p[2] + origin[2],
-        ]);
+        const vw = cam.video ? cam.video.videoWidth : 0;
+        const vh = cam.video ? cam.video.videoHeight : 0;
+        const frustum = cameraFrustumCorners(cam.calibration, T, 0.09, cam.turn, vw, vh);
+        const origin = frustum.origin;
+        const worldCorners = frustum.corners;
         for (let i = 0; i < 4; i += 1) {
           drawLine3D(proj, origin, worldCorners[i], color, 1.4);
-          drawLine3D(proj, worldCorners[i], worldCorners[(i + 1) % 4], color, 1.4);
+          const isTop = (i === frustum.topEdge[0] && ((i + 1) % 4) === frustum.topEdge[1]);
+          drawLine3D(proj, worldCorners[i], worldCorners[(i + 1) % 4],
+            isTop ? "#f8fafc" : color, isTop ? 2.4 : 1.4);
         }
         if (proj.mode === "3d") {
           drawLine3D(proj, origin, [origin[0], origin[1], planeZ],
@@ -1073,6 +1125,7 @@
     projectTopDown: projectTopDown,
     unprojectTopDown: unprojectTopDown,
     buildTableLut: buildTableLut,
+    cameraFrustumCorners: cameraFrustumCorners,
     projectBaseToVideoPixel: projectBaseToVideoPixel,
   };
   if (typeof window !== "undefined") window.FusedView = exported;
