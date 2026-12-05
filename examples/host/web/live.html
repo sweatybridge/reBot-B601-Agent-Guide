@@ -36,6 +36,10 @@
   #stages.with-fused { grid-template-rows: 1fr 1fr; }
   #stages.fused-only { grid-template-columns: 1fr; grid-template-rows: 1fr; }
   #stages.fused-only #stage, #stages.fused-only #stage2 { display: none; }
+  #stages.cam2-only { grid-template-columns: 1fr; }
+  #stages.cam2-only #stage { display: none; }
+  #stages.cam1-only { grid-template-columns: 1fr; }
+  #stages.cam1-only #stage2 { display: none; }
   #stages:not(.dual) #stage2 { display: none; }
   #stages:not(.with-fused):not(.fused-only) #fusedStage { display: none; }
   #fusedStage { grid-column: 1 / -1; position: relative; min-width: 0; min-height: 0;
@@ -246,6 +250,7 @@
                   title="Click to toggle Cam 1 between fixed rig and live handheld base-tag tracking">
             <span class="cam-dot" id="cam1Dot"></span><span id="cam1Label">Cam 1 · fixed</span>
           </button>
+          <button class="cam-badge-act" id="connect2Inline" type="button" hidden title="Also connect Cam 2 (/whep2)">+ Cam 2</button>
         </div>
         <div id="hint" class="stage-hint"><span><b>Cam 1</b> — Start streaming on phone 1 (Cam 1), then press <b>Connect</b>. Click the corner badge to switch fixed/handheld.</span></div>
       </main>
@@ -260,6 +265,7 @@
           </button>
           <button class="cam-badge-act" id="fitCam2" type="button" title="Fit Cam 2 fixed rig from the base tag visible in Cam 2">Fit rig</button>
           <button class="cam-badge-act" id="connect2" type="button" title="Connect or reconnect Cam 2 (/whep2)">↻</button>
+          <button class="cam-badge-act" id="connect1Inline" type="button" hidden title="Also connect Cam 1 (/whep)">+ Cam 1</button>
         </div>
         <div id="hint2" class="stage-hint"><span><b>Cam 2</b> — Start streaming on phone 2 (Cam 2), then tap <b>Fit rig</b> on the corner badge for fixed mode or keep a tag in view for handheld.</span></div>
       </section>
@@ -335,6 +341,8 @@ const stateText = $("#state");
 const tapStatus = $("#tapStatus");
 const connectButton = $("#connect");
 const connect2Button = $("#connect2");
+const connect1InlineButton = $("#connect1Inline");
+const connect2InlineButton = $("#connect2Inline");
 const fitCam2Button = $("#fitCam2");
 const moveButton = $("#move");
 const undoButton = $("#undo");
@@ -767,8 +775,16 @@ const markersOverlay = window.MarkerSequence.create({
   locate: (tap, height) => locateInCamera("cam1", tap, height),
 });
 
+function defaultCameraKey() {
+  const has1 = Boolean(video && video.videoWidth && video.videoHeight);
+  const has2 = Boolean(video2 && video2.videoWidth && video2.videoHeight);
+  if (!has1 && has2) return "cam2";
+  return "cam1";
+}
+
 function normalizeCameraName(name) {
   const s = String(name || "").trim().toLowerCase();
+  if (!s) return defaultCameraKey();
   return (s === "cam2" || s === "2" || s === "phone2" || s === "secondary") ? "cam2" : "cam1";
 }
 
@@ -1583,18 +1599,27 @@ function renderAgent() {
 }
 
 function systemPrompt() {
-  const width = video.videoWidth;
-  const height = video.videoHeight;
-  const size = width && height ? width + "x" + height + " pixels"
-    : "the size rig() reports";
+  const hasCam1 = Boolean(video && video.videoWidth && video.videoHeight);
   const hasCam2 = Boolean(video2 && video2.videoWidth && video2.videoHeight);
-  const cam2Note = hasCam2
-    ? (" A second camera (Cam 2, " + video2.videoWidth + "x" + video2.videoHeight
-      + " px, " + state.cam2Mode + ") is also attached as a second image labeled 'Cam 2' in the top-left corner.")
-    : "";
+  const hasDual = hasCam1 && hasCam2;
+  const activeKey = defaultCameraKey();
+  let viewIntro;
+  if (hasDual) {
+    viewIntro = "You are shown stills from BOTH Cam 1 (" + video.videoWidth + "x" + video.videoHeight
+      + " pixels, " + state.cam1Mode + ") and Cam 2 (" + video2.videoWidth + "x" + video2.videoHeight
+      + " pixels, " + state.cam2Mode + ", labeled 'Cam 2' in the top-left corner) looking at the workbench.";
+  } else if (activeKey === "cam2") {
+    viewIntro = "You are shown a still from Cam 2 (" + video2.videoWidth + "x" + video2.videoHeight
+      + " pixels, " + state.cam2Mode + ", labeled 'Cam 2' in the top-left corner) looking at the workbench. "
+      + "Cam 1 is offline, so all single-camera tools default to camera='cam2'.";
+  } else {
+    const size = hasCam1 ? video.videoWidth + "x" + video.videoHeight + " pixels"
+      : "the size rig() reports";
+    viewIntro = "You are shown a still from Cam 1 (" + size + ", " + state.cam1Mode + ") looking at the workbench.";
+  }
   const lines = [
     "You operate a B601 arm through a workstation page; the engineer watches the same view.",
-    "You are shown a still from Cam 1 (" + size + ", " + state.cam1Mode + ") looking at the workbench." + cam2Note,
+    viewIntro,
     "Image coordinates are pixels: u grows right, v grows down, origin at the top-left.",
     "A labeled pixel grid is overlaid on each image (u along the top, v along the left) — read coordinates directly from it.",
     "Arm coordinates are metres in the robot base frame: x and y on the worktop, z up.",
@@ -1613,7 +1638,7 @@ function systemPrompt() {
     "- capture_view(): get fresh camera frame(s) (Cam 1 and Cam 2 when connected, with pixel grids and queued marker pins), delivered in the next user message.",
     "",
     "Grasping, geometry & closed-loop rules:",
-    ...(hasCam2 ? [
+    ...(hasDual ? [
       "- DUAL-CAMERA TARGETING (preferred whenever an object is visible in BOTH Cam 1 and Cam 2):",
       "  * Place grasp markers on the CENTER of the object as seen from BOTH cameras — pass Cam 1's object center (u, v) AND Cam 2's object center (u2, v2) to triangulate_pixel(u1, v1, u2, v2) and add_marker(u, v, u2=..., v2=...) (omit height_m so triangulation resolves the true 3D height with zero parallax; do NOT shift down to the bottom edge when triangulating across both views).",
       "  * Call measure_object(u, v) when practical to get dual-camera 3D object_height_mm, cam1_center_uv / cam2_center_uv (or cam1_grasp_uv / cam2_grasp_uv for tall objects), grasp_yaw_deg when elongated is true, and suggested_close_width_mm if the object fits the jaws.",
@@ -1632,7 +1657,7 @@ function systemPrompt() {
     "  * If effect.status is \"unknown\" (e.g. occluded), report that the arm finished its motion without claiming visual confirmation.",
     "- For multi-object tasks (stacking, sorting in a row), execute one object at a time and call capture_view() / measure_object() after each placement so the next object aligns to where the previous one actually landed.",
     "",
-    hasCam2
+    hasDual
       ? "Work in this order: call rig() if needed, check object centers across both views with triangulate_pixel (and measure_object for width/yaw/height), add the markers with (u, v, u2, v2), optionally call capture_view() to confirm pins sit centered on the object in BOTH views, plan with move_arm(false) and read the summary, then move with move_arm(true)."
       : "Work in this order: call rig() if needed, check target pixels with pixel_to_arm (adjusting height autonomously if inside_band is false), add the markers, optionally call capture_view() to visually verify pins sit on the lower part of the object, plan with move_arm(false) and read the summary, then move with move_arm(true).",
     "If move_arm returns adjusted: true, do NOT call clear_markers() — the page already applied the planner's advice without moving the arm:",
@@ -2112,10 +2137,12 @@ async function toolRig() {
   const info2 = reachOverlay2.getPoseInfo();
   const c1 = (config.cameras && config.cameras.cam1) || config;
   const c2 = (config.cameras && config.cameras.cam2) || {};
+  const activeCam = defaultCameraKey();
   return {
     ok: true,
-    mode: state.cam1Mode,
-    image_size: config.calibration.image_size,
+    active_camera: activeCam,
+    mode: activeCam === "cam2" ? state.cam2Mode : state.cam1Mode,
+    image_size: (activeCam === "cam2" && c2.calibration ? c2.calibration.image_size : config.calibration.image_size),
     K: config.calibration.K,
     dist: config.calibration.dist,
     plane_z: round3(config.plane_z),
@@ -3101,10 +3128,26 @@ function checkStream() {
 video.addEventListener("resize", checkStream);
 window.addEventListener("orientationchange", checkStream);
 
-async function connectCam1() {
+function renderStreamHeader() {
+  const has1 = Boolean(video && video.videoWidth && video.videoHeight);
+  const has2 = Boolean(video2 && video2.videoWidth && video2.videoHeight);
+  if (has1 && has2) {
+    setState("Cam 1 + Cam 2", "ok");
+  } else if (has1) {
+    setState("Cam 1 · " + video.videoWidth + "x" + video.videoHeight, "ok");
+  } else if (has2) {
+    setState("Cam 2 · " + video2.videoWidth + "x" + video2.videoHeight, "ok");
+  } else if (pc || pc2) {
+    const st = (pc && pc.connectionState) || (pc2 && pc2.connectionState) || "connecting";
+    setState(st, st === "connected" ? "ok" : "wait");
+  }
+  applyFusedMode();
+}
+
+async function connectCam1(silent) {
   if (pc) return;
   connectButton.disabled = true;
-  setState("connecting", "wait");
+  if (!pc2) setState("connecting", "wait");
   const connection = new RTCPeerConnection({ iceServers: [] });
   pc = connection;
   connection.addTransceiver("video", { direction: "recvonly" });
@@ -3113,7 +3156,7 @@ async function connectCam1() {
     hint.hidden = true;
   };
   connection.onconnectionstatechange = () => {
-    setState(connection.connectionState, connection.connectionState === "connected" ? "ok" : "wait");
+    renderStreamHeader();
     renderCamBadges();
     if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
       hint.hidden = false;
@@ -3121,9 +3164,9 @@ async function connectCam1() {
     }
   };
   video.addEventListener("loadedmetadata", () => {
-    setState(video.videoWidth + "x" + video.videoHeight, "ok");
     pinStream();          // this connection's geometry, for the rest of its life
     streamWarned = "";
+    renderStreamHeader();
     renderCamBadges();
     reachOverlay.ensureLoaded().catch(() => {});
   }, { once: true });
@@ -3141,12 +3184,13 @@ async function connectCam1() {
     await connection.setRemoteDescription({ type: "answer", sdp: await response.text() });
     renderConnectButton();
   } catch (error) {
-    setState("failed", "");
     hint.hidden = false;
     hint.textContent = String(error.message || error);
     await disconnectCam1();
+    if (!pc2 && !silent) setState("failed", "");
   } finally {
     renderHost();
+    renderStreamHeader();
     renderCamBadges();
   }
 }
@@ -3163,6 +3207,7 @@ async function connectCam2(silent) {
     hint2.hidden = true;
   };
   connection.onconnectionstatechange = () => {
+    renderStreamHeader();
     renderCamBadges();
     renderConnectButton();
     if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
@@ -3171,6 +3216,7 @@ async function connectCam2(silent) {
     }
   };
   video2.addEventListener("loadedmetadata", () => {
+    renderStreamHeader();
     renderCamBadges();
     renderMarkersOnCam2();
     reachOverlay2.ensureLoaded().catch(() => {});
@@ -3198,16 +3244,21 @@ async function connectCam2(silent) {
     connect2Button.disabled = false;
     connect2Button.textContent = "↻";
     renderHost();
+    renderStreamHeader();
     renderCamBadges();
   }
 }
 
 async function connect() {
-  // Connect Cam 1 and (in dual view) Cam 2 in parallel; Cam 2 being offline
-  // never blocks Cam 1.
-  const tasks = [connectCam1()];
-  if (state.dualView) tasks.push(connectCam2(true));
-  await Promise.allSettled(tasks);
+  // Connect Cam 1 and Cam 2 in parallel; either camera can run standalone if
+  // the other is offline.
+  await Promise.allSettled([connectCam1(true), connectCam2(true)]);
+  if (!pc && !pc2) {
+    setState("no camera publishing", "");
+    status("neither Cam 1 nor Cam 2 is streaming yet — tap Start streaming on a phone", "warn");
+  } else {
+    renderStreamHeader();
+  }
 }
 
 async function disconnectCam1() {
@@ -3260,6 +3311,7 @@ async function disconnect() {
   await Promise.allSettled([disconnectCam1(), disconnectCam2()]);
   setState("idle", "");
   renderHost();
+  applyFusedMode();
   renderCamBadges();
 }
 
@@ -3341,6 +3393,12 @@ connectButton.addEventListener("click", () => {
   else connect();
 });
 connect2Button.addEventListener("click", () => connectCam2(false));
+if (connect1InlineButton) {
+  connect1InlineButton.addEventListener("click", () => connectCam1(false));
+}
+if (connect2InlineButton) {
+  connect2InlineButton.addEventListener("click", () => connectCam2(false));
+}
 fitCam2Button.addEventListener("click", fitCam2Rig);
 moveButton.addEventListener("click", () => { runSequence(true); });
 undoButton.addEventListener("click", () => { runSequence(true, { reverse: true }); });
@@ -3496,10 +3554,18 @@ function isFusedVisible() {
 function applyFusedMode() {
   const showFused = isFusedVisible();
   const fusedOnly = state.layout === "fused";
+  const has1 = Boolean(video && video.videoWidth && video.videoHeight);
+  const has2 = Boolean(video2 && video2.videoWidth && video2.videoHeight);
+  const cam2Solo = !fusedOnly && !has1 && has2;
+  const cam1Solo = !fusedOnly && has1 && !has2;
   state.dualView = !fusedOnly;
-  stagesBox.classList.toggle("dual", !fusedOnly);
+  stagesBox.classList.toggle("dual", !fusedOnly && !cam2Solo && !cam1Solo);
+  stagesBox.classList.toggle("cam2-only", cam2Solo);
+  stagesBox.classList.toggle("cam1-only", cam1Solo);
   stagesBox.classList.toggle("with-fused", state.layout === "all");
   stagesBox.classList.toggle("fused-only", fusedOnly);
+  if (connect1InlineButton) connect1InlineButton.hidden = !cam2Solo;
+  if (connect2InlineButton) connect2InlineButton.hidden = !cam1Solo;
   if (layoutSeg) {
     layoutSeg.querySelectorAll("button[data-layout]").forEach((b) => {
       b.classList.toggle("on", b.dataset.layout === state.layout);

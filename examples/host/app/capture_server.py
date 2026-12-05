@@ -2576,8 +2576,10 @@ def _verify_execute_effect(app, prep):
     """Best-effort post-park visual grasp/place check for file-mode /execute."""
     try:
         import cv2
-        rig = app.get("rig")
-        if rig is None or not app.get("camera"):
+        oracle_cam = _normalize_cam((prep or {}).get("camera"))
+        slot = _cam_slot(app, oracle_cam)
+        rig = slot["rig"]
+        if rig is None or not slot["camera"]:
             return None
         targets = prep.get("targets") or []
         pick, place = _first_grasp_release_targets(targets)
@@ -2587,10 +2589,10 @@ def _verify_execute_effect(app, prep):
         if not pre_path:
             return None
         pre_raw = cv2.imread(str(pre_path), cv2.IMREAD_COLOR)
-        post_raw = _oracle_grab_frame(app)
+        post_raw = _oracle_grab_frame(app, camera_key=oracle_cam)
         if pre_raw is None or post_raw is None:
             return None
-        calib_path = resolve_calibration(app)
+        calib_path = _resolve_cam_calibration(app, oracle_cam)
         K, dist, calib_size = calib_mod.load(calib_path)
         T = np.asarray(rig.T_base_cam, dtype=float)
         wps = prep.get("waypoints") or []
@@ -3040,21 +3042,25 @@ async def trace_blob(app, data):
         return None
 
 
-def _oracle_grab_frame(app):
-    """One raw still from the configured camera, or None.
+def _oracle_grab_frame(app, camera_key="cam1"):
+    """One raw still from the configured camera (`cam1` or `cam2`), or None.
 
     Deliberately not grab_one: mid-playback the oracle must not read the arm's
     pose (the edge is busy commanding it) and must not re-solve the rig from
     the tag -- a still during a hold is evidence, not a calibration.
     """
+    cam_key = _normalize_cam(camera_key)
+    slot = _cam_slot(app, cam_key)
+    if not slot["camera"]:
+        return None
     try:
-        eye = camera_mod.open_source(app["camera"])
+        eye = camera_mod.open_source(slot["camera"])
         try:
             return eye.read()
         finally:
             eye.close()
     except Exception as exc:  # noqa: BLE001 - a missed frame is a missed sample
-        logging.info("oracle grab failed: %s", exc)
+        logging.info("oracle grab (%s) failed: %s", cam_key, exc)
         return None
 
 
@@ -3062,13 +3068,16 @@ async def oracle_prepare(app, plan_id):
     """Pre-execution evidence: one still and the plan's hold windows.
 
     Returns None on any failure -- the execution proceeds unverified (§8.4).
-    The pre-still goes through grab_one, the existing capture path, so its
-    witness report and tag solve are recorded exactly as a manual capture's.
-    Hold stills are NOT grabbed here any more: the durable workflow extracts
-    them offline from the executed-trajectory recording.
+    Tries Cam 1 first and falls back to Cam 2 when Cam 1 is offline, so
+    single-camera Cam 2 operation still gets visual grasp verification.
     """
     try:
-        if not app["camera"]:
+        candidates = []
+        if app.get("camera"):
+            candidates.append(("cam1", app["camera"]))
+        if app.get("camera2") and app.get("rig2") is not None:
+            candidates.append(("cam2", app["camera2"]))
+        if not candidates:
             return None
         store = app.get("pg_store")
         if store is not None:
@@ -3088,7 +3097,18 @@ async def oracle_prepare(app, plan_id):
         # its provenance; the oracle matches holds to them to measure the IK
         # residual (§7.4). /move plans have no such list -- empty, not an error.
         targets = ((trajectory.get("capture") or {}).get("targets")) or []
-        pre = await asyncio.to_thread(grab_one, app, app["camera"], False)
+        pre = None
+        oracle_cam = "cam1"
+        for cam_key, cam_url in candidates:
+            try:
+                pre = await asyncio.to_thread(grab_one, app, cam_url, False, cam_key)
+                oracle_cam = cam_key
+                break
+            except Exception as exc:  # noqa: BLE001
+                logging.info("oracle pre-still (%s) unavailable: %s", cam_key, exc)
+                pre = None
+        if pre is None:
+            return None
         pre_bytes = await asyncio.to_thread(capture_frame_bytes, app, pre["id"])
         if pre_bytes is None:
             return None
@@ -3101,6 +3121,7 @@ async def oracle_prepare(app, plan_id):
             await asyncio.to_thread((directory / "pre.jpg").write_bytes, pre_bytes)
         prep = {
             "plan_id": plan_id,
+            "camera": oracle_cam,
             "windows": windows,
             "waypoints": trajectory.get("waypoints") or [],
             "targets": targets,
@@ -3168,7 +3189,9 @@ async def _oracle_pg_compute(app, prep, samples, doc, K, dist, rig, t_tip, turn)
         frame = await asyncio.to_thread(cv2.imread, shot["path"])
         if frame is None:
             continue
-        frame, calib_g, _turn = locator.upright_frame(resolve_calibration(app), frame, turn)
+        oracle_cam = _normalize_cam(prep.get("camera"))
+        calib_path = _resolve_cam_calibration(app, oracle_cam)
+        frame, calib_g, _turn = locator.upright_frame(calib_path, frame, turn)
         found = await asyncio.to_thread(
             _oracle_detect, frame, q_meas, K, dist,
             np.asarray(rig.T_base_cam, dtype=float), t_tip, calib_g.scale)
@@ -3236,15 +3259,20 @@ async def oracle_finish(app, prep, sid):
                                  "tick", "follow_error_max", "kp", "kd")}
         samples = (telemetry or {}).get("samples") or []
 
-        calibration = calib_mod.load(resolve_calibration(app))
-        rig = app["rig"]
+        oracle_cam = _normalize_cam(prep.get("camera"))
+        oracle_slot = _cam_slot(app, oracle_cam)
+        calib_path = _resolve_cam_calibration(app, oracle_cam)
+        calibration = calib_mod.load(calib_path)
+        rig = oracle_slot["rig"]
         K = np.asarray(calibration.K, dtype=float)
         dist = np.asarray(calibration.dist, dtype=float).reshape(-1)
         pre_image = cv2.imread(prep["pre_frame_path"])
         turn = stream_turn(app, calibration,
                            (pre_image.shape[1], pre_image.shape[0])
-                           if pre_image is not None else None)
-        measured = app.get("measured_turn")
+                           if pre_image is not None else None,
+                           camera_key=oracle_cam)
+        measured = oracle_slot["measured_turn"]
+        doc["camera"] = oracle_cam
         doc["stream_turn"] = ({"turns": int(measured["turns"]), "source": "measured",
                                "error_px": round(float(measured["error_px"]), 2)}
                               if measured else
@@ -3258,12 +3286,12 @@ async def oracle_finish(app, prep, sid):
             # Templates and the witness live in the calibration grid: turn the
             # pre-still back the same way the hold frames are turned.
             pre_image, _pre_calib, _pre_turn = locator.upright_frame(
-                resolve_calibration(app), pre_image, turn)
+                calib_path, pre_image, turn)
             doc["pre_image_size"] = [int(pre_image.shape[1]), int(pre_image.shape[0])]
             doc["pre_grid_scale"] = round(float(_pre_calib.scale), 4)
-            if app["witness"] is not None and doc["witness"] is None:
+            if oracle_slot["witness"] is not None and doc["witness"] is None:
                 try:
-                    doc["witness"] = witness.check(app["witness"], pre_image,
+                    doc["witness"] = witness.check(oracle_slot["witness"], pre_image,
                                                    max_drift_px=app["witness_max_px"])
                 except witness.WitnessError as exc:
                     doc["witness"] = {"error": str(exc)}
