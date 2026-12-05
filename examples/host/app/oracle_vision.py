@@ -1327,6 +1327,207 @@ def measure_object_height_dual(
     }
 
 
+def _carve_object_surface_voxels(
+    frame1,
+    fg1,
+    K1,
+    dist1,
+    T1,
+    frame2,
+    fg2,
+    K2,
+    dist2,
+    T2,
+    *,
+    bbox_xy,
+    top_z,
+    plane_z=0.0,
+    z_max_m=0.24,
+    voxel_m=0.0025,
+    max_axis_cells=72,
+):
+    """Carve a high-resolution (2-3 mm) true 3D visual hull inside one object's
+    coarse bounding box and return exposed surface voxels with view-weighted RGB.
+
+    Each surface voxel is packed as 7 uint8 bytes: [ix, iy, iz, face_mask, r, g, b],
+    where face_mask bits 0..5 correspond to exposed (+X, -X, +Y, -Y, +Z, -Z) faces.
+    """
+    import base64 as _b64
+    import math
+    import cv2
+
+    bx0, bx1, by0, by1 = bbox_xy
+    pad_xy = 0.016
+    x0 = max(-0.10, float(bx0) - pad_xy)
+    x1 = min(0.70, float(bx1) + pad_xy)
+    y0 = max(-0.50, float(by0) - pad_xy)
+    y1 = min(0.50, float(by1) + pad_xy)
+    z0 = float(plane_z) + 0.002
+    z1 = min(float(plane_z) + float(z_max_m), max(z0 + 0.012, float(top_z) + 0.022))
+
+    span_max = max(x1 - x0, y1 - y0, z1 - z0, 0.01)
+    step = max(float(voxel_m), span_max / float(max(16, int(max_axis_cells))))
+    fnx = max(4, min(int(max_axis_cells) + 2, int(math.ceil((x1 - x0) / step)) + 1))
+    fny = max(4, min(int(max_axis_cells) + 2, int(math.ceil((y1 - y0) / step)) + 1))
+    fnz = max(4, min(int(max_axis_cells) + 2, int(math.ceil((z1 - z0) / step)) + 1))
+
+    xs = x0 + np.arange(fnx, dtype=np.float64) * step
+    ys = y0 + np.arange(fny, dtype=np.float64) * step
+    zs = z0 + np.arange(fnz, dtype=np.float64) * step
+
+    gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+    pts = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    base_clear = np.hypot(pts[:, 0], pts[:, 1]) >= 0.088
+
+    fh1, fw1 = frame1.shape[:2]
+    fh2, fw2 = frame2.shape[:2]
+    uv1, zc1 = _project_points_batch(pts, K1, dist1, T1)
+    u1i = np.round(uv1[:, 0]).astype(int)
+    v1i = np.round(uv1[:, 1]).astype(int)
+    ok1 = base_clear & (zc1 > 0.05) & (u1i >= 0) & (u1i < fw1) & (v1i >= 0) & (v1i < fh1)
+    idx1 = np.where(ok1)[0]
+    if len(idx1) == 0:
+        return None
+    idx1 = idx1[fg1[v1i[idx1], u1i[idx1]] > 0]
+    if len(idx1) == 0:
+        return None
+
+    uv2, zc2 = _project_points_batch(pts[idx1], K2, dist2, T2)
+    u2i = np.round(uv2[:, 0]).astype(int)
+    v2i = np.round(uv2[:, 1]).astype(int)
+    ok2 = (zc2 > 0.05) & (u2i >= 0) & (u2i < fw2) & (v2i >= 0) & (v2i < fh2)
+    sub2 = np.where(ok2)[0]
+    if len(sub2) == 0:
+        return None
+    hit2 = fg2[v2i[sub2], u2i[sub2]] > 0
+    occ_flat = idx1[sub2[hit2]]
+    if len(occ_flat) < 12:
+        return None
+
+    occ = np.zeros(fnx * fny * fnz, dtype=bool)
+    occ[occ_flat] = True
+    occ = occ.reshape((fnx, fny, fnz))
+
+    # Keep columns supported near the table (with 3-voxel XY overhang margin so
+    # curved tops/ears/handles stay intact while detached sky noise is removed).
+    grounded_xy = np.any(occ[:, :, :min(4, fnz)], axis=2).astype(np.uint8)
+    if not np.any(grounded_xy):
+        return None
+    support_xy = cv2.dilate(grounded_xy, np.ones((7, 7), np.uint8), iterations=1) > 0
+    occ &= support_xy[:, :, None]
+
+    # Drop isolated 1-voxel noise spikes via 6-neighbor count.
+    occ_p = np.pad(occ, 1, mode="constant", constant_values=False)
+    n_xp = occ_p[2:, 1:-1, 1:-1]
+    n_xm = occ_p[:-2, 1:-1, 1:-1]
+    n_yp = occ_p[1:-1, 2:, 1:-1]
+    n_ym = occ_p[1:-1, :-2, 1:-1]
+    n_zp = occ_p[1:-1, 1:-1, 2:]
+    n_zm = occ_p[1:-1, 1:-1, :-2]
+    nbrs = (n_xp.astype(np.uint8) + n_xm.astype(np.uint8) + n_yp.astype(np.uint8)
+            + n_ym.astype(np.uint8) + n_zp.astype(np.uint8) + n_zm.astype(np.uint8))
+    occ &= (nbrs >= 2)
+    if int(np.count_nonzero(occ)) < 12:
+        return None
+
+    # Recompute exposed 6-neighbor face bitmask on cleaned 3D shell.
+    occ_p = np.pad(occ, 1, mode="constant", constant_values=False)
+    e_xp = occ & (~occ_p[2:, 1:-1, 1:-1])
+    e_xm = occ & (~occ_p[:-2, 1:-1, 1:-1])
+    e_yp = occ & (~occ_p[1:-1, 2:, 1:-1])
+    e_ym = occ & (~occ_p[1:-1, :-2, 1:-1])
+    e_zp = occ & (~occ_p[1:-1, 1:-1, 2:])
+    e_zm = occ & (~occ_p[1:-1, 1:-1, :-2])
+    e_zm[:, :, 0] = False  # don't emit underside faces flush against the table
+
+    face_mask = (
+        (e_xp.astype(np.uint8) * 1)
+        | (e_xm.astype(np.uint8) * 2)
+        | (e_yp.astype(np.uint8) * 4)
+        | (e_ym.astype(np.uint8) * 8)
+        | (e_zp.astype(np.uint8) * 16)
+        | (e_zm.astype(np.uint8) * 32)
+    )
+    six, siy, siz = np.nonzero(face_mask > 0)
+    if len(six) == 0:
+        return None
+
+    # Compute exact fine metrics for the object summary.
+    oix, oiy, oiz = np.nonzero(occ)
+    fine_cx = float(np.mean(xs[oix]))
+    fine_cy = float(np.mean(ys[oiy]))
+    fine_top_z = float(np.percentile(zs[oiz], 99)) + 0.5 * step
+    fine_h_mm = max(0.0, (fine_top_z - float(plane_z)) * 1000.0)
+    fine_span_x = float((int(np.max(oix)) - int(np.min(oix)) + 1) * step * 1000.0)
+    fine_span_y = float((int(np.max(oiy)) - int(np.min(oiy)) + 1) * step * 1000.0)
+
+    # View-normal weighted color sampling: voxels facing Cam 1 take Cam 1's color,
+    # voxels facing Cam 2 take Cam 2's color, top faces blend both smoothly.
+    s_pos = np.column_stack([xs[six], ys[siy], zs[siz]])
+    fm = face_mask[six, siy, siz]
+    nx_v = ((fm & 1) > 0).astype(np.float64) - ((fm & 2) > 0).astype(np.float64)
+    ny_v = ((fm & 4) > 0).astype(np.float64) - ((fm & 8) > 0).astype(np.float64)
+    nz_v = ((fm & 16) > 0).astype(np.float64) - ((fm & 32) > 0).astype(np.float64)
+    n_vec = np.column_stack([nx_v, ny_v, nz_v])
+    n_len = np.linalg.norm(n_vec, axis=1, keepdims=True)
+    n_vec = np.where(n_len > 1e-6, n_vec / np.maximum(n_len, 1e-6), np.array([[0.0, 0.0, 1.0]]))
+
+    c1_pos = np.asarray(T1[:3, 3], dtype=np.float64)
+    c2_pos = np.asarray(T2[:3, 3], dtype=np.float64)
+    d1 = c1_pos[None, :] - s_pos
+    d1 /= np.maximum(np.linalg.norm(d1, axis=1, keepdims=True), 1e-6)
+    d2 = c2_pos[None, :] - s_pos
+    d2 /= np.maximum(np.linalg.norm(d2, axis=1, keepdims=True), 1e-6)
+    w1 = np.clip(np.sum(n_vec * d1, axis=1), 0.08, 1.0) ** 2
+    w2 = np.clip(np.sum(n_vec * d2, axis=1), 0.08, 1.0) ** 2
+    wsum = w1 + w2
+    w1 = (w1 / wsum)[:, None]
+    w2 = (w2 / wsum)[:, None]
+
+    suv1, _ = _project_points_batch(s_pos, K1, dist1, T1)
+    suv2, _ = _project_points_batch(s_pos, K2, dist2, T2)
+    su1 = np.clip(np.round(suv1[:, 0]).astype(int), 0, fw1 - 1)
+    sv1 = np.clip(np.round(suv1[:, 1]).astype(int), 0, fh1 - 1)
+    su2 = np.clip(np.round(suv2[:, 0]).astype(int), 0, fw2 - 1)
+    sv2 = np.clip(np.round(suv2[:, 1]).astype(int), 0, fh2 - 1)
+    bgr = np.clip(
+        frame1[sv1, su1].astype(np.float64) * w1 + frame2[sv2, su2].astype(np.float64) * w2,
+        0, 255,
+    ).astype(np.uint8)
+
+    packed = np.empty((len(six), 7), dtype=np.uint8)
+    packed[:, 0] = six.astype(np.uint8)
+    packed[:, 1] = siy.astype(np.uint8)
+    packed[:, 2] = siz.astype(np.uint8)
+    packed[:, 3] = fm
+    packed[:, 4] = bgr[:, 2]
+    packed[:, 5] = bgr[:, 1]
+    packed[:, 6] = bgr[:, 0]
+
+    mean_rgb = [int(round(float(bgr[:, 2].mean()))),
+                int(round(float(bgr[:, 1].mean()))),
+                int(round(float(bgr[:, 0].mean())))]
+
+    return {
+        "mesh": {
+            "origin": [round(x0, 5), round(y0, 5), round(z0, 5)],
+            "step": round(step, 5),
+            "dims": [int(fnx), int(fny), int(fnz)],
+            "count": int(len(six)),
+            "voxels_b64": _b64.b64encode(packed.tobytes()).decode("ascii"),
+        },
+        "summary": {
+            "base_xy_m": [round(fine_cx, 4), round(fine_cy, 4)],
+            "top_z_m": round(fine_top_z, 4),
+            "height_mm": round(fine_h_mm, 1),
+            "footprint_mm": [round(fine_span_x, 1), round(fine_span_y, 1)],
+            "rgb": mean_rgb,
+            "voxels": int(np.count_nonzero(occ)),
+            "voxel_mm": round(step * 1000.0, 2),
+        },
+    }
+
+
 def reconstruct_heightfield_dual(
     frame1,
     *,
@@ -1347,6 +1548,7 @@ def reconstruct_heightfield_dual(
     ny=80,
     nz=30,
     z_max_m=0.24,
+    refine_voxel_m=0.0025,
 ):
     """Full-workbench 3D Visual Hull heightfield from Cam 1 + Cam 2.
 
@@ -1457,7 +1659,7 @@ def reconstruct_heightfield_dual(
 
     dx_m = (x_max - x_min) / max(1, int(nx) - 1)
     dy_m = (y_max - y_min) / max(1, int(ny) - 1)
-    objects = []
+    raw_objs = []
     for lbl in range(1, n_lbl):
         area_cells = int(stats[lbl, cv2.CC_STAT_AREA])
         if area_cells < 5:
@@ -1469,24 +1671,54 @@ def reconstruct_heightfield_dual(
             continue
         cx = float(np.mean(xs[ixs]))
         cy = float(np.mean(ys[iys]))
+        bx0, bx1 = float(np.min(xs[ixs])), float(np.max(xs[ixs]))
+        by0, by1 = float(np.min(ys[iys])), float(np.max(ys[iys]))
         span_x_mm = float((int(np.max(ixs)) - int(np.min(ixs)) + 1) * dx_m * 1000.0)
         span_y_mm = float((int(np.max(iys)) - int(np.min(iys)) + 1) * dy_m * 1000.0)
         col = rgb_grid[ixs, iys].mean(axis=0)
         grasp_h_m = round(float(np.clip((top_mm * 0.001) * 0.35, 0.015, 0.14)), 4)
-        objects.append({
-            "id": len(objects) + 1,
-            "base_xy_m": [round(cx, 4), round(cy, 4)],
-            "top_z_m": round(float(plane_z) + top_mm * 0.001, 4),
-            "height_mm": round(top_mm, 1),
-            "footprint_mm": [round(span_x_mm, 1), round(span_y_mm, 1)],
-            "grasp_height_m": grasp_h_m,
-            "grasp_tip_m": [round(cx, 4), round(cy, 4), round(float(plane_z) + grasp_h_m, 4)],
-            "rgb": [int(round(col[0])), int(round(col[1])), int(round(col[2]))],
-            "cells": area_cells,
-        })
-    objects.sort(key=lambda o: o["cells"], reverse=True)
-    for idx, obj in enumerate(objects, start=1):
+        raw_objs.append((
+            area_cells,
+            (bx0, bx1, by0, by1, float(plane_z) + top_mm * 0.001),
+            {
+                "id": 0,
+                "base_xy_m": [round(cx, 4), round(cy, 4)],
+                "top_z_m": round(float(plane_z) + top_mm * 0.001, 4),
+                "height_mm": round(top_mm, 1),
+                "footprint_mm": [round(span_x_mm, 1), round(span_y_mm, 1)],
+                "grasp_height_m": grasp_h_m,
+                "grasp_tip_m": [round(cx, 4), round(cy, 4), round(float(plane_z) + grasp_h_m, 4)],
+                "rgb": [int(round(col[0])), int(round(col[1])), int(round(col[2]))],
+                "cells": area_cells,
+            },
+        ))
+    raw_objs.sort(key=lambda item: item[0], reverse=True)
+
+    objects = []
+    meshes = []
+    do_refine = refine_voxel_m is not None and float(refine_voxel_m) > 0.0
+    for idx, (_area, bbox5, obj) in enumerate(raw_objs[:12], start=1):
         obj["id"] = idx
+        if do_refine and idx <= 8:
+            refined = _carve_object_surface_voxels(
+                frame1, fg1, K1, dist1, T1,
+                frame2, fg2, K2, dist2, T2,
+                bbox_xy=bbox5[:4],
+                top_z=bbox5[4],
+                plane_z=plane_z,
+                z_max_m=z_max_m,
+                voxel_m=float(refine_voxel_m),
+            )
+            if refined is not None:
+                s = refined["summary"]
+                obj.update(s)
+                gh = round(float(np.clip((s["height_mm"] * 0.001) * 0.35, 0.015, 0.14)), 4)
+                obj["grasp_height_m"] = gh
+                obj["grasp_tip_m"] = [s["base_xy_m"][0], s["base_xy_m"][1], round(float(plane_z) + gh, 4)]
+                m_doc = refined["mesh"]
+                m_doc["id"] = idx
+                meshes.append(m_doc)
+        objects.append(obj)
 
     return {
         "ok": True,
@@ -1499,7 +1731,8 @@ def reconstruct_heightfield_dual(
         "z_max_mm": int(round(float(z_max_m) * 1000.0)),
         "height_mm_b64": _b64.b64encode(height_grid.tobytes()).decode("ascii"),
         "rgb_b64": _b64.b64encode(rgb_grid.tobytes()).decode("ascii"),
-        "objects": objects[:12],
+        "objects": objects,
+        "meshes": meshes,
     }
 
 

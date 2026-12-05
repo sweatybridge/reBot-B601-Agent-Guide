@@ -2999,10 +2999,16 @@ async def handle_heightmap(request: web.Request) -> web.Response:
             {"ok": False, "error": "both cameras need calibrated pose (%s uncalibrated)" % missing},
             status=422)
 
-    nx = max(16, min(120, int(body.get("nx") or 64)))
-    ny = max(16, min(140, int(body.get("ny") or 80)))
-    nz = max(8, min(60, int(body.get("nz") or 30)))
+    nx = max(16, min(160, int(body.get("nx") or 64)))
+    ny = max(16, min(200, int(body.get("ny") or 80)))
+    nz = max(8, min(80, int(body.get("nz") or 30)))
     z_max_m = max(0.05, min(0.40, float(body.get("z_max_m") or 0.24)))
+    raw_ref = body.get("refine_voxel_m")
+    if raw_ref is None:
+        refine_voxel_m = 0.0025
+    else:
+        rv = float(raw_ref)
+        refine_voxel_m = 0.0 if rv <= 0.0 else max(0.0015, min(0.015, rv))
     bounds = body.get("bounds") if isinstance(body.get("bounds"), dict) else None
     plane_z = float(app.get("plane_z", 0.0))
 
@@ -3026,6 +3032,7 @@ async def handle_heightmap(request: web.Request) -> web.Response:
         ny=ny,
         nz=nz,
         z_max_m=z_max_m,
+        refine_voxel_m=refine_voxel_m,
     )
     return web.json_response(res)
 

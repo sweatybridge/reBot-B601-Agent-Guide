@@ -3664,8 +3664,8 @@ async function heightmapPollLoop() {
     const T1 = reachOverlay.getPose() || (c1Cfg && c1Cfg.T_base_cam) || (cfg && cfg.T_base_cam) || null;
     const T2 = reachOverlay2.getPose() || (c2Cfg && c2Cfg.T_base_cam) || null;
     if (video.videoWidth && video2.videoWidth && Array.isArray(T1) && Array.isArray(T2)) {
-      const f1 = grabSmallRawFrame("cam1", 640);
-      const f2 = grabSmallRawFrame("cam2", 640);
+      const f1 = grabSmallRawFrame("cam1", 960);
+      const f2 = grabSmallRawFrame("cam2", 960);
       if (f1 && f2) {
         heightmapInFlight = true;
         try {
@@ -3678,6 +3678,7 @@ async function heightmapPollLoop() {
             ny: 80,
             nz: 28,
             z_max_m: 0.24,
+            refine_voxel_m: 0.0025,
           };
           if (state.cam1Mode === "handheld") payload.T1_base_cam = T1;
           if (state.cam2Mode === "handheld") payload.T2_base_cam = T2;

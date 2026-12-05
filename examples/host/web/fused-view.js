@@ -337,6 +337,23 @@
     if (![xMin, xMax, yMin, yMax].every(Number.isFinite) || xMax <= xMin || yMax <= yMin) {
       return null;
     }
+    const rawMeshes = Array.isArray(doc.meshes) ? doc.meshes : [];
+    const meshes = [];
+    for (let i = 0; i < rawMeshes.length; i += 1) {
+      const m = rawMeshes[i];
+      if (!m || !Array.isArray(m.origin) || m.origin.length < 3 || !m.voxels_b64) continue;
+      const bytes = decodeBase64Bytes(m.voxels_b64);
+      if (bytes.length >= 7) {
+        meshes.push({
+          id: m.id,
+          origin: m.origin,
+          step: Number(m.step) || 0.0025,
+          dims: m.dims || null,
+          count: Math.floor(bytes.length / 7),
+          bytes: bytes,
+        });
+      }
+    }
     return {
       nx: nx,
       ny: ny,
@@ -348,6 +365,7 @@
       heights: heights,
       rgb: rgb.length >= nx * ny * 3 ? rgb : null,
       objects: Array.isArray(doc.objects) ? doc.objects : [],
+      meshes: meshes,
       updatedAt: Date.now(),
     };
   }
@@ -831,6 +849,11 @@
 
     function drawHeightfield(proj, planeZ) {
       if (!showHeightfield || !heightfield) return;
+      // In 3D Orbit mode, high-res 2.5 mm object meshes are rendered together
+      // with the CAD arm inside WebGL (true hardware Z-buffer occlusion).
+      if (proj.mode === "3d" && cadRenderer && cadRenderer.hasWebGL && cadRenderer.hasObjectMesh) {
+        return;
+      }
       const hf = heightfield;
       const b = hf.bounds;
       const z0 = Number.isFinite(hf.planeZ) ? hf.planeZ : planeZ;
@@ -1126,35 +1149,43 @@
     function drawRobotArm(proj, rawQ, planeZ, size) {
       const isLive = Array.isArray(rawQ) && rawQ.length >= 6;
       const q = isLive ? rawQ : STANDBY_Q;
-      if (armStyle === "cad" && cadRenderer && window.CadRenderer) {
-        const st = cadRenderer.getStatus();
-        if (st.state === "idle") cadRenderer.load();
-        if (cadRenderer.ready) {
-          // Draw soft worktop shadow under CAD arm in 3D mode.
-          const q6 = q.slice(0, 6).map(Number);
-          const fk = q6.every(Number.isFinite) ? A.forward(q6, true) : null;
-          if (proj.mode === "3d" && fk && Array.isArray(fk.frames)) {
-            const pts = [[0, 0, planeZ]].concat(
-              fk.frames.map((f) => f.position),
-              [fk.position]
-            );
-            for (let i = 0; i < pts.length - 1; i += 1) {
-              drawLine3D(proj,
-                [pts[i][0], pts[i][1], planeZ + 0.001],
-                [pts[i + 1][0], pts[i + 1][1], planeZ + 0.001],
-                "rgba(0, 0, 0, 0.35)", 5);
-            }
-          }
-          const viewProj = proj.mode === "3d"
-            ? window.CadRenderer.makeOrbitViewProj(proj.cam, 0.03, 8.0)
-            : window.CadRenderer.makeTopDownViewProj(proj.view, size.width, size.height);
-          const eyePos = proj.mode === "3d" ? proj.cam.eye : [0.22, 0.0, 2.0];
-          const glCanvas = cadRenderer.render(
-            viewProj, eyePos, q, canvas.width, canvas.height, isLive ? 1.0 : 0.72
+      const wantCad = armStyle === "cad" && Boolean(cadRenderer && window.CadRenderer);
+      if (wantCad && cadRenderer.getStatus().state === "idle") {
+        cadRenderer.load();
+      }
+      const drawWebglArm = Boolean(wantCad && cadRenderer.ready);
+      const drawWebglObjects = Boolean(
+        proj.mode === "3d" && showHeightfield && cadRenderer && window.CadRenderer
+        && cadRenderer.hasWebGL && cadRenderer.hasObjectMesh
+      );
+
+      if (drawWebglArm || drawWebglObjects) {
+        const q6 = q.slice(0, 6).map(Number);
+        const fk = (drawWebglArm && q6.every(Number.isFinite)) ? A.forward(q6, true) : null;
+        if (drawWebglArm && proj.mode === "3d" && fk && Array.isArray(fk.frames)) {
+          const pts = [[0, 0, planeZ]].concat(
+            fk.frames.map((f) => f.position),
+            [fk.position]
           );
-          if (glCanvas) {
-            ctx.drawImage(glCanvas, 0, 0, size.width, size.height);
+          for (let i = 0; i < pts.length - 1; i += 1) {
+            drawLine3D(proj,
+              [pts[i][0], pts[i][1], planeZ + 0.001],
+              [pts[i + 1][0], pts[i + 1][1], planeZ + 0.001],
+              "rgba(0, 0, 0, 0.35)", 5);
           }
+        }
+        const viewProj = proj.mode === "3d"
+          ? window.CadRenderer.makeOrbitViewProj(proj.cam, 0.03, 8.0)
+          : window.CadRenderer.makeTopDownViewProj(proj.view, size.width, size.height);
+        const eyePos = proj.mode === "3d" ? proj.cam.eye : [0.22, 0.0, 2.0];
+        const glCanvas = cadRenderer.render(
+          viewProj, eyePos, q, canvas.width, canvas.height, isLive ? 1.0 : 0.72,
+          { drawArm: drawWebglArm, drawObjects: drawWebglObjects }
+        );
+        if (glCanvas) {
+          ctx.drawImage(glCanvas, 0, 0, size.width, size.height);
+        }
+        if (drawWebglArm) {
           if (proj.mode === "3d" && fk) {
             const tip = fk.position;
             drawLine3D(proj, tip, [tip[0], tip[1], planeZ], "rgba(56, 189, 248, 0.55)", 1.2, [3, 3]);
@@ -1317,8 +1348,11 @@
       const armTag = armStyle === "cad"
         ? (cadRenderer && cadRenderer.ready ? "CAD" : "CAD loading…")
         : "URDF";
+      const resTag = (heightfield && heightfield.meshes && heightfield.meshes.length)
+        ? (" (" + (heightfield.meshes[0].step * 1000).toFixed(1) + "mm GL)")
+        : "";
       const objTag = showHeightfield
-        ? (heightfield ? (" · 3D: " + heightfield.objects.length + " obj") : " · 3D: scanning")
+        ? (heightfield ? (" · 3D: " + heightfield.objects.length + " obj" + resTag) : " · 3D: scanning")
         : "";
       ctx.font = "500 11px system-ui, -apple-system, sans-serif";
       ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
@@ -1457,6 +1491,9 @@
       },
       setHeightfield: function (doc) {
         heightfield = doc ? decodeHeightfield(doc) : null;
+        if (cadRenderer && typeof cadRenderer.setObjectMeshes === "function") {
+          cadRenderer.setObjectMeshes(heightfield ? heightfield.meshes : []);
+        }
       },
       setShowHeightfield: function (on) {
         showHeightfield = !!on;

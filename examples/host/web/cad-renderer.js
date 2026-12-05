@@ -262,6 +262,169 @@
     "}",
   ].join("\n");
 
+  const OBJ_VERT_SRC = [
+    "attribute vec3 aPos;",
+    "attribute vec3 aNorm;",
+    "attribute vec3 aCol;",
+    "uniform mat4 uViewProj;",
+    "varying vec3 vWorldPos;",
+    "varying vec3 vWorldNorm;",
+    "varying vec3 vCol;",
+    "void main() {",
+    "  vWorldPos = aPos;",
+    "  vWorldNorm = aNorm;",
+    "  vCol = aCol;",
+    "  gl_Position = uViewProj * vec4(aPos, 1.0);",
+    "}",
+  ].join("\n");
+
+  const OBJ_FRAG_SRC = [
+    "precision mediump float;",
+    "uniform vec3 uEye;",
+    "varying vec3 vWorldPos;",
+    "varying vec3 vWorldNorm;",
+    "varying vec3 vCol;",
+    "void main() {",
+    "  vec3 N = normalize(vWorldNorm);",
+    "  if (!gl_FrontFacing) N = -N;",
+    "  vec3 V = normalize(uEye - vWorldPos);",
+    "  vec3 sky = vec3(0.56, 0.58, 0.62);",
+    "  vec3 gnd = vec3(0.24, 0.25, 0.28);",
+    "  vec3 amb = mix(gnd, sky, N.z * 0.5 + 0.5);",
+    "  vec3 L1 = normalize(vec3(0.45, 0.65, 0.85));",
+    "  vec3 L2 = normalize(vec3(-0.65, -0.55, 0.45));",
+    "  float diff1 = max(dot(N, L1), 0.0);",
+    "  float diff2 = max(dot(N, L2), 0.0);",
+    "  float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.09;",
+    "  vec3 col = vCol * (amb * 0.92 + diff1 * 0.62 + diff2 * 0.24) + vec3(0.75, 0.84, 0.95) * rim;",
+    "  gl_FragColor = vec4(col, 1.0);",
+    "}",
+  ].join("\n");
+
+  function decodeBase64Bytes(b64) {
+    if (typeof b64 !== "string" || !b64.length) return new Uint8Array(0);
+    if (typeof atob === "function") {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(b64, "base64");
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    return new Uint8Array(0);
+  }
+
+  // Expand compact 7-byte surface voxels ([ix, iy, iz, face_mask, r, g, b]) into
+  // a single interleaved WebGL Float32Array [px, py, pz, nx, ny, nz, r, g, b].
+  function buildVoxelMeshGeometry(meshes) {
+    if (!Array.isArray(meshes) || !meshes.length) {
+      return { interleaved: new Float32Array(0), vertexCount: 0, triCount: 0 };
+    }
+    const decoded = [];
+    let totalFaces = 0;
+    for (let m = 0; m < meshes.length; m += 1) {
+      const doc = meshes[m];
+      if (!doc || !Array.isArray(doc.origin) || doc.origin.length < 3) continue;
+      const step = Number(doc.step) || 0;
+      if (step <= 0) continue;
+      const bytes = doc.bytes instanceof Uint8Array
+        ? doc.bytes
+        : decodeBase64Bytes(doc.voxels_b64);
+      const nVox = Math.floor(bytes.length / 7);
+      if (nVox <= 0) continue;
+      for (let i = 0; i < nVox; i += 1) {
+        let mask = bytes[i * 7 + 3] & 0x3f;
+        while (mask) {
+          totalFaces += 1;
+          mask &= (mask - 1);
+        }
+      }
+      decoded.push({ origin: doc.origin, step: step, bytes: bytes, nVox: nVox });
+    }
+    if (totalFaces === 0) {
+      return { interleaved: new Float32Array(0), vertexCount: 0, triCount: 0 };
+    }
+    const data = new Float32Array(totalFaces * 6 * 9);
+    let out = 0;
+    function emitQuad(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, nx, ny, nz, r, g, b) {
+      // Tri 1: a, b, c
+      data[out++] = ax; data[out++] = ay; data[out++] = az;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+      data[out++] = r;  data[out++] = g;  data[out++] = b;
+      data[out++] = bx; data[out++] = by; data[out++] = bz;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+      data[out++] = r;  data[out++] = g;  data[out++] = b;
+      data[out++] = cx; data[out++] = cy; data[out++] = cz;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+      data[out++] = r;  data[out++] = g;  data[out++] = b;
+      // Tri 2: a, c, d
+      data[out++] = ax; data[out++] = ay; data[out++] = az;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+      data[out++] = r;  data[out++] = g;  data[out++] = b;
+      data[out++] = cx; data[out++] = cy; data[out++] = cz;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+      data[out++] = r;  data[out++] = g;  data[out++] = b;
+      data[out++] = dx; data[out++] = dy; data[out++] = dz;
+      data[out++] = nx; data[out++] = ny; data[out++] = nz;
+      data[out++] = r;  data[out++] = g;  data[out++] = b;
+    }
+
+    for (let m = 0; m < decoded.length; m += 1) {
+      const item = decoded[m];
+      const ox = Number(item.origin[0]);
+      const oy = Number(item.origin[1]);
+      const oz = Number(item.origin[2]);
+      const step = item.step;
+      const h = step * 0.506;
+      const bytes = item.bytes;
+      for (let i = 0; i < item.nVox; i += 1) {
+        const off = i * 7;
+        const ix = bytes[off];
+        const iy = bytes[off + 1];
+        const iz = bytes[off + 2];
+        const mask = bytes[off + 3];
+        if (!mask) continue;
+        // Subtle table-contact ambient occlusion on the lowest slices.
+        const ao = iz < 5 ? (0.86 + 0.028 * iz) : 1.0;
+        const r = (bytes[off + 4] / 255.0) * ao;
+        const g = (bytes[off + 5] / 255.0) * ao;
+        const b = (bytes[off + 6] / 255.0) * ao;
+        const vx = ox + ix * step;
+        const vy = oy + iy * step;
+        const vz = oz + iz * step;
+        const x0 = vx - h, x1 = vx + h;
+        const y0 = vy - h, y1 = vy + h;
+        const z0 = vz - h, z1 = vz + h;
+
+        if (mask & 1) { // +X
+          emitQuad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, 1, 0, 0, r, g, b);
+        }
+        if (mask & 2) { // -X
+          emitQuad(x0, y1, z0, x0, y0, z0, x0, y0, z1, x0, y1, z1, -1, 0, 0, r, g, b);
+        }
+        if (mask & 4) { // +Y
+          emitQuad(x1, y1, z0, x0, y1, z0, x0, y1, z1, x1, y1, z1, 0, 1, 0, r, g, b);
+        }
+        if (mask & 8) { // -Y
+          emitQuad(x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0, -1, 0, r, g, b);
+        }
+        if (mask & 16) { // +Z
+          emitQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1, r, g, b);
+        }
+        if (mask & 32) { // -Z
+          emitQuad(x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0, 0, 0, -1, r, g, b);
+        }
+      }
+    }
+    return {
+      interleaved: data,
+      vertexCount: totalFaces * 6,
+      triCount: totalFaces * 2,
+    };
+  }
+
   function materialParams(materialName, rgba) {
     const name = String(materialName || "");
     const color = Array.isArray(rgba) && rgba.length >= 4
@@ -296,6 +459,11 @@
 
     let program = null;
     let loc = null;
+    let objProgram = null;
+    let objLoc = null;
+    let objVbo = null;
+    let objVertexCount = 0;
+    let objTriCount = 0;
     if (gl) {
       function compile(type, src) {
         const s = gl.createShader(type);
@@ -330,6 +498,27 @@
         };
       } catch (_err) {
         program = null;
+      }
+      try {
+        const ovs = compile(gl.VERTEX_SHADER, OBJ_VERT_SRC);
+        const ofs = compile(gl.FRAGMENT_SHADER, OBJ_FRAG_SRC);
+        objProgram = gl.createProgram();
+        gl.attachShader(objProgram, ovs);
+        gl.attachShader(objProgram, ofs);
+        gl.linkProgram(objProgram);
+        if (!gl.getProgramParameter(objProgram, gl.LINK_STATUS)) {
+          throw new Error("WebGL obj link error: " + gl.getProgramInfoLog(objProgram));
+        }
+        objLoc = {
+          aPos: gl.getAttribLocation(objProgram, "aPos"),
+          aNorm: gl.getAttribLocation(objProgram, "aNorm"),
+          aCol: gl.getAttribLocation(objProgram, "aCol"),
+          uViewProj: gl.getUniformLocation(objProgram, "uViewProj"),
+          uEye: gl.getUniformLocation(objProgram, "uEye"),
+        };
+        objVbo = gl.createBuffer();
+      } catch (_err) {
+        objProgram = null;
       }
     }
 
@@ -432,8 +621,24 @@
       return loadPromise;
     }
 
-    function render(viewProj, eyePos, q, widthPx, heightPx, alpha) {
-      if (!gl || !program || !manifest || !parts.length) return null;
+    function setObjectMeshes(meshes) {
+      if (!gl || !objProgram || !objVbo) return;
+      const geom = buildVoxelMeshGeometry(meshes);
+      objVertexCount = geom.vertexCount;
+      objTriCount = geom.triCount;
+      if (objVertexCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, objVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, geom.interleaved, gl.DYNAMIC_DRAW);
+      }
+    }
+
+    function render(viewProj, eyePos, q, widthPx, heightPx, alpha, renderOpts) {
+      const wantArm = !renderOpts || renderOpts.drawArm !== false;
+      const wantObjects = Boolean(renderOpts && renderOpts.drawObjects);
+      const canArm = Boolean(wantArm && gl && program && manifest && parts.length);
+      const canObj = Boolean(wantObjects && gl && objProgram && objVbo && objVertexCount > 0);
+      if (!canArm && !canObj) return null;
+
       const w = Math.max(1, Math.round(widthPx));
       const h = Math.max(1, Math.round(heightPx));
       if (glCanvas.width !== w || glCanvas.height !== h) {
@@ -446,31 +651,49 @@
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LESS);
       gl.disable(gl.CULL_FACE);
-      gl.useProgram(program);
 
-      gl.uniformMatrix4fv(loc.uViewProj, false, viewProj);
-      gl.uniform3f(loc.uEye, eyePos[0], eyePos[1], eyePos[2]);
+      if (canObj) {
+        gl.useProgram(objProgram);
+        gl.uniformMatrix4fv(objLoc.uViewProj, false, viewProj);
+        gl.uniform3f(objLoc.uEye, eyePos[0], eyePos[1], eyePos[2]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, objVbo);
+        const oStride = 9 * 4;
+        gl.enableVertexAttribArray(objLoc.aPos);
+        gl.vertexAttribPointer(objLoc.aPos, 3, gl.FLOAT, false, oStride, 0);
+        gl.enableVertexAttribArray(objLoc.aNorm);
+        gl.vertexAttribPointer(objLoc.aNorm, 3, gl.FLOAT, false, oStride, 12);
+        gl.enableVertexAttribArray(objLoc.aCol);
+        gl.vertexAttribPointer(objLoc.aCol, 3, gl.FLOAT, false, oStride, 24);
+        gl.drawArrays(gl.TRIANGLES, 0, objVertexCount);
+        gl.disableVertexAttribArray(objLoc.aCol);
+      }
 
-      const { matrices } = computeLinkTransforms(manifest.joints, q, manifest.gripper);
-      const stride = 6 * 4; // 6 floats = 24 bytes
-      const aMul = Number.isFinite(Number(alpha)) ? Number(alpha) : 1.0;
+      if (canArm) {
+        gl.useProgram(program);
+        gl.uniformMatrix4fv(loc.uViewProj, false, viewProj);
+        gl.uniform3f(loc.uEye, eyePos[0], eyePos[1], eyePos[2]);
 
-      for (let i = 0; i < parts.length; i += 1) {
-        const part = parts[i];
-        const linkMat = matrices[part.link];
-        if (!linkMat) continue;
-        const model = part.localMat ? mat4Mul(linkMat, part.localMat) : linkMat;
-        gl.uniformMatrix4fv(loc.uModel, false, model);
-        gl.uniform4f(loc.uColor, part.rgba[0], part.rgba[1], part.rgba[2], part.rgba[3] * aMul);
-        gl.uniform1f(loc.uSpec, part.spec);
-        gl.uniform1f(loc.uShininess, part.shininess);
+        const { matrices } = computeLinkTransforms(manifest.joints, q, manifest.gripper);
+        const stride = 6 * 4; // 6 floats = 24 bytes
+        const aMul = Number.isFinite(Number(alpha)) ? Number(alpha) : 1.0;
 
-        gl.bindBuffer(gl.ARRAY_BUFFER, part.buffer);
-        gl.enableVertexAttribArray(loc.aPos);
-        gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, stride, 0);
-        gl.enableVertexAttribArray(loc.aNorm);
-        gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, stride, 12);
-        gl.drawArrays(gl.TRIANGLES, 0, part.vertexCount);
+        for (let i = 0; i < parts.length; i += 1) {
+          const part = parts[i];
+          const linkMat = matrices[part.link];
+          if (!linkMat) continue;
+          const model = part.localMat ? mat4Mul(linkMat, part.localMat) : linkMat;
+          gl.uniformMatrix4fv(loc.uModel, false, model);
+          gl.uniform4f(loc.uColor, part.rgba[0], part.rgba[1], part.rgba[2], part.rgba[3] * aMul);
+          gl.uniform1f(loc.uSpec, part.spec);
+          gl.uniform1f(loc.uShininess, part.shininess);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, part.buffer);
+          gl.enableVertexAttribArray(loc.aPos);
+          gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, stride, 0);
+          gl.enableVertexAttribArray(loc.aNorm);
+          gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, stride, 12);
+          gl.drawArrays(gl.TRIANGLES, 0, part.vertexCount);
+        }
       }
       return glCanvas;
     }
@@ -478,7 +701,11 @@
     return {
       load: load,
       render: render,
+      setObjectMeshes: setObjectMeshes,
       getStatus: statusObj,
+      get hasWebGL() { return Boolean(gl && objProgram); },
+      get hasObjectMesh() { return objVertexCount > 0; },
+      get objectTriangles() { return objTriCount; },
       get ready() { return parts.length > 0; },
       get manifest() { return manifest; },
     };
@@ -487,6 +714,7 @@
   const exported = {
     create: create,
     parseBinaryStl: parseBinaryStl,
+    buildVoxelMeshGeometry: buildVoxelMeshGeometry,
     computeLinkTransforms: computeLinkTransforms,
     makeOrbitViewProj: makeOrbitViewProj,
     makeTopDownViewProj: makeTopDownViewProj,

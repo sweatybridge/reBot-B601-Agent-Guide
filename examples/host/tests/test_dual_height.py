@@ -204,6 +204,19 @@ class DualHeightTests(unittest.TestCase):
         self.assertEqual(len(raw_h), 64 * 80)
         self.assertEqual(len(raw_rgb), 64 * 80 * 3)
 
+        # Tier-2 coarse-to-fine 2.5 mm surface voxel meshes
+        meshes = hf.get("meshes")
+        self.assertIsInstance(meshes, list)
+        self.assertEqual(len(meshes), 2)
+        for m in meshes:
+            self.assertLessEqual(m["step"], 0.0032)
+            self.assertGreater(m["count"], 50)
+            vbytes = base64.b64decode(m["voxels_b64"])
+            self.assertEqual(len(vbytes), m["count"] * 7)
+            vox = np.frombuffer(vbytes, dtype=np.uint8).reshape(-1, 7)
+            # Every surface voxel has at least one exposed face bit in 1..63.
+            self.assertTrue(np.all((vox[:, 3] >= 1) & (vox[:, 3] <= 63)))
+
     def test_capture_server_handlers_dual_measure_and_heightmap(self):
         box = {"cx": 0.28, "cy": 0.03, "sx": 0.052, "sy": 0.052, "z0": 0.0, "z1": 0.115, "bgr": (50, 175, 65)}
         f1 = _render_scene(self.T1, self.K, self.img_size, [box])
