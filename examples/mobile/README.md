@@ -59,7 +59,10 @@ camera.
 | phone.html | RebotCapture |
 |---|---|
 | `getUserMedia` preview, letterboxed | ARKit `ARSCNView`, letterboxed to the oriented frame |
-| Per-frame `aruco.js` pose + 3 s loss grace | ARKit VIO at frame rate; ArUco anchors/re-anchors the base frame |
+| `Cam 1` / `Cam 2` stream slot toggle (`/whip` / `/whip2`) | Same header segmented pill, persisted in `UserDefaults`, per-slot rig/mode & `/orientation` |
+| One-tap **Start streaming** / **Stop streaming** + `LIVE` badge | Same auto-publish WHIP on start, red stop button, **Restart camera** in **More** drawer |
+| Collapsible 1-line log, contextual marker bar, **⋯ More** drawer | Same decluttered layout; marker actions appear automatically on tap/Via/Calib |
+| Multi-tag `aruco.js` (`4x4_50` IDs `0–7`, vertical & flat) + 3 s grace | ARKit VIO at frame rate; multi-tag ArUco anchors/re-anchors the base frame |
 | (no equivalent — tag required) | LiDAR depth anchor: fit the arm's capsule model to the scene mesh, with refusal gates |
 | Optional `?filter=ekf` 15-state EKF | Subsumed by ARKit visual-inertial tracking |
 | Checkerboard intrinsics per phone/zoom | `ARCamera.intrinsics` (pinhole); calibration mode kept as an option |
@@ -74,7 +77,7 @@ camera.
 | Camera chip handheld ⇄ fixed rig | Same; fixed uses `T_base_cam` from `/reach.json`, no anchor needed |
 | Calibration mode → `POST /capture` | Multipart meta + JPEG (0.95) from the ARKit frame |
 | Move arm & Undo → `/sequence` → `/execute` | Same forward & reversed replay (including reversed vias), plan summary, execution gate, preview-only IK advice auto-snap |
-| WHIP live preview (`/whip`, DELETE on stop) | WebRTC (stasel/WebRTC SPM), ARKit frames with upright rotation |
+| WHIP live preview (`/whip`, `/whip2`, DELETE on stop) | WebRTC (stasel/WebRTC SPM), ARKit frames with upright rotation, auto-started with **Start streaming** |
 | Token in URL/localStorage | Settings sheet, persisted; `X-Rebot-Token` on every request |
 | Install `tls/ca.pem` as a profile | Import the CA in Settings; TLS evaluated against it in-app |
 | Screen wake lock | `isIdleTimerDisabled` while the camera runs |
@@ -119,8 +122,9 @@ Start the host stack exactly as the guide describes (`examples/host/compose.yaml
   in Settings). No configuration profile or certificate-trust toggle needed —
   the app anchors trust to that CA itself.
 
-The dot turns green when `/health` answers. From there: Start camera → point at
-the base tag once to anchor → tap markers (drag for height) → Move arm.
+The dot turns green when `/health` answers. Pick **Cam 1** or **Cam 2** at the
+top and tap **Start streaming** to publish to `/live` in one tap; or point at a
+base tag once to anchor → tap markers (drag for height) → **Move arm**.
 `REBOT_EXECUTE=1` on the host and `--allow-execute` on the edge are still
 required for the arm to actually move; otherwise plans are written to `out/`
 only and the log says so.

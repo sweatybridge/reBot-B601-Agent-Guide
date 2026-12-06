@@ -12,6 +12,7 @@ public struct MarkerConfig: Codable, Equatable {
     public var yawDeg: Double?
     public var id: Int?
     public var dictionary: String?
+    public var mode: String?
 
     enum CodingKeys: String, CodingKey {
         case sizeM = "size_m"
@@ -19,14 +20,21 @@ public struct MarkerConfig: Codable, Equatable {
         case yawDeg = "yaw_deg"
         case id
         case dictionary
+        case mode
     }
 
-    public init(sizeM: Double, at: [Double], yawDeg: Double?, id: Int? = 0, dictionary: String? = "4x4_50") {
+    public init(sizeM: Double, at: [Double], yawDeg: Double?, id: Int? = 0,
+                dictionary: String? = "4x4_50", mode: String? = nil) {
         self.sizeM = sizeM
         self.at = at
         self.yawDeg = yawDeg
         self.id = id
         self.dictionary = dictionary
+        self.mode = mode
+    }
+
+    public var effectiveMode: String {
+        (mode ?? "vertical").lowercased()
     }
 }
 
@@ -37,15 +45,24 @@ public struct TagPose {
 }
 
 public enum ArucoPose {
-    /// `baseFromMarker`: right = up x normal, marker +z out of the printed face.
+    /// `baseFromMarker`: supports both `vertical` (side of base column) and `flat`
+    /// (face-up on the plate/table) markers, matching `base_marker.base_from_marker`.
     public static func baseFromMarker(_ marker: MarkerConfig) -> Pose {
         let yaw = (marker.yawDeg ?? 0) * .pi / 180
-        let normal: Vec3 = [cos(yaw), sin(yaw), 0]
-        let up: Vec3 = [0, 0, 1]
-        let right = V3.cross(up, normal)
-        let rotation: Mat3 = [[right[0], up[0], normal[0]],
-                              [right[1], up[1], normal[1]],
-                              [right[2], up[2], normal[2]]]
+        let rotation: Mat3
+        if marker.effectiveMode == "flat" {
+            // Face-up tag lying on the plate/table: +z out of printed face = base +z.
+            let c = cos(yaw), s = sin(yaw)
+            rotation = [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+        } else {
+            // Vertical tag on side of base column: normal horizontal at heading `yaw`, +y = base +z.
+            let normal: Vec3 = [cos(yaw), sin(yaw), 0]
+            let up: Vec3 = [0, 0, 1]
+            let right = V3.cross(up, normal)
+            rotation = [[right[0], up[0], normal[0]],
+                        [right[1], up[1], normal[1]],
+                        [right[2], up[2], normal[2]]]
+        }
         return Pose(rotation: rotation, translation: marker.at)
     }
 
@@ -208,27 +225,35 @@ public enum ArucoPose {
             candidates.append(Candidate(rotation: homography.rotation, translation: homography.translation))
         }
 
-        // Physical seeds: a camera in front of the tag and above the table.
+        // Physical seeds: a camera in front of the tag (or around it for flat tags) and above the table.
         let base = baseFromMarker(marker)
         let normal: Vec3 = [base.rotation[0][2], base.rotation[1][2], base.rotation[2][2]]
         let TBaseMarker = M4.make(base.rotation, base.translation)
-        for distance in [0.5, 0.8, 1.2, 1.6] {
-            for height in [0.2, 0.45, 0.75] {
-                let position: Vec3 = [
-                    marker.at[0] + normal[0] * distance,
-                    marker.at[1] + normal[1] * distance,
-                    marker.at[2] + height,
-                ]
-                let forward = V3.unit(V3.sub(marker.at, position))
-                let right = V3.unit(V3.cross(forward, [0, 0, 1]))
-                let down = V3.cross(forward, right)
-                let RBaseCam: Mat3 = [[right[0], down[0], forward[0]],
-                                      [right[1], down[1], forward[1]],
-                                      [right[2], down[2], forward[2]]]
-                let TBaseCam = M4.make(RBaseCam, position)
-                let TCamMarker = M4.mul(M4.invert(TBaseCam), TBaseMarker)
-                candidates.append(Candidate(rotation: M4.rotation(TCamMarker),
-                                            translation: M4.translation(TCamMarker), lookAt: true))
+        let isFlat = marker.effectiveMode == "flat"
+        let lookDirs: [(Double, Double)] = isFlat
+            ? [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            : [(normal[0], normal[1])]
+        let distances = isFlat ? [0.45, 0.85, 1.3] : [0.5, 0.8, 1.2, 1.6]
+        for dir in lookDirs {
+            for distance in distances {
+                for height in [0.2, 0.45, 0.75] {
+                    let position: Vec3 = [
+                        marker.at[0] + dir.0 * distance,
+                        marker.at[1] + dir.1 * distance,
+                        marker.at[2] + height,
+                    ]
+                    let forward = V3.unit(V3.sub(marker.at, position))
+                    let right = V3.unit(V3.cross(forward, [0, 0, 1]))
+                    if V3.norm(right) < 1e-6 { continue }
+                    let down = V3.cross(forward, right)
+                    let RBaseCam: Mat3 = [[right[0], down[0], forward[0]],
+                                          [right[1], down[1], forward[1]],
+                                          [right[2], down[2], forward[2]]]
+                    let TBaseCam = M4.make(RBaseCam, position)
+                    let TCamMarker = M4.mul(M4.invert(TBaseCam), TBaseMarker)
+                    candidates.append(Candidate(rotation: M4.rotation(TCamMarker),
+                                                translation: M4.translation(TCamMarker), lookAt: true))
+                }
             }
         }
 
@@ -306,6 +331,8 @@ public enum ArucoPose {
 /// downscaled frame, refine the corners at full resolution, solve the pose on
 /// the calibration grid. The caller supplies both gray renditions.
 public struct ArucoEyeResult {
+    public var id: Int
+    public var mode: String
     public var TBaseCam: Mat4
     public var corners: [(Double, Double)]   // full-resolution frame pixels
     public var rmsPx: Double
@@ -313,11 +340,27 @@ public struct ArucoEyeResult {
 }
 
 public enum ArucoEye {
+    /// Filter a marker list to 4x4_50 markers with supported tag IDs (0..7) and 3D positions.
+    public static func supportedMarkers(_ markers: [MarkerConfig]) -> [MarkerConfig] {
+        markers.filter { m in
+            guard m.at.count == 3 else { return false }
+            let dictOk = m.dictionary == nil || m.dictionary == "4x4_50"
+            return dictOk && ArucoDetector.tagBitsById[m.id ?? 0] != nil
+        }
+    }
+
     public static func detect(full: GrayImage, downscaled: GrayImage,
                               calibration: Calibration, marker: MarkerConfig,
                               planeZ: Double?) -> ArucoEyeResult? {
+        detect(full: full, downscaled: downscaled, calibration: calibration,
+               markers: [marker], planeZ: planeZ)
+    }
+
+    public static func detect(full: GrayImage, downscaled: GrayImage,
+                              calibration: Calibration, markers: [MarkerConfig],
+                              planeZ: Double?) -> ArucoEyeResult? {
         detect(downscaled: downscaled, fullWidth: full.width, fullHeight: full.height,
-               calibration: calibration, marker: marker, planeZ: planeZ) { x0, y0, w, h in
+               calibration: calibration, markers: markers, planeZ: planeZ) { x0, y0, w, h in
             var crop = [UInt8](repeating: 0, count: w * h)
             for y in 0..<h {
                 let sourceRow = (y0 + y) * full.width + x0
@@ -329,14 +372,32 @@ public enum ArucoEye {
         }
     }
 
-    /// Detect on `downscaled`, lazily extract only a tight full-resolution crop
-    /// around the tag when found, refine edges at full resolution, and solve pose.
     public static func detect(downscaled: GrayImage, fullWidth: Int, fullHeight: Int,
                               calibration: Calibration, marker: MarkerConfig,
                               planeZ: Double?,
                               cropProvider: (Int, Int, Int, Int) -> GrayImage?) -> ArucoEyeResult? {
-        if let id = marker.id, id != 0 { return nil }
-        guard let found = ArucoDetector.detectFrame(downscaled) else { return nil }
+        detect(downscaled: downscaled, fullWidth: fullWidth, fullHeight: fullHeight,
+               calibration: calibration, markers: [marker], planeZ: planeZ,
+               cropProvider: cropProvider)
+    }
+
+    /// Detect any configured tag on `downscaled`, lazily extract only a tight full-resolution crop
+    /// around the tag when found, refine edges at full resolution, and solve pose.
+    public static func detect(downscaled: GrayImage, fullWidth: Int, fullHeight: Int,
+                              calibration: Calibration, markers: [MarkerConfig],
+                              planeZ: Double?,
+                              cropProvider: (Int, Int, Int, Int) -> GrayImage?) -> ArucoEyeResult? {
+        let supported = supportedMarkers(markers)
+        guard !supported.isEmpty else { return nil }
+        var byId: [Int: MarkerConfig] = [:]
+        var allowedIds: [Int] = []
+        for m in supported {
+            let id = m.id ?? 0
+            if byId[id] == nil { allowedIds.append(id) }
+            byId[id] = m
+        }
+        guard let found = ArucoDetector.detectFrame(downscaled, allowedIds: allowedIds) else { return nil }
+        guard let matchedMarker = byId[found.id] ?? supported.first else { return nil }
         let sx = Double(fullWidth) / Double(downscaled.width)
         let sy = Double(fullHeight) / Double(downscaled.height)
         var corners = found.corners.map { ($0.0 * sx, $0.1 * sy) }
@@ -371,8 +432,9 @@ public enum ArucoEye {
         if abs(scaleX - scaleY) / max(scaleX, scaleY) > 0.01 { return nil }
         let poseCorners = corners.map { ($0.0 * scaleX, $0.1 * scaleY) }
         guard let pose = ArucoPose.poseFromCorners(corners: poseCorners, calibration: calibration,
-                                                   marker: marker, planeZ: planeZ) else { return nil }
-        return ArucoEyeResult(TBaseCam: pose.TBaseCam, corners: corners, rmsPx: pose.rms,
+                                                   marker: matchedMarker, planeZ: planeZ) else { return nil }
+        return ArucoEyeResult(id: found.id, mode: matchedMarker.effectiveMode,
+                              TBaseCam: pose.TBaseCam, corners: corners, rmsPx: pose.rms,
                               detectionSize: [downscaled.width, downscaled.height])
     }
 }

@@ -63,8 +63,14 @@ extension AppModel {
             if manual { log("cannot anchor: \(error)", .bad) }
             return
         }
-        guard let marker = config.marker else {
+        let markers = config.configuredMarkers()
+        guard !markers.isEmpty else {
             if manual { log("handheld mode needs the base tag; fit a rig or switch camera mode", .bad) }
+            return
+        }
+        let supported = ArucoEye.supportedMarkers(markers)
+        guard !supported.isEmpty else {
+            if manual { log("base tag pose needs 4x4_50 tag ids 0–7; fit a fixed rig instead", .bad) }
             return
         }
         reanchoring = true
@@ -78,27 +84,30 @@ extension AppModel {
         let fullW = CVPixelBufferGetWidth(buffer)
         let fullH = CVPixelBufferGetHeight(buffer)
         do {
-            let tagPose: Mat4 = try await Task.detached(priority: .userInitiated) {
+            let eye: ArucoEyeResult = try await Task.detached(priority: .userInitiated) {
                 // Hardware-accelerated vImage downscale to 960 px for fast detection,
                 // then refine corners on a tight full-resolution crop only when found.
                 guard let downscaled = camera.gray(from: buffer, maxDimension: 960) else {
                     throw APIFailure(status: 0, message: "the camera has no frame")
                 }
-                if let eye = ArucoEye.detect(downscaled: downscaled,
-                                             fullWidth: fullW, fullHeight: fullH,
-                                             calibration: calibration, marker: marker,
-                                             planeZ: planeZ,
-                                             cropProvider: { x0, y0, w, h in
-                                                 camera.grayCrop(from: buffer, x0: x0, y0: y0, width: w, height: h)
-                                             }) {
-                    return eye.TBaseCam
+                if let detected = ArucoEye.detect(downscaled: downscaled,
+                                                  fullWidth: fullW, fullHeight: fullH,
+                                                  calibration: calibration, markers: supported,
+                                                  planeZ: planeZ,
+                                                  cropProvider: { x0, y0, w, h in
+                                                      camera.grayCrop(from: buffer, x0: x0, y0: y0, width: w, height: h)
+                                                  }) {
+                    return detected
                 }
                 throw APIFailure(status: 0, message: "the base tag is not in the frame")
             }.value
-            anchor = M4.mul(tagPose, M4.invert(worldFromCamera))
+            anchor = M4.mul(eye.TBaseCam, M4.invert(worldFromCamera))
+            anchoredTagID = eye.id
+            anchoredTagMode = eye.mode
+            anchorSource = "tag"
             if !anchorLogged || manual {
                 anchorLogged = true
-                log("base anchored: ARKit tracking now carries the pose (re-anchors while the tag is visible)", .good)
+                log("base anchored (tag #\(eye.id) \(eye.mode)): ARKit tracking now carries the pose (re-anchors while a tag is visible)", .good)
             }
         } catch {
             if manual { log("anchor failed: \(error)", .bad) }
@@ -126,7 +135,7 @@ extension AppModel {
 
     /// The pose the band, the pins and the taps use right now: T_base_cam.
     var displayPose: Mat4? {
-        if cameraMode == "fixed" { return config?.TBaseCam }
+        if cameraMode == "fixed" { return config?.fixedPose(for: cameraKey) }
         guard let anchor, let frame = camera.currentFrame, camera.trackingIsNormal else { return nil }
         // A paused session keeps the last frame; do not trust a stale one.
         guard ProcessInfo.processInfo.systemUptime - frame.timestamp < 0.5 else { return nil }
@@ -206,8 +215,8 @@ extension AppModel {
         let config = try await loadConfig()
         let T: Mat4
         if cameraMode == "fixed" {
-            guard let rig = config.TBaseCam else {
-                throw APIFailure(status: 0, message: "fixed camera mode needs a fitted rig")
+            guard let rig = config.fixedPose(for: cameraKey) else {
+                throw APIFailure(status: 0, message: "fixed camera mode needs a fitted rig (\(cameraKey))")
             }
             T = rig
         } else {
@@ -422,7 +431,17 @@ extension AppModel {
 
     var reachLegend: (first: String, second: String, isNominal: Bool)? {
         guard let band = reachBand, let config else { return nil }
-        let label = cameraMode == "fixed" ? "fixed rig" : "ARKit + tag anchor"
+        let label: String
+        if cameraMode == "fixed" {
+            label = "fixed rig (\(cameraKey))"
+        } else if let tagID = anchoredTagID {
+            let modePart = anchoredTagMode.isEmpty ? "" : " \(anchoredTagMode)"
+            label = "ARKit + tag #\(tagID)\(modePart)"
+        } else if anchorSource == "depth" {
+            label = "ARKit + depth anchor"
+        } else {
+            label = "ARKit + tag anchor"
+        }
         let isTopDown = band.toolAxis == "x+"
         let nom = band.nominal
         let hasYellowInner = nom.map { band.inner < $0.inner - 0.005 } ?? false
@@ -451,12 +470,16 @@ extension AppModel {
         if config == nil { return reachError.isEmpty ? "reading the calibration…" : reachError }
         if reachBand == nil { return reachError.isEmpty ? "computing the reach band…" : reachError }
         if cameraMode == "fixed" {
-            return config?.TBaseCam == nil ? "no fixed rig fitted: fit one with Rig" : nil
+            return config?.fixedPose(for: cameraKey) == nil ? "no fixed rig fitted (\(cameraKey)): fit one with Rig" : nil
         }
         if let frame = camera.currentFrame, !camera.trackingIsNormal {
             return "ARKit tracking \(camera.trackingText(frame))"
         }
-        if anchor == nil { return "point the camera at the base tag to anchor" }
+        if anchor == nil {
+            return (config?.configuredMarkers().isEmpty ?? true)
+                ? "fit a fixed rig or configure a base tag"
+                : "point the camera at a base tag to anchor"
+        }
         return displayPose == nil ? "waiting for a fresh ARKit frame" : nil
     }
 

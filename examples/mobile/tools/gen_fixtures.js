@@ -71,6 +71,43 @@ for (const vec of [[0, 0, 0], [0.1, -0.2, 0.3], [2.9, 0.1, -0.2], [0, 3.14159, 0
   const back = Ar.rotationToVector(R);
   geometry.rodrigues.push({ vec, R, back, R2: Ar.rodrigues(back) });
 }
+{
+  const cam1 = G.makeCamera(calib, 810, 1440);
+  const cam2 = G.makeCamera(calib, 810, 1440);
+  const worldPt = [0.25, 0.05, 0.12];
+  function lookAtPose(pos, target) {
+    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const unit = (a) => { const n = Math.hypot(...a); return a.map((v) => v / n); };
+    const forward = unit(sub(target, pos));
+    const right = unit(cross(forward, [0, 0, 1]));
+    const down = cross(forward, right);
+    return [
+      [right[0], down[0], forward[0], pos[0]],
+      [right[1], down[1], forward[1], pos[1]],
+      [right[2], down[2], forward[2], pos[2]],
+      [0, 0, 0, 1],
+    ];
+  }
+  const poseT1 = lookAtPose([0.75, -0.45, 0.65], worldPt);
+  const poseT2 = lookAtPose([0.15, 0.65, 0.60], worldPt);
+  const px1 = G.project(cam1, G.matrixPose(poseT1), worldPt);
+  const px2 = G.project(cam2, G.matrixPose(poseT2), worldPt);
+  geometry.triangulate = {
+    pose1: poseT1,
+    pose2: poseT2,
+    worldPt,
+    px1: [px1.u, px1.v],
+    px2: [px2.u, px2.v],
+    ray1: G.rayBase(cam1, poseT1, px1.u, px1.v),
+    rays: G.triangulateRays(cam1, poseT1, px1.u, px1.v, cam2, poseT2, px2.u, px2.v),
+    tips: L.triangulateTips(
+      calib, poseT1, px1.u, px1.v, 810, 1440, 0,
+      calib, poseT2, px2.u, px2.v, 810, 1440, 0,
+      0.02
+    ),
+  };
+}
 fs.writeFileSync(path.join(OUT, "geometry.json"), JSON.stringify(geometry, null, 1));
 
 /* ----------------------------------------------------------------- arm */
@@ -108,31 +145,28 @@ fs.writeFileSync(path.join(OUT, "arm.json"), JSON.stringify(arm, null, 1));
 const marker = { size_m: 0.05, at: [0.14, 0.0, 0.06], yaw_deg: 180, id: 0, dictionary: "4x4_50" };
 const W = 810, H = 1440;
 
-function renderTag(cameraPos, lookHeight, merged) {
-  // Camera in front of the tag (normal side) and above the table.
-  const yaw = marker.yaw_deg * Math.PI / 180;
-  const normal = [Math.cos(yaw), Math.sin(yaw), 0];
+function renderTagForMarker(m, cameraOffset, lookHeight, merged) {
+  const base = Ar.baseFromMarker(m);
+  const Rm = base.rotation;
+  const normal = [Rm[0][2], Rm[1][2], Rm[2][2]];
   const position = [
-    marker.at[0] + normal[0] * cameraPos,
-    marker.at[1] + normal[1] * cameraPos,
-    marker.at[2] + lookHeight,
+    m.at[0] + cameraOffset[0],
+    m.at[1] + cameraOffset[1],
+    m.at[2] + lookHeight,
   ];
   const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
   const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
   const unit = (a) => { const n = Math.hypot(...a); return a.map((v) => v / n); };
-  const forward = unit(sub(marker.at, position));
+  const forward = unit(sub(m.at, position));
   const right = unit(cross(forward, [0, 0, 1]));
   const down = cross(forward, right);
   const R = [[right[0], down[0], forward[0]], [right[1], down[1], forward[1]], [right[2], down[2], forward[2]]];
   const T_base_cam = [[...R[0], position[0]], [...R[1], position[1]], [...R[2], position[2]], [0, 0, 0, 1]];
 
-  const up = [0, 0, 1];
-  const mright = cross(up, normal);
-  const Rm = [[mright[0], up[0], normal[0]], [mright[1], up[1], normal[1]], [mright[2], up[2], normal[2]]];
-
+  const bits = Ar.TAG_BITS_BY_ID[m.id || 0];
   const cam = G.makeCamera(calib, W, H);
   const gray = new Uint8Array(W * H);
-  const half = marker.size_m / 2;
+  const half = m.size_m / 2;
   for (let y = 0; y < H; y += 1) {
     for (let x = 0; x < W; x += 1) {
       const [xn, yn] = G.undistort(x + 0.5, y + 0.5, cam);
@@ -141,17 +175,17 @@ function renderTag(cameraPos, lookHeight, merged) {
       const denom = dir[0] * normal[0] + dir[1] * normal[1] + dir[2] * normal[2];
       let value = 170; // background
       if (Math.abs(denom) > 1e-9) {
-        const rel = sub(marker.at, position);
+        const rel = sub(m.at, position);
         const t = (rel[0] * normal[0] + rel[1] * normal[1] + rel[2] * normal[2]) / denom;
         if (t > 0) {
-          const p = [position[0] + t * dir[0] - marker.at[0], position[1] + t * dir[1] - marker.at[1], position[2] + t * dir[2] - marker.at[2]];
+          const p = [position[0] + t * dir[0] - m.at[0], position[1] + t * dir[1] - m.at[1], position[2] + t * dir[2] - m.at[2]];
           // into marker frame: Rm^T p
           const mx = Rm[0][0] * p[0] + Rm[1][0] * p[1] + Rm[2][0] * p[2];
           const my = Rm[0][1] * p[0] + Rm[1][1] * p[1] + Rm[2][1] * p[2];
           if (Math.abs(mx) <= half && Math.abs(my) <= half) {
-            const col = Math.min(5, Math.floor((mx + half) / marker.size_m * 6));
-            const row = Math.min(5, Math.floor((half - my) / marker.size_m * 6));
-            value = Ar.TAG_BITS[row][col] ? 30 : 220;
+            const col = Math.min(5, Math.floor((mx + half) / m.size_m * 6));
+            const row = Math.min(5, Math.floor((half - my) / m.size_m * 6));
+            value = bits[row][col] ? 30 : 220;
           } else if (Math.abs(mx) <= half * 1.6 && Math.abs(my) <= half * 1.6) {
             value = 235; // paper margin
           } else if (merged && my < -half * 1.6 && my > -half * 4 && Math.abs(mx) <= half * 1.6) {
@@ -165,20 +199,25 @@ function renderTag(cameraPos, lookHeight, merged) {
   return { gray, T_base_cam };
 }
 
-function fixtureFor(name, dist, height, merged) {
-  const { gray, T_base_cam } = renderTag(dist, height, merged);
+function fixtureFor(name, dist, height, merged, markerOverride, camOffsetOverride, allowedIds) {
+  const m = markerOverride || marker;
+  const yaw = (m.yaw_deg || 0) * Math.PI / 180;
+  const offset = camOffsetOverride || [Math.cos(yaw) * dist, Math.sin(yaw) * dist];
+  const { gray, T_base_cam } = renderTagForMarker(m, offset, height, merged);
   const rgba = Buffer.alloc(W * H * 4);
   for (let i = 0; i < gray.length; i += 1) {
     rgba[4 * i] = gray[i]; rgba[4 * i + 1] = gray[i]; rgba[4 * i + 2] = gray[i]; rgba[4 * i + 3] = 255;
   }
-  const found = Ar.detectFrame(rgba, W, H);
+  const ids = allowedIds || [0, 1];
+  const found = Ar.detectFrame(rgba, W, H, null, ids);
   if (!found) throw new Error(name + ": JS detector found nothing");
-  const pose = Ar.poseFromCorners(found.corners, calib, marker, 0);
+  const pose = Ar.poseFromCorners(found.corners, calib, m, 0);
   if (!pose) throw new Error(name + ": JS pose solve failed");
   fs.writeFileSync(path.join(OUT, name + ".gray"), Buffer.from(gray));
   const meta = {
-    width: W, height: H, calibration: calib, marker, planeZ: 0,
+    width: W, height: H, calibration: calib, marker: m, allowed_ids: ids, planeZ: 0,
     true_T_base_cam: T_base_cam,
+    detect_id: found.id,
     detect_corners: found.corners,
     pose: pose,
   };
@@ -216,7 +255,7 @@ function fixtureFor(name, dist, height, merged) {
     }
   }
   fs.writeFileSync(path.join(OUT, name + ".json"), JSON.stringify(meta, null, 1));
-  console.log(name, "corners", found.corners.map((c) => c.map((v) => v.toFixed(1))),
+  console.log(name, "id", found.id, "corners", found.corners.map((c) => c.map((v) => v.toFixed(1))),
     "rms", pose.rms.toFixed(3),
     "camZ", pose.T_base_cam[2][3].toFixed(3),
     "true camZ", T_base_cam[2][3].toFixed(3));
@@ -225,6 +264,12 @@ function fixtureFor(name, dist, height, merged) {
 fixtureFor("tag_front", 0.8, 0.45, false);
 fixtureFor("tag_merged", 0.6, 0.3, true);
 fixtureFor("tag_oblique", 1.2, 0.75, false);
+fixtureFor("tag_id1_vertical", 0.75, 0.4, false,
+  { size_m: 0.05, at: [-0.08, 0.12, 0.06], yaw_deg: 90, id: 1, dictionary: "4x4_50", mode: "vertical" },
+  null, [0, 1]);
+fixtureFor("tag_id2_flat", 0.6, 0.55, false,
+  { size_m: 0.06, at: [0.22, -0.05, 0.0], yaw_deg: 30, id: 2, dictionary: "4x4_50", mode: "flat" },
+  [0.45, -0.25], [0, 1, 2]);
 
 /* ------------------------------------------------------------ depth fit */
 // Synthetic LiDAR scenes: sample the arm's capsule surfaces using the REAL

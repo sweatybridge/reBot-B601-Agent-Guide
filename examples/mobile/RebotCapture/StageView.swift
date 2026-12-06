@@ -41,7 +41,7 @@ struct StageView: View {
             Spacer()
             HStack {
                 Spacer()
-                Text("Tap Start camera, point at the base tag once to anchor, then tap the table to place numbered markers. ARKit tracking keeps the pose while the tag is out of view. Drag up or down on the preview to set the arm's height.")
+                Text("Tap Start streaming to publish this phone to /live. Tap the preview to place markers, or drag up/down to set height.")
                     .font(.system(size: 14))
                     .foregroundColor(Theme.dim)
                     .multilineTextAlignment(.center)

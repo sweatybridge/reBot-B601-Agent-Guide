@@ -66,14 +66,18 @@ final class AppModel: ObservableObject {
     private var lastLoggedHealthError = ""
     private var settingsProbeTask: Task<Void, Never>?
 
-    // camera / mode
+    // camera / mode / stream slot
     @Published var cameraOn = false
     @Published var starting = false
     @Published var cameraMode = "handheld"
+    @Published var cameraKey: String = SettingsStore.loadCameraSlot()
 
     // base anchor: T_base_world, from the ArUco solve against one ARFrame
     // (or the LiDAR depth fit, AppModel+Depth.swift)
     @Published var anchor: Mat4?
+    @Published var anchoredTagID: Int?
+    @Published var anchoredTagMode = ""
+    @Published var anchorSource = ""
     @Published var depthTapPending = false
     @Published var reanchoring = false
     var reanchorTask: Task<Void, Never>?
@@ -190,6 +194,10 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var whipEndpointName: String { cameraKey == "cam2" ? "whip2" : "whip" }
+    var whipEndpointPath: String { cameraKey == "cam2" ? "/whip2" : "/whip" }
+    var liveUnavailable: Bool { (health?.whipDisabled(for: cameraKey) ?? false) && liveState == "off" }
+
     var needsSetup: Bool { settings.baseURL == nil }
 
     // MARK: health loop
@@ -204,11 +212,11 @@ final class AppModel: ObservableObject {
         do {
             let data = try await api.health()
             health = data
-            if !modeInitialized, let mode = data.mode {
+            if !modeInitialized, let mode = data.effectiveMode(for: cameraKey) {
                 modeInitialized = true
                 setCameraMode(mode, announce: false)
             }
-            let fingerprint = data.rig?.fingerprint ?? ""
+            let fingerprint = data.rigInfo(for: cameraKey)?.fingerprint ?? ""
             if rigFingerprint == nil {
                 rigFingerprint = fingerprint
             } else if fingerprint != rigFingerprint {
@@ -265,19 +273,70 @@ final class AppModel: ObservableObject {
         clearMarkers()
     }
 
-    // MARK: camera start
+    // MARK: camera slot & start / stop
 
-    func startCamera() async {
+    func selectCameraSlot(_ nextSlot: String) async {
+        let normalized = nextSlot == "cam2" ? "cam2" : "cam1"
+        guard normalized != cameraKey else { return }
+        guard !busy else { return log("wait for the sequence to finish", .warn) }
+        let wasPublishing = whip.active
+        if wasPublishing {
+            await stopLive()
+        }
+        cameraKey = normalized
+        SettingsStore.saveCameraSlot(normalized)
+        modeInitialized = false
+        rigFingerprint = nil
+        invalidateConfig()
+        if cameraOn, let size = camera.frameSize {
+            await publishOrientation(angle: CameraController.interfaceAngle(), size: [size.width, size.height])
+        }
+        if reachOn {
+            await applyReach()
+        }
+        log("stream slot set to \(cameraKey) (\(whipEndpointPath))", .good)
+        Task { await probeHostNow() }
+        if wasPublishing {
+            await startLive()
+        }
+    }
+
+    func stopCamera() async {
+        guard !busy else { return log("wait for the sequence to finish", .warn) }
+        clearMarkers()
+        await stopLive()
+        stopReanchorLoop()
+        camera.stop()
+        cameraOn = false
+        anchor = nil
+        anchoredTagID = nil
+        anchoredTagMode = ""
+        anchorSource = ""
+        anchorLogged = false
+        depthTapPending = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        log("camera stopped")
+    }
+
+    func restartCamera() async {
+        guard !busy else { return log("wait for the sequence to finish", .warn) }
+        await startCamera(autoPublish: whip.active)
+    }
+
+    func startCamera(autoPublish: Bool = true) async {
         guard !busy else { return log("wait for the sequence to finish", .warn) }
         starting = true
         defer { starting = false }
         if cameraOn {
             clearMarkers()
-            await whip.stop(api: api)
+            await stopLive()
             stopReanchorLoop()
             camera.stop()
             cameraOn = false
             anchor = nil
+            anchoredTagID = nil
+            anchoredTagMode = ""
+            anchorSource = ""
             anchorLogged = false
             depthTapPending = false
         }
@@ -291,8 +350,12 @@ final class AppModel: ObservableObject {
             }
             startReanchorLoop()
             if reachOn { await applyReach() }
+            if autoPublish && !(health?.whipDisabled(for: cameraKey) ?? false) && api != nil {
+                await startLive()
+            }
         } catch {
             cameraOn = false
+            UIApplication.shared.isIdleTimerDisabled = false
             log("\(error)", .bad)
         }
     }
@@ -300,8 +363,8 @@ final class AppModel: ObservableObject {
     private func publishOrientation(angle: Int, size: [Int]) async {
         guard let api else { return }
         do {
-            try await api.publishOrientation(angle: angle, size: size)
-            log("orientation published: \(angle) deg, \(size[0])x\(size[1])")
+            try await api.publishOrientation(camera: cameraKey, angle: angle, size: size)
+            log("orientation published (\(cameraKey)): \(angle) deg, \(size[0])x\(size[1])")
         } catch {
             log("could not publish the orientation: \(error)", .warn)
         }
@@ -589,26 +652,40 @@ final class AppModel: ObservableObject {
 
     // MARK: live preview
 
-    func toggleLive() async {
+    func startLive() async {
         guard cameraOn else { return log("start the camera before publishing", .warn) }
         guard let api else { return log("set the host first", .warn) }
-        if whip.active {
-            await whip.stop(api: api)
-            liveState = "off"
-            return
-        }
-        if health?.whip == "" {
+        guard !whip.active else { return }
+        if health?.whipDisabled(for: cameraKey) ?? false {
             return log("live preview is disabled on the host", .warn)
         }
+        let slot = cameraKey
+        let endpointName = whipEndpointName
+        let endpointPath = whipEndpointPath
         liveState = "starting"
         do {
-            try await whip.start(api: api)
-            log("publishing live preview to the host", .good)
+            try await whip.start(api: api, endpoint: endpointName)
+            log("publishing live preview to the host (\(slot) -> \(endpointPath))", .good)
         } catch {
             liveState = "off"
             log("live preview: \(error)", .warn)
             await whip.stop(api: api)
         }
+    }
+
+    func stopLive() async {
+        await whip.stop(api: api)
+        liveState = "off"
+    }
+
+    func toggleLive() async {
+        guard cameraOn else { return log("start the camera before publishing", .warn) }
+        guard api != nil else { return log("set the host first", .warn) }
+        if whip.active {
+            await stopLive()
+            return
+        }
+        await startLive()
     }
 
     private func liveStateChanged(_ state: String) {

@@ -57,8 +57,9 @@ struct SettingsView: View {
                             .foregroundColor(Theme.warn)
                     }
                     if let health = model.health {
-                        LabeledContent("Mode", value: health.mode ?? "-")
-                        LabeledContent("Rig", value: health.rig?.fingerprint ?? "none")
+                        LabeledContent("Stream slot", value: model.cameraKey == "cam2" ? "Cam 2 (/whip2)" : "Cam 1 (/whip)")
+                        LabeledContent("Mode", value: health.effectiveMode(for: model.cameraKey) ?? "-")
+                        LabeledContent("Rig", value: health.rigInfo(for: model.cameraKey)?.fingerprint ?? "none")
                         LabeledContent("Execute", value: (health.execute ?? false) ? "enabled" : "off")
                     }
                     Button("Test connection") {

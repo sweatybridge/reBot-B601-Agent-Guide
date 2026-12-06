@@ -12,9 +12,27 @@ public struct RigInfo: Codable, Equatable {
     public var fingerprint: String?
 }
 
+/// Per-camera slot payload under `/reach.json`'s `cameras` object (`cam1`, `cam2`).
+public struct CameraReachConfig: Codable {
+    public var mode: String?
+    public var whip: String?
+    public var whep: String?
+    public var calibration: Calibration?
+    public var streamTurn: StreamTurn?
+    public var TBaseCam: Mat4?
+    public var rig: RigInfo?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, whip, whep, calibration, rig
+        case streamTurn = "stream_turn"
+        case TBaseCam = "T_base_cam"
+    }
+}
+
 /// GET /reach.json
 public struct ReachConfig: Codable {
     public var ok: Bool?
+    public var camera: String?
     public var mode: String?
     public var toolAxis: String?
     public var planeZ: Double
@@ -24,13 +42,15 @@ public struct ReachConfig: Codable {
     public var verticalMinZ: Double?
     public var tipM: Double
     public var marker: MarkerConfig?
+    public var markers: [MarkerConfig]?
     public var calibration: Calibration
     public var streamTurn: StreamTurn?
     public var TBaseCam: Mat4?
     public var rig: RigInfo?
+    public var cameras: [String: CameraReachConfig]?
 
     enum CodingKeys: String, CodingKey {
-        case ok, mode
+        case ok, camera, mode
         case toolAxis = "tool_axis"
         case planeZ = "plane_z"
         case hoverM = "hover_m"
@@ -38,11 +58,47 @@ public struct ReachConfig: Codable {
         case minZ = "min_z"
         case verticalMinZ = "vertical_min_z"
         case tipM = "tip_m"
-        case marker, calibration
+        case marker, markers, calibration
         case streamTurn = "stream_turn"
         case TBaseCam = "T_base_cam"
-        case rig
+        case rig, cameras
     }
+
+    public func cameraSlot(_ cameraKey: String) -> CameraReachConfig? {
+        cameras?[cameraKey]
+    }
+
+    public func fixedPose(for cameraKey: String) -> Mat4? {
+        if let pose = cameras?[cameraKey]?.TBaseCam { return pose }
+        return cameraKey == "cam1" ? TBaseCam : nil
+    }
+
+    public func calibration(for cameraKey: String) -> Calibration {
+        cameras?[cameraKey]?.calibration ?? calibration
+    }
+
+    public func streamTurn(for cameraKey: String) -> StreamTurn? {
+        cameras?[cameraKey]?.streamTurn ?? (cameraKey == "cam1" ? streamTurn : nil)
+    }
+
+    /// Configured base markers: prefers multi-tag `markers`, falling back to legacy `marker`.
+    public func configuredMarkers() -> [MarkerConfig] {
+        if let markers, !markers.isEmpty {
+            return markers.filter { $0.at.count == 3 }
+        }
+        if let marker, marker.at.count == 3 {
+            return [marker]
+        }
+        return []
+    }
+}
+
+/// Per-camera slot status under `/health`'s `cameras` object (`cam1`, `cam2`).
+public struct CameraHealth: Codable, Equatable {
+    public var mode: String?
+    public var whip: String?
+    public var whep: String?
+    public var rig: Bool?
 }
 
 /// GET /health (the fields phone.html reads).
@@ -50,8 +106,13 @@ public struct Health: Codable {
     public var ok: Bool?
     public var latest: String?
     public var whip: String?
+    public var whip2: String?
     public var mode: String?
     public var rig: RigInfo?
+    public var rig2: RigInfo?
+    public var cameras: [String: CameraHealth]?
+    public var markers: [MarkerConfig]?
+    public var markersCount: Int?
     public var planeZ: Double?
     public var hoverM: Double?
     public var verticalHoverM: Double?
@@ -61,13 +122,32 @@ public struct Health: Codable {
     public var streamTurn: StreamTurn?
 
     enum CodingKeys: String, CodingKey {
-        case ok, latest, whip, mode, rig, execute
+        case ok, latest, whip, whip2, mode, rig, rig2, cameras, markers, execute
+        case markersCount = "markers_count"
         case planeZ = "plane_z"
         case hoverM = "hover_m"
         case verticalHoverM = "vertical_hover_m"
         case minZ = "min_z"
         case verticalMinZ = "vertical_min_z"
         case streamTurn = "stream_turn"
+    }
+
+    public func effectiveMode(for cameraKey: String) -> String? {
+        cameras?[cameraKey]?.mode ?? mode
+    }
+
+    public func rigInfo(for cameraKey: String) -> RigInfo? {
+        cameraKey == "cam2" ? rig2 : rig
+    }
+
+    public func whipDisabled(for cameraKey: String) -> Bool {
+        if let slotWhip = cameras?[cameraKey]?.whip {
+            return slotWhip.isEmpty
+        }
+        if cameraKey == "cam2", let whip2 {
+            return whip2.isEmpty
+        }
+        return whip == ""
     }
 }
 

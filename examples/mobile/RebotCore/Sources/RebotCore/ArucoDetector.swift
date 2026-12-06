@@ -1,6 +1,6 @@
 /* Browser-side ArUco detection, ported 1:1 from web/aruco.js.
  *
- * Finds the printed 4x4_50 id 0 tag: adaptive threshold -> connected black
+ * Finds printed 4x4_50 tags (IDs 0..7): adaptive threshold -> connected black
  * components -> convex hull -> four sharpest corners -> 6x6 module decode ->
  * subpixel edge refinement at full resolution.
  */
@@ -29,6 +29,7 @@ public struct GrayImage {
 }
 
 public struct TagDetection {
+    public var id: Int
     public var corners: [(Double, Double)]   // TL, TR, BR, BL after the decode shift
     public var errors: Int
     public var area: Int
@@ -36,16 +37,43 @@ public struct TagDetection {
 }
 
 public enum ArucoDetector {
-    // 4x4_50, id 0: six modules across, including the one-module black border.
-    // 1 is black. Kept in step with `base_marker.marker_grid()`.
-    public static let tagBits: [[Int]] = [
-        [1, 1, 1, 1, 1, 1],
-        [1, 0, 1, 0, 0, 1],
-        [1, 1, 0, 1, 0, 1],
-        [1, 1, 1, 0, 0, 1],
-        [1, 1, 1, 0, 1, 1],
-        [1, 1, 1, 1, 1, 1],
+    // 4x4_50 bitmaps for IDs 0..7: six modules across, including the one-module
+    // black border (1 is black). Extracted from OpenCV `base_marker.marker_grid()`.
+    public static let tagBitsById: [Int: [[Int]]] = [
+        0: [
+            [1, 1, 1, 1, 1, 1], [1, 0, 1, 0, 0, 1], [1, 1, 0, 1, 0, 1],
+            [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+        ],
+        1: [
+            [1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1], [1, 0, 0, 0, 0, 1],
+            [1, 0, 1, 1, 0, 1], [1, 0, 1, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+        ],
+        2: [
+            [1, 1, 1, 1, 1, 1], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1],
+            [1, 1, 1, 0, 1, 1], [1, 0, 0, 1, 0, 1], [1, 1, 1, 1, 1, 1],
+        ],
+        3: [
+            [1, 1, 1, 1, 1, 1], [1, 0, 1, 1, 0, 1], [1, 0, 1, 1, 0, 1],
+            [1, 1, 0, 1, 1, 1], [1, 1, 0, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+        ],
+        4: [
+            [1, 1, 1, 1, 1, 1], [1, 1, 0, 1, 0, 1], [1, 1, 0, 1, 1, 1],
+            [1, 0, 1, 1, 0, 1], [1, 0, 0, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+        ],
+        5: [
+            [1, 1, 1, 1, 1, 1], [1, 1, 0, 0, 0, 1], [1, 0, 1, 1, 0, 1],
+            [1, 0, 0, 1, 1, 1], [1, 0, 0, 1, 0, 1], [1, 1, 1, 1, 1, 1],
+        ],
+        6: [
+            [1, 1, 1, 1, 1, 1], [1, 0, 1, 1, 0, 1], [1, 0, 0, 0, 1, 1],
+            [1, 1, 1, 0, 1, 1], [1, 0, 0, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+        ],
+        7: [
+            [1, 1, 1, 1, 1, 1], [1, 0, 0, 1, 1, 1], [1, 1, 0, 1, 1, 1],
+            [1, 0, 0, 0, 0, 1], [1, 1, 1, 0, 1, 1], [1, 1, 1, 1, 1, 1],
+        ],
     ]
+    public static let tagBits: [[Int]] = tagBitsById[0]!
     static let modules = 6
 
     /* ------------------------------------------------------------ threshold */
@@ -282,13 +310,21 @@ public enum ArucoDetector {
     }
 
     struct Decoded {
+        var id: Int
         var corners: [(Double, Double)]
         var errors: Int
         var shift: Int
         var contrast: Double
     }
 
-    static func decodeQuad(_ gray: GrayImage, quad: [(Double, Double)]) -> Decoded? {
+    static func decodeQuad(_ gray: GrayImage, quad: [(Double, Double)], allowedIds: [Int]? = nil) -> Decoded? {
+        let ids: [Int]
+        if let allowedIds, !allowedIds.isEmpty {
+            ids = allowedIds.filter { tagBitsById[$0] != nil }
+        } else {
+            ids = [0, 1]
+        }
+        var best: Decoded?
         for shift in 0..<4 {
             let corners = [quad[shift % 4], quad[(shift + 1) % 4], quad[(shift + 2) % 4], quad[(shift + 3) % 4]]
             guard let h = homographyUnitToQuad(corners) else { continue }
@@ -307,24 +343,32 @@ public enum ArucoDetector {
             }
             if high - low < 35 { continue }
             let threshold = (low + high) / 2
-            var errors = 0
             var borderErrors = 0
             for row in 0..<modules {
                 for column in 0..<modules {
-                    let black = values[row * modules + column] < threshold ? 1 : 0
                     let border = row == 0 || row == modules - 1 || column == 0 || column == modules - 1
-                    if border {
-                        if black == 0 { borderErrors += 1 }
-                    } else if black != tagBits[row][column] {
-                        errors += 1
+                    if border && !(values[row * modules + column] < threshold) { borderErrors += 1 }
+                }
+            }
+            if borderErrors != 0 { continue }
+            for id in ids {
+                guard let pattern = tagBitsById[id] else { continue }
+                var errors = 0
+                for row in 1..<(modules - 1) {
+                    for column in 1..<(modules - 1) {
+                        let black = values[row * modules + column] < threshold ? 1 : 0
+                        if black != pattern[row][column] { errors += 1 }
+                    }
+                }
+                if errors <= 1 {
+                    if best == nil || errors < best!.errors {
+                        best = Decoded(id: id, corners: corners, errors: errors, shift: shift, contrast: high - low)
+                        if errors == 0 { return best }
                     }
                 }
             }
-            if borderErrors == 0 && errors <= 1 {
-                return Decoded(corners: corners, errors: errors, shift: shift, contrast: high - low)
-            }
         }
-        return nil
+        return best
     }
 
     /* -------------------------------------------------------- subpixel edges */
@@ -447,7 +491,7 @@ public enum ArucoDetector {
 
     /* -------------------------------------------------------------- pipeline */
 
-    static func detectGray(_ gray: GrayImage, erodePixels: Int) -> TagDetection? {
+    static func detectGray(_ gray: GrayImage, erodePixels: Int, allowedIds: [Int]? = nil) -> TagDetection? {
         let width = gray.width, height = gray.height
         let mask = blackMask(gray)
         let black = erodePixels > 0 ? erode(mask, width: width, height: height, iterations: erodePixels) : mask
@@ -468,26 +512,26 @@ public enum ArucoDetector {
             if boxWidth / boxHeight < 0.35 || boxWidth / boxHeight > 2.8 { continue }
             guard let hull = convexHull(item.points) else { continue }
             guard let quad = quadFromHull(hull) else { continue }
-            guard let decoded = decodeQuad(gray, quad: quad) else { continue }
-            let score = decoded.contrast + Double(item.area) * 0.01
+            guard let decoded = decodeQuad(gray, quad: quad, allowedIds: allowedIds) else { continue }
+            let score = decoded.contrast + Double(item.area) * 0.01 - Double(decoded.errors) * 30.0
             if best == nil || score > best!.score {
-                best = TagDetection(corners: decoded.corners, errors: decoded.errors, area: item.area, score: score)
+                best = TagDetection(id: decoded.id, corners: decoded.corners, errors: decoded.errors, area: item.area, score: score)
             }
         }
         // The tag's border can touch the black base at the paper edge; a
         // one-pixel erosion cuts that bridge. Clean image first.
         if best == nil && erodePixels == 0 {
-            if let retry = detectGray(gray, erodePixels: 1) { return retry }
+            if let retry = detectGray(gray, erodePixels: 1, allowedIds: allowedIds) { return retry }
         }
         return best
     }
 
     /// Corners in the pixels of the frame it was given; no pose solve.
-    public static func detectFrame(_ gray: GrayImage) -> TagDetection? {
-        detectGray(gray, erodePixels: 0)
+    public static func detectFrame(_ gray: GrayImage, allowedIds: [Int]? = nil) -> TagDetection? {
+        detectGray(gray, erodePixels: 0, allowedIds: allowedIds)
     }
 
-    public static func detectFrame(rgba: [UInt8], width: Int, height: Int) -> TagDetection? {
-        detectFrame(GrayImage(rgba: rgba, width: width, height: height))
+    public static func detectFrame(rgba: [UInt8], width: Int, height: Int, allowedIds: [Int]? = nil) -> TagDetection? {
+        detectFrame(GrayImage(rgba: rgba, width: width, height: height), allowedIds: allowedIds)
     }
 }

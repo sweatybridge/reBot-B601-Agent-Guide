@@ -23,6 +23,14 @@ final class SettingsStore: ObservableObject {
         caDER = UserDefaults.standard.data(forKey: "rebot.ca")
     }
 
+    static func loadCameraSlot() -> String {
+        UserDefaults.standard.string(forKey: "rebot.phone.cam") == "cam2" ? "cam2" : "cam1"
+    }
+
+    static func saveCameraSlot(_ slot: String) {
+        UserDefaults.standard.set(slot == "cam2" ? "cam2" : "cam1", forKey: "rebot.phone.cam")
+    }
+
     var baseURL: URL? {
         var text = hostURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return nil }

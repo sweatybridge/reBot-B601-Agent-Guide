@@ -216,4 +216,63 @@ public enum CameraGeometry {
             distance: distance,
             grazing: asin(min(1, abs(direction[2]))) * 180 / .pi)
     }
+
+    public struct RayBase: Equatable {
+        public var origin: Vec3
+        public var direction: Vec3
+    }
+
+    /// `rayBase`: unit ray in the arm base frame from camera origin through `(u, v)`.
+    public static func rayBase(camera: CameraIntrinsics, T: Mat4, u: Double, v: Double) throws -> RayBase {
+        let (x, y) = undistort(u: u, v: v, camera: camera)
+        let origin = M4.translation(T)
+        var direction = M3.vec(M4.rotation(T), [x, y, 1.0])
+        let norm = V3.norm(direction)
+        if !(norm > 1e-12) { throw GeometryError.message("degenerate tap ray") }
+        direction = V3.scale(direction, 1 / norm)
+        return RayBase(origin: origin, direction: direction)
+    }
+
+    public struct TriangulationHit: Equatable {
+        public var point: Vec3
+        public var skewM: Double
+        public var skewMm: Double
+        public var angleDeg: Double
+        public var depth1M: Double
+        public var depth2M: Double
+    }
+
+    /// `triangulateRays`: closest midpoint between two camera rays in the arm base frame.
+    public static func triangulateRays(
+        cam1: CameraIntrinsics, T1: Mat4, u1: Double, v1: Double,
+        cam2: CameraIntrinsics, T2: Mat4, u2: Double, v2: Double
+    ) throws -> TriangulationHit {
+        let r1 = try rayBase(camera: cam1, T: T1, u: u1, v: v1)
+        let r2 = try rayBase(camera: cam2, T: T2, u: u2, v: v2)
+        let w0 = V3.sub(r1.origin, r2.origin)
+        let b = V3.dot(r1.direction, r2.direction)
+        let d = V3.dot(r1.direction, w0)
+        let e = V3.dot(r2.direction, w0)
+        let denom = 1.0 - b * b
+        let angleDeg = acos(min(1.0, abs(b))) * 180.0 / .pi
+        if denom < 1e-4 || angleDeg < 3.0 {
+            throw GeometryError.message(String(format: "the two camera rays are nearly parallel (%.1f deg)", angleDeg))
+        }
+        let s = (b * e - d) / denom
+        let t = (e - b * d) / denom
+        if !(s > 0.05) || !(t > 0.05) {
+            throw GeometryError.message("triangulated point lies behind one of the cameras")
+        }
+        let p1 = V3.add(r1.origin, V3.scale(r1.direction, s))
+        let p2 = V3.add(r2.origin, V3.scale(r2.direction, t))
+        let skewM = V3.norm(V3.sub(p1, p2))
+        let mid: Vec3 = [0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]), 0.5 * (p1[2] + p2[2])]
+        return TriangulationHit(
+            point: mid,
+            skewM: skewM,
+            skewMm: skewM * 1000.0,
+            angleDeg: angleDeg,
+            depth1M: s,
+            depth2M: t)
+    }
 }

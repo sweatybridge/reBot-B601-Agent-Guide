@@ -13,6 +13,13 @@ enum Theme {
     static let bad = Color(red: 0xff / 255, green: 0x6b / 255, blue: 0x6b / 255)
     static let adjusted = Color(red: 0x56 / 255, green: 0xd4 / 255, blue: 0xff / 255)
     static let chipBG = Color(red: 0x1b / 255, green: 0x20 / 255, blue: 0x27 / 255)
+    static let primaryInk = Color(red: 0x04 / 255, green: 0x12 / 255, blue: 0x1f / 255)
+    static let segBG = Color(red: 0x0f / 255, green: 0x13 / 255, blue: 0x18 / 255)
+    static let segActiveBG = Color(red: 0x23 / 255, green: 0x30 / 255, blue: 0x42 / 255)
+    static let segActiveInk = Color(red: 0x7c / 255, green: 0xc0 / 255, blue: 0xff / 255)
+    static let stopBG = Color(red: 0x21 / 255, green: 0x15 / 255, blue: 0x18 / 255)
+    static let stopBorder = Color(red: 0x6b / 255, green: 0x2b / 255, blue: 0x2b / 255)
+    static let stopInk = Color(red: 0xff / 255, green: 0x9b / 255, blue: 0x9b / 255)
 }
 
 struct Chip: View {

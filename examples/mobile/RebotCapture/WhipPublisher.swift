@@ -14,6 +14,7 @@ final class WhipPublisher: NSObject, RTCPeerConnectionDelegate {
     private var adaptedSize: (Int, Int)?
     private let feedLock = NSLock()
     private(set) var sessionLocation: String?
+    private(set) var activeEndpoint: String = "whip"
 
     /// Connection state string for the Live chip.
     var onState: ((String) -> Void)?
@@ -26,8 +27,9 @@ final class WhipPublisher: NSObject, RTCPeerConnectionDelegate {
 
     var active: Bool { pc != nil }
 
-    func start(api: APIClient) async throws {
+    func start(api: APIClient, endpoint: String = "whip") async throws {
         guard pc == nil else { return }
+        activeEndpoint = endpoint
         let config = RTCConfiguration()
         config.iceServers = []
         config.sdpSemantics = .unifiedPlan
@@ -61,7 +63,7 @@ final class WhipPublisher: NSObject, RTCPeerConnectionDelegate {
         guard let sdp = connection.localDescription?.sdp else {
             throw APIFailure(status: 0, message: "no local SDP")
         }
-        let (answer, location) = try await api.whipOffer(sdp: sdp)
+        let (answer, location) = try await api.whipOffer(sdp: sdp, endpoint: endpoint)
         sessionLocation = location
         let remote = RTCSessionDescription(type: .answer, sdp: answer)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -108,6 +110,7 @@ final class WhipPublisher: NSObject, RTCPeerConnectionDelegate {
     func stop(api: APIClient?) async {
         let connection = pc
         let location = sessionLocation
+        let endpoint = activeEndpoint
         pc = nil
         feedLock.lock()
         source = nil
@@ -116,7 +119,7 @@ final class WhipPublisher: NSObject, RTCPeerConnectionDelegate {
         sessionLocation = nil
         connection?.close()
         if let location, let api {
-            await api.whipDelete(sessionPath: location)
+            await api.whipDelete(sessionPath: location, endpoint: endpoint)
         }
         DispatchQueue.main.async { self.onState?("off") }
     }

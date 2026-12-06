@@ -155,8 +155,12 @@ final class APIClient {
         return Array(q.prefix(6))
     }
 
-    func publishOrientation(angle: Int, size: [Int]) async throws {
-        let body = try JSONSerialization.data(withJSONObject: ["angle": angle, "size": size])
+    func publishOrientation(camera: String = "cam1", angle: Int, size: [Int]) async throws {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "camera": camera,
+            "angle": angle,
+            "size": size,
+        ])
         let (data, http) = try await request("orientation", method: "POST", contentType: "application/json", body: body)
         try checkOK(data, http)
     }
@@ -208,17 +212,24 @@ final class APIClient {
                          message: bodyError?.error ?? (text.isEmpty ? "server said \(http.statusCode)" : text))
     }
 
-    /// WHIP: POST the SDP offer, return the answer and the session Location.
-    func whipOffer(sdp: String) async throws -> (answer: String, location: String?) {
-        let (data, http) = try await request("whip", method: "POST", contentType: "application/sdp",
+    /// WHIP: POST the SDP offer to `/whip` or `/whip2`, return the answer and session Location.
+    func whipOffer(sdp: String, endpoint: String = "whip") async throws -> (answer: String, location: String?) {
+        let path = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let target = path.isEmpty ? "whip" : path
+        let (data, http) = try await request(target, method: "POST", contentType: "application/sdp",
                                              body: sdp.data(using: .utf8), timeout: 20)
-        try checkOK(data, http)
+        if !(200..<300).contains(http.statusCode) {
+            let detail = String(data: data.prefix(160), encoding: .utf8) ?? ""
+            throw APIFailure(status: http.statusCode, message: "/\(target) \(http.statusCode): \(detail)")
+        }
         return (String(data: data, encoding: .utf8) ?? "", http.value(forHTTPHeaderField: "Location"))
     }
 
-    func whipDelete(sessionPath: String) async {
+    func whipDelete(sessionPath: String, endpoint: String = "whip") async {
         let session = sessionPath.split(separator: "/").last.map(String.init) ?? ""
         guard !session.isEmpty else { return }
-        _ = try? await request("whip/\(session)", method: "DELETE", timeout: 10)
+        let path = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let base = path.isEmpty ? "whip" : path
+        _ = try? await request("\(base)/\(session)", method: "DELETE", timeout: 10)
     }
 }

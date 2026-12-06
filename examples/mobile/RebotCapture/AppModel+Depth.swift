@@ -55,6 +55,9 @@ extension AppModel {
                 throw APIFailure(status: 0, message: result.reason ?? "the depth fit refused")
             }
             anchor = T
+            anchoredTagID = nil
+            anchoredTagMode = ""
+            anchorSource = "depth"
             anchorLogged = true
             log(String(format: "depth anchor set: rms %.1f mm, %d points, %d links — coarse; re-anchor on the tag when visible",
                        result.rms * 1000, result.inliers, result.linksCovered), .good)
