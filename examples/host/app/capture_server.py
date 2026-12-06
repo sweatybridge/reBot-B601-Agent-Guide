@@ -4418,8 +4418,7 @@ def marker_from_still(app, frame, q=None, commit=True, camera_key="cam1", turn_o
         calibration_path = _resolve_cam_calibration(app, cam_key)
         base = calib_mod.load(calibration_path)
         frame_size = (frame.shape[1], frame.shape[0])
-        swapped = calib_mod.swapped_shape(base.image_size, frame_size)
-        if turn_override is not None and swapped == (int(turn_override) % 2 == 1):
+        if turn_override is not None and calib_mod.swapped_shape(base.image_size, frame_size) == (int(turn_override) % 2 == 1):
             turn = int(turn_override) % 4
         else:
             turn = stream_turn(app, base, frame_size, camera_key=cam_key)
