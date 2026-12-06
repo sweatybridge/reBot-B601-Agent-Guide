@@ -204,7 +204,7 @@ public enum ArucoPose {
             }
             if !accepted {
                 damping *= 10
-                if damping > 100 { return nil }
+                if damping > 100 { break }
             }
         }
         return (M3.rodrigues(rvec), tvec, rms)

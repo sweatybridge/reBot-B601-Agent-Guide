@@ -801,7 +801,7 @@
       }
       if (!accepted) {
         damping *= 10;
-        if (damping > 100) return null;
+        if (damping > 100) break;
       }
     }
 
