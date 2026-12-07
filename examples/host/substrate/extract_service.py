@@ -34,12 +34,20 @@ import base64
 import binascii
 import json
 import os
+import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import cv2
 
+_APP_DIR = str((Path(__file__).resolve().parent.parent / "app"))
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
 import extract
+import media_safety
+import vlm_boundary
 
 
 def _frame_time(pos_ms, idx, fps):
@@ -72,6 +80,10 @@ def decode_window_frames(fragments, w0, w1):
             cap = cv2.VideoCapture(path)
             if not cap.isOpened():
                 raise ValueError("cannot open fragment seq=%s" % frag.get("seq"))
+            cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            if cap_w > 0 and cap_h > 0:
+                media_safety.validate_frame_dimensions(cap_w, cap_h)
             fps = cap.get(cv2.CAP_PROP_FPS)
             t0 = float(frag["t_start"])
             idx = 0
@@ -80,6 +92,8 @@ def decode_window_frames(fragments, w0, w1):
                 ok, frame = cap.read()
                 if not ok:
                     break
+                if idx == 0 and frame is not None:
+                    media_safety.validate_frame_dimensions(int(frame.shape[1]), int(frame.shape[0]))
                 t = t0 + _frame_time(pos_ms, idx, fps)
                 if w0 - extract._EDGE_TOL <= t <= w1 + extract._EDGE_TOL:
                     frames.append((t, frame))
@@ -130,9 +144,11 @@ def extract_holds(req):
             missed.append(window.get("index"))
             continue
         h, w = frame.shape[:2]
+        media_safety.validate_frame_dimensions(int(w), int(h))
         holds.append({"index": window.get("index"), "t": best_t, "score": choice["score"],
                       "frame_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
-                      "width": w, "height": h})
+                      "width": w, "height": h,
+                      "black_frame": bool(media_safety.is_black_frame(frame))})
     return {"holds": holds, "missed": missed}
 
 
@@ -157,10 +173,13 @@ def make_handler():
                 self._send(404, {"error": "not found"})
                 return
             try:
+                if (self.headers.get("Transfer-Encoding") or "").strip():
+                    raise ValueError("chunked transfer encoding is not supported")
                 length = int(self.headers.get("Content-Length", 0))
                 if length < 0 or length > 32 * 1024 * 1024:
                     raise ValueError("invalid content length")
-                req = json.loads(self.rfile.read(length) or b"{}")
+                raw_body = self.rfile.read(length) if length > 0 else b"{}"
+                req = vlm_boundary.strict_json_loads(raw_body, max_bytes=32 * 1024 * 1024)
                 if not isinstance(req, dict):
                     raise TypeError("body must be object")
                 for key in ("fragments", "samples", "windows"):

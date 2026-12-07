@@ -36,18 +36,32 @@ import math
 _EDGE_TOL = 1e-6
 
 
+def _finite_float(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
 def joint_speeds(samples):
     """Per-sample max joint speed (rad/s) from the meas trajectory.
 
-    Central difference in the interior, one-sided at the ends; a zero-length
-    interval reads as still (0.0), never a divide-by-zero. Returns a list of
-    `(t, vmax)` aligned with `samples` (t in the samples' own clock).
+    Central difference in the interior, one-sided at the ends. Non-positive
+    ``dt`` or non-finite (NaN/Inf) timestamps/positions fail closed as
+    ``math.inf`` so corrupted or stalled telemetry is never mistaken for a
+    still pose. Returns a list of ``(t, vmax)`` aligned with ``samples``.
     """
     n = len(samples)
     out = []
     for i in range(n):
+        ti = _finite_float(samples[i].get("t"))
         if n < 2:
-            out.append((float(samples[i]["t"]), 0.0))
+            meas = samples[i].get("meas") or []
+            ok = ti is not None and all(_finite_float(x) is not None for x in meas)
+            out.append((ti if ti is not None else float("nan"), 0.0 if ok else float("inf")))
             continue
         if i == 0:
             a, b = samples[0], samples[1]
@@ -55,13 +69,31 @@ def joint_speeds(samples):
             a, b = samples[n - 2], samples[n - 1]
         else:
             a, b = samples[i - 1], samples[i + 1]
-        dt = float(b["t"]) - float(a["t"])
+        ta = _finite_float(a.get("t"))
+        tb = _finite_float(b.get("t"))
+        mi = samples[i].get("meas") or []
+        if ti is None or ta is None or tb is None or not mi or any(_finite_float(x) is None for x in mi):
+            out.append((ti if ti is not None else float("nan"), float("inf")))
+            continue
+        dt = tb - ta
         if dt <= 1e-9:
-            v = 0.0
+            v = float("inf")
         else:
-            ma, mb = a["meas"], b["meas"]
-            v = max(abs(float(mb[j]) - float(ma[j])) for j in range(len(ma))) / dt
-        out.append((float(samples[i]["t"]), v))
+            ma, mb = a.get("meas") or [], b.get("meas") or []
+            if not ma or len(ma) != len(mb):
+                v = float("inf")
+            else:
+                diffs = []
+                valid = True
+                for j in range(len(ma)):
+                    va = _finite_float(ma[j])
+                    vb = _finite_float(mb[j])
+                    if va is None or vb is None:
+                        valid = False
+                        break
+                    diffs.append(abs(vb - va))
+                v = (max(diffs) / dt) if (valid and diffs) else float("inf")
+        out.append((ti, v))
     return out
 
 
@@ -98,9 +130,16 @@ def select_hold_frame(frame_times, samples, window, t_offset=0.0):
         w0, w1 = w1, w0
     mid = 0.5 * (w0 + w1)
     speeds = joint_speeds(samples)
-    times = [t + t_offset for t, _ in speeds]
-    vals = [v for _, v in speeds]
-    cands = [float(tf) for tf in frame_times if w0 - _EDGE_TOL <= tf <= w1 + _EDGE_TOL]
+    times = []
+    vals = []
+    for t_s, v_s in speeds:
+        if math.isfinite(t_s):
+            times.append(t_s + t_offset)
+            vals.append(v_s)
+    cands = [
+        float(tf) for tf in frame_times
+        if _finite_float(tf) is not None and w0 - _EDGE_TOL <= float(tf) <= w1 + _EDGE_TOL
+    ]
     if not cands:
         return None
 
@@ -108,7 +147,9 @@ def select_hold_frame(frame_times, samples, window, t_offset=0.0):
         return (_speed_at(tf, times, vals), abs(tf - mid), tf)
 
     best = min(cands, key=key)
-    return {"t": best, "score": _speed_at(best, times, vals),
+    raw_score = _speed_at(best, times, vals)
+    score = raw_score if math.isfinite(raw_score) else None
+    return {"t": best, "score": score,
             "midpoint": mid, "window": [w0, w1]}
 
 

@@ -19,10 +19,12 @@ on:
   push:
     paths:
       - "examples/host/**"
+      - "skills/batch-validation/**"
       - ".github/workflows/host.yml"
   pull_request:
     paths:
       - "examples/host/**"
+      - "skills/batch-validation/**"
       - ".github/workflows/host.yml"
 
 permissions:
@@ -102,5 +104,7 @@ jobs:
           assert loaded.fingerprint == loaded_rig.calib_fingerprint
           print("ok  synthetic rig fixture -> %s" % calib_dir)
           PY
+      - name: Run P0/P1 hardening unit tests
+        run: python tests/test_hflow_hardening.py
       - name: Run the offline selftest
         run: python tests/selftest.py

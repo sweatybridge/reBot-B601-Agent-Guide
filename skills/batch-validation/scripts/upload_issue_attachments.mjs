@@ -19,16 +19,17 @@ import path from "node:path";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseArgs(argv) {
-  const out = { repo: "sweatybridge/reBot-B601-Agent-Guide" };
+  const out = { repo: "sweatybridge/reBot-B601-Agent-Guide", force: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--issue") out.issue = argv[++i];
     else if (a === "--repo") out.repo = argv[++i];
     else if (a === "--manifest") out.manifest = argv[++i];
     else if (a === "--export-dir") out.exportDir = argv[++i];
+    else if (a === "--force") out.force = true;
   }
   if (!out.issue || !out.manifest || !out.exportDir) {
-    console.error("Usage: upload_issue_attachments.mjs --issue <N> --manifest <json> --export-dir <dir> [--repo owner/name]");
+    console.error("Usage: upload_issue_attachments.mjs --issue <N> --manifest <json> --export-dir <dir> [--repo owner/name] [--force]");
     process.exit(2);
   }
   return out;
@@ -110,6 +111,7 @@ async function main() {
   const zipPath = path.join(args.exportDir, bundleName);
   if (!fs.existsSync(zipPath)) throw new Error("Missing metadata zip: " + zipPath);
 
+  const MAX_GITHUB_ATTACHMENT_BYTES = 10 * 1024 * 1024;
   const files = [["zip", zipPath, bundleName]];
   for (const run of manifest.runs || []) {
     const slug = run.slug || `${run.key}-${run.exec_id}`;
@@ -117,6 +119,15 @@ async function main() {
     const mp4Path = path.join(args.exportDir, mp4Name);
     if (!fs.existsSync(mp4Path)) throw new Error("Missing recording: " + mp4Path);
     files.push([run.key, mp4Path, mp4Name]);
+  }
+  for (const [key, fpath, fname] of files) {
+    const size = fs.statSync(fpath).size;
+    if (size <= 0) throw new Error(`Attachment ${key} (${fname}) is empty`);
+    if (size >= MAX_GITHUB_ATTACHMENT_BYTES) {
+      throw new Error(
+        `Attachment ${key} (${fname}) is ${(size / (1024 * 1024)).toFixed(2)} MB (>= 10 MB GitHub limit); re-stitch with higher CRF before uploading.`
+      );
+    }
   }
 
   const portFile = path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "User Data", "DevToolsActivePort");
@@ -185,6 +196,10 @@ async function main() {
     if (!bodyTa) throw new Error("Could not open issue body editor (signed into GitHub in Chrome?). Textareas: " + JSON.stringify(taInfo));
     const taIdx = bodyTa.i;
     const origBody = await evalJS(cdp, sid, `document.querySelectorAll('textarea')[${taIdx}].value`);
+    if (!args.force && (origBody.includes(bundleName) || origBody.includes("### Repro Data Bundle"))) {
+      console.log(`Issue #${args.issue} already contains bundle/repro section; skipping upload (pass --force to append anyway).`);
+      return;
+    }
 
     await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }, sid);
     const urlRegex = /https:\/\/github\.com\/user-attachments\/(?:files|assets)\/[^\s)"'>]+/g;

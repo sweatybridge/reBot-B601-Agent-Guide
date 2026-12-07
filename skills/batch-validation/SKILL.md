@@ -7,7 +7,7 @@ description: >-
   publish a GitHub issue with the zip and individual video attachments via Chrome remote debugging.
   Use when the user asks for batch validation, multi-run physical pick-and-place evaluation,
   grading from recordings, or filing a bench evaluation GitHub issue with repro bundles and videos.
-version: 1.2.0
+version: 1.3.0
 ---
 
 # Batch Validation (B601-RS Physical Pick-and-Place)
@@ -53,7 +53,9 @@ filing a GitHub issue with native attachments (modeled on Issues `#10`, `#12`, `
    supply is off or e-stop is engaged — ask the user to power on before continuing.
 2. Grab a live frame from `rtsp://mediamtx:8554/phone` inside `rebot-capture-capture-1` into
    `/app/work/live_now.jpg`, inspect it with `read_file`, and verify base ArUco tag projection
-   error (`< 5 px`). Note that RTSP frames can arrive at either `1356x762` or `1920x1080`
+   error (`< 5 px`; multi-tag `4x4_50` IDs `0–7` flat/vertical supported). If a second fixed
+   camera (`phone2` / `extrinsics-cam2.json`) is configured on the bench, verify its stream too.
+   Note that RTSP frames can arrive at either `1356x762` or `1920x1080`
    depending on WebRTC ramp state — **always use normalized fractional coordinates**
    (`int(frac * fw)`, `int(frac * fh)`) for any HSV/pixel ROI rather than hardcoded 1080p pixels.
 3. Project candidate object centers at `z = 0.00`, `0.04`, `0.08 m` onto the image to verify
@@ -111,20 +113,28 @@ For **each** run:
    ```powershell
    Get-Content -Raw skills\batch-validation\scripts\extract_and_bundle.py | docker exec -i rebot-capture-capture-1 python - /app/work/batch_manifest.json
    ```
+   (Pass `--mcap` after the manifest path to also emit a canonical Foxglove/Rerun `.mcap` per run
+   validated by `mcap_export.doctor`.)
    This produces in `examples/host/work/export_batch/`:
    - `storyboard_<key>.jpg` (12-panel phase-aligned recording contact sheet per run, sequentially
-     decoded to avoid H.264 keyframe seek drift)
+     decoded with pixel-budget and black-frame checks to avoid H.264 keyframe seek drift)
    - `oracle_holds_all.jpg` (all oracle-extracted hold stills side-by-side)
-   - `<bundle_name>` (single `.zip` containing `summary.json` with `git_commit` and per-run
-     `motion_metrics`, `env/{rig_and_calibration,arm_config,sag_maps}.json`,
+   - `<bundle_name>` (atomically staged `.zip` with strict `allow_nan=False` JSON containing
+     `summary.json` with `git_commit`, deterministic 3-state `status` (`ok`/`quarantined`/`unverified`),
+     declarative `gate` outcomes + `gate-unevaluated:<metric>` tags, `video_metrics` (`black_frame_pct`),
+     per-run fail-closed `motion_metrics`, `env/{rig_and_calibration,arm_config,sag_maps}.json`,
      `oracle_holds_all.jpg`, and per-run `runs/<exec_id>/{metadata,execution,plan,telemetry,verdict,detect_request}.json`,
      extracted hold stills, storyboard, and optional post-exec still)
    - `raw_frags/<key>/seg_*.mp4` (raw MediaMTX fragments ready for stitching)
 3. Visually inspect `storyboard_<key>.jpg`, `oracle_holds_all.jpg`, and `after_<key>.jpg` with
-   `read_file` to grade every run honestly:
+   `read_file` to grade every run honestly alongside the deterministic gate output:
+   - Check each run's deterministic 3-state `status` (`ok`, `quarantined`, or `unverified`) and
+     `gate` tags first: never grade a run `PASS` if `status != "ok"` (e.g., `black_frame_pct >= 20%`,
+     `nan_step_count >= 1`, `witness_drift_px >= 10`, or `gate-unevaluated:<metric>`).
    - Verify `grasp_verification` (`source: "post_park"`, checking both `pick_departed` and
-     `place_arrived`) against the actual recording frames, and note whether the live mid-transit
-     guard (`_start_grasp_guard`) aborted or missed a nudged-object failure.
+     `place_arrived`) and motor-7 proprioceptive checks (`grasp_missed` / `edge_checks`) against
+     the actual recording frames (note: live mid-transit visual abort `_start_grasp_guard` is
+     opt-in via `REBOT_VISUAL_GRASP_GUARD=1`; motor-7 proprioception is the default).
    - Check `grid_scale` on every hold (confirm mid-stream WebRTC ramps `1356x762 -> 1920x1080`
      do not inflate `pixel_error_mm`, and watch for top-down `x+` `green-collar` bias).
    - Separate servo tracking error (`tip_error_mm` = meas vs cmd) from net placement error
@@ -154,9 +164,11 @@ powershell -ExecutionPolicy Bypass -File skills\batch-validation\scripts\stitch_
   -Manifest "d:\work\reBot-B601-Agent-Guide\examples\host\work\batch_manifest.json"
 ```
 
-This normalizes mixed-resolution segments (`scale=1280:720:flags=lanczos,setsar=1,fps=30`) into
-browser-playable H.264 `yuv420p` `+faststart` `.mp4` files (typically 3–5 MB each, safely below
-GitHub's 10 MB attachment cap).
+This sorts segments numerically, normalizes mixed-resolution segments
+(`scale=1280:720:flags=lanczos,setsar=1,fps=30`) with `-nostdin` and canonical seek-safe H.264
+(`keyint=60:min-keyint=60:scenecut=0:bframes=0:repeat-headers=1:aud=1`, `yuv420p`, `+faststart`),
+stages atomically via a temporary file, and automatically steps up CRF (`25 -> 28 -> 31`) to stay
+safely below GitHub's 10 MB attachment cap (failing hard if still oversized).
 
 ---
 
@@ -178,6 +190,9 @@ GitHub's 10 MB attachment cap).
      --manifest "d:\work\reBot-B601-Agent-Guide\examples\host\work\batch_manifest.json" `
      --export-dir "d:\work\reBot-B601-Agent-Guide\examples\host\work\export_batch"
    ```
+   - The script pre-checks that every `.zip` and `.mp4` is `< 10 MB` before connecting to Chrome
+     and skips appending if the bundle/repro section is already in the issue body (pass `--force`
+     to override).
    - If Chrome shows an **"Allow remote debugging?"** prompt, tell the user to click **Allow**.
    - The script opens the issue description editor (`...` kebab -> `Edit`), intercepts the file
      chooser via `Page.setInterceptFileChooserDialog` + trusted `Input.dispatchMouseEvent`,

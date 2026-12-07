@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from pathlib import Path
 
 
@@ -16,10 +17,40 @@ def _nat_key(name: str):
 
 
 def _safe_segment_path(root: Path, entry: str) -> Path:
-    candidate = (root / entry).resolve()
-    if not candidate.is_relative_to(root):
-        raise ValueError("playlist segment escapes spool_dir: %r" % entry)
+    if not isinstance(entry, str) or not entry or "\x00" in entry:
+        raise ValueError("invalid playlist segment entry")
+    root_resolved = root.resolve(strict=True)
+    raw_candidate = root_resolved / entry
+    if raw_candidate.is_symlink():
+        raise ValueError("playlist segment must not be a symlink")
+    try:
+        candidate = raw_candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("playlist segment not found") from exc
+    if not candidate.is_relative_to(root_resolved):
+        raise ValueError("playlist segment escapes spool_dir")
+    try:
+        st = candidate.stat()
+    except OSError as exc:
+        raise ValueError("playlist segment unreadable") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("playlist segment is not a regular file")
     return candidate
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("segment is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def ingest_hls(store, episode_id: str, workspace_id: str, arm_ids, spool_dir: str,
@@ -51,7 +82,7 @@ def ingest_hls(store, episode_id: str, workspace_id: str, arm_ids, spool_dir: st
     durations: list[float] = []
     for fn, dur in segments:
         seg_path = _safe_segment_path(root, fn)
-        blobs.append(seg_path.read_bytes())
+        blobs.append(_read_regular_bytes(seg_path))
         durations.append(dur)
 
     arm_id = list(arm_ids)[0] if arm_ids else None

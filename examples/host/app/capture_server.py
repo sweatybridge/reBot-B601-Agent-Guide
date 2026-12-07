@@ -30,10 +30,12 @@ import hmac
 import json
 import math
 import logging
+import mimetypes
 import os
 import re
 import socket
 import ssl
+import stat
 import sys
 import time
 import uuid
@@ -53,12 +55,14 @@ import calib as calib_mod
 import extrinsics
 import identify as identify_mod
 import locate_target as locator
+import media_safety
 import mediamtx
 import oracle as oracle_mod
 import oracle_vision
 import rebot_ik
 import sweep
 import trace as trace_mod
+import vlm_boundary
 import witness
 
 VERSION = "0.2.0"
@@ -139,6 +143,158 @@ def materialize_capture_frame(app, capture_id):
     directory.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return path
+
+
+# Strict inline media allowlist & security headers (P1.3): never serve HTML,
+# SVG, XHTML, or script files inline from capture/artifact directories.
+MEDIA_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+}
+_INLINE_SERVABLE_MEDIA_TYPES = frozenset({
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "video/mp4",
+    "video/webm",
+    "application/json",
+    "text/plain",
+})
+
+
+def resolve_contained_file(root: Path, *parts: str) -> Path | None:
+    """Resolve ``root / parts`` strictly inside ``root``; return None on escape or non-file."""
+    try:
+        root_resolved = root.resolve(strict=False)
+        raw = root_resolved.joinpath(*parts)
+        if raw.is_symlink():
+            return None
+        candidate = raw.resolve(strict=True)
+        if not candidate.is_relative_to(root_resolved):
+            return None
+        st = candidate.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
+def safe_media_response_meta(
+    name: str,
+    *,
+    content_type: str | None = None,
+    cache_control: str = "no-store",
+) -> tuple[str, dict[str, str], bool]:
+    """Return ``(content_type, headers, forced_attachment)`` for served capture/media files.
+
+    Blocks inline rendering of HTML, SVG, XHTML, and script MIME types by
+    downgrading them to ``application/octet-stream`` with
+    ``Content-Disposition: attachment`` and sandboxed CSP headers.
+    """
+    guessed = content_type
+    if not guessed:
+        guessed, _enc = mimetypes.guess_type(str(name))
+    normalized = (guessed or "application/octet-stream").split(";", 1)[0].strip().lower()
+    headers = {
+        "Cache-Control": cache_control,
+        **MEDIA_SECURITY_HEADERS,
+    }
+    if normalized in _INLINE_SERVABLE_MEDIA_TYPES:
+        return normalized, headers, False
+    safe_filename = re.sub(r'[^A-Za-z0-9._-]', "_", Path(str(name)).name) or "download"
+    headers["Content-Disposition"] = f'attachment; filename="{safe_filename}"'
+    return "application/octet-stream", headers, True
+
+
+class _BoundedStreamProxy:
+    """Zero-copy streaming wrapper enforcing a hard byte cap on chunked/streamed bodies."""
+
+    def __init__(self, inner, max_bytes: int) -> None:
+        self._inner = inner
+        self._max_bytes = int(max_bytes)
+        self._seen = 0
+
+    def _account(self, data: bytes) -> bytes:
+        self._seen += len(data)
+        if self._seen > self._max_bytes:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=self._max_bytes,
+                actual_size=self._seen,
+            )
+        return data
+
+    async def read(self, n: int = -1) -> bytes:
+        return self._account(await self._inner.read(n))
+
+    async def readany(self) -> bytes:
+        return self._account(await self._inner.readany())
+
+    async def readexactly(self, n: int) -> bytes:
+        return self._account(await self._inner.readexactly(n))
+
+    async def readline(self) -> bytes:
+        return self._account(await self._inner.readline())
+
+    async def readchunk(self):
+        chunk, end_of_http_chunk = await self._inner.readchunk()
+        return self._account(chunk), end_of_http_chunk
+
+    def unread_data(self, data: bytes) -> None:
+        self._seen = max(0, self._seen - len(data))
+        self._inner.unread_data(data)
+
+    def iter_chunked(self, n: int):
+        async def _gen():
+            async for chunk in self._inner.iter_chunked(n):
+                yield self._account(chunk)
+        return _gen()
+
+    def iter_any(self):
+        async def _gen():
+            async for chunk in self._inner.iter_any():
+                yield self._account(chunk)
+        return _gen()
+
+    def __aiter__(self):
+        return self.iter_any()
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def body_size_middleware(max_bytes: int):
+    """Enforce request body size cap on both Content-Length and chunked transfers."""
+    limit = int(max_bytes)
+
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        if request.method in ("POST", "PUT", "PATCH"):
+            raw_len = request.headers.get("Content-Length")
+            if raw_len is not None:
+                try:
+                    clen = int(raw_len)
+                except ValueError:
+                    return web.json_response(
+                        {"ok": False, "error": "invalid Content-Length header"},
+                        status=400,
+                    )
+                if clen < 0:
+                    return web.json_response(
+                        {"ok": False, "error": "negative Content-Length header"},
+                        status=400,
+                    )
+                if clen > limit:
+                    return web.json_response(
+                        {"ok": False, "error": "request body exceeds size limit"},
+                        status=413,
+                    )
+            if request._payload is not None and not isinstance(request._payload, _BoundedStreamProxy):
+                request._payload = _BoundedStreamProxy(request._payload, limit)
+        return await handler(request)
+
+    return middleware
 
 
 @web.middleware
@@ -308,16 +464,13 @@ async def handle_cad_mesh(request: web.Request) -> web.StreamResponse:
     name = request.match_info.get("name", "")
     if not SAFE_NAME.match(name) or not name.lower().endswith(".stl"):
         raise web.HTTPNotFound()
-    target = (CAD_MESH_DIR / name).resolve()
-    try:
-        target.relative_to(CAD_MESH_DIR.resolve())
-    except ValueError as exc:
-        raise web.HTTPNotFound() from exc
-    if not target.is_file():
+    target = resolve_contained_file(CAD_MESH_DIR, name)
+    if target is None:
         raise web.HTTPNotFound()
     return web.FileResponse(target, headers={
         "Content-Type": "application/octet-stream",
         "Cache-Control": "public, max-age=86400",
+        **MEDIA_SECURITY_HEADERS,
     })
 
 
@@ -2350,27 +2503,47 @@ async def handle_agent(request: web.Request) -> web.StreamResponse:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     elif thinking_pref is not None:
         payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking_pref)}
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        **vlm_boundary.SAFE_UPSTREAM_HEADERS,
+    }
     if stream:
         headers["Accept"] = "text/event-stream"
     if app["llm_token"]:
         headers["Authorization"] = "Bearer " + app["llm_token"]
 
-    # Brief server-side backoff on 503 (llama-server loading / unwinding an
-    # aborted slot right after the user presses Stop).
+    # Pre-flight black-frame & image magic check on embedded image attachments.
+    frame_findings = vlm_boundary.inspect_messages_for_black_frames(messages)
+    if frame_findings:
+        logging.warning("agent: %d suspicious/black image frame(s) attached: %s",
+                        len(frame_findings), frame_findings[:3])
+        await trace_event(app, sid, "black_frame_warning", findings=frame_findings[:5])
+
+    # Bounded backoff on retryable upstream statuses (429/502/503/504),
+    # honoring Retry-After clamped to 120 s, with redirects disabled.
     backoffs = (0.6, 1.2)
     text = ""
     try:
         for attempt in range(len(backoffs) + 1):
             async with app["client"].post(app["llm_url"], json=payload, headers=headers,
+                                          allow_redirects=False,
                                           timeout=ClientTimeout(total=app["llm_timeout"])) as answer:
-                if answer.status == 503 and attempt < len(backoffs):
-                    logging.info("agent %s returned 503 (slot busy/loading); retrying in %.1f s",
-                                 app["llm_url"], backoffs[attempt])
-                    await asyncio.sleep(backoffs[attempt])
+                if answer.status in vlm_boundary.RETRYABLE_HTTP_STATUSES and attempt < len(backoffs):
+                    delay = vlm_boundary.compute_retry_delay(
+                        attempt,
+                        retry_after_header=answer.headers.get("Retry-After"),
+                        base_delays=backoffs,
+                    )
+                    logging.info("agent %s returned %d; retrying in %.1f s",
+                                 app["llm_url"], answer.status, delay)
+                    await asyncio.sleep(delay)
                     continue
                 if answer.status != 200:
-                    text = await answer.text()
+                    try:
+                        text = await vlm_boundary.read_bounded_aiohttp_text(
+                            answer, max_bytes=vlm_boundary.DEFAULT_STRUCTURED_RESPONSE_CAP)
+                    except vlm_boundary.VlmBoundaryError:
+                        text = ""
                     logging.warning("agent %s answered %d: %s", app["llm_url"],
                                     answer.status, text[:200])
                     error = "the model refused (%d): %s" % (answer.status, text[:300])
@@ -2386,8 +2559,9 @@ async def handle_agent(request: web.Request) -> web.StreamResponse:
                     return await _relay_sse(request, answer, on_turn=on_turn,
                                             allowed_tools=allowed_tools)
                 # A server that ignores `stream`, or the ordinary non-streamed
-                # request: read the one JSON body and answer in kind.
-                text = await answer.text()
+                # request: read bounded bytes and validate strictly.
+                text = await vlm_boundary.read_bounded_aiohttp_text(
+                    answer, max_bytes=vlm_boundary.DEFAULT_CHAT_RESPONSE_CAP)
                 break
     except Exception as exc:  # noqa: BLE001 - surfaced to the chat
         logging.warning("agent %s failed: %s", app["llm_url"], exc)
@@ -2398,13 +2572,14 @@ async def handle_agent(request: web.Request) -> web.StreamResponse:
         }, status=502)
 
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
+        data = vlm_boundary.strict_json_loads(
+            text, max_bytes=vlm_boundary.DEFAULT_CHAT_RESPONSE_CAP)
+    except (json.JSONDecodeError, vlm_boundary.VlmBoundaryError) as exc:
         await trace_event(app, sid, "stream_error",
-                          error="the model answered something that is not JSON")
+                          error="the model answered invalid or non-compliant JSON")
         return web.json_response({
             "ok": False,
-            "error": "the model answered something that is not JSON: %s" % text[:200],
+            "error": "the model answered invalid JSON (%s)" % type(exc).__name__,
         }, status=502)
 
     message, usage = _agent_message(data)
@@ -4740,18 +4915,21 @@ async def handle_file(request: web.Request) -> web.StreamResponse:
             data = await asyncio.to_thread(store.read_capture_frame, capture_id)
             if data is None:
                 raise web.HTTPNotFound()
-            return web.Response(body=data, content_type="image/jpeg",
-                                headers={"Cache-Control": "no-store"})
+            ctype, headers, _forced = safe_media_response_meta(name, content_type="image/jpeg")
+            return web.Response(body=data, content_type=ctype, headers=headers)
         if name == "meta.json":
             meta = await asyncio.to_thread(store.read_capture_meta, capture_id)
             if meta is None:
                 raise web.HTTPNotFound()
-            return web.json_response(meta, headers={"Cache-Control": "no-store"})
-    path = (app["captures"] / capture_id / name).resolve()
-    root = app["captures"].resolve()
-    if root not in path.parents or not path.is_file():
+            _ctype, headers, _forced = safe_media_response_meta(name, content_type="application/json")
+            return web.json_response(meta, headers=headers)
+    path = resolve_contained_file(app["captures"], capture_id, name)
+    if path is None:
         raise web.HTTPNotFound()
-    return web.FileResponse(path, headers={"Cache-Control": "no-store"})
+    ctype, headers, forced_attachment = safe_media_response_meta(name)
+    if forced_attachment:
+        return web.Response(body=path.read_bytes(), content_type=ctype, headers=headers)
+    return web.FileResponse(path, headers=headers)
 
 
 async def trace_prune_loop(app):
@@ -4840,8 +5018,10 @@ async def handle_favicon(request: web.Request) -> web.Response:
 
 
 def build_app(args) -> web.Application:
-    app = web.Application(client_max_size=args.max_mb * 1024 * 1024,
-                          middlewares=[json_errors, token_middleware(args.token)])
+    max_bytes = args.max_mb * 1024 * 1024
+    app = web.Application(client_max_size=max_bytes,
+                          middlewares=[json_errors, body_size_middleware(max_bytes),
+                                       token_middleware(args.token)])
     app["args"] = args
     app["captures"] = Path(args.captures).resolve()
     app["max_bytes"] = args.max_mb * 1024 * 1024

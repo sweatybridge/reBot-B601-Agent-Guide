@@ -38,8 +38,10 @@ for _path in (str(HERE), str(APP)):
         sys.path.insert(0, _path)
 
 import embed as embed_mod  # noqa: E402
+import media_safety  # noqa: E402
 import mediamtx  # noqa: E402
 import oracle_vision  # noqa: E402
+import vlm_boundary  # noqa: E402
 from store import SubstrateStore  # noqa: E402
 
 DSN = os.environ.get("REBOT_PG_DSN", "")
@@ -484,6 +486,13 @@ def decode_best_frame_for_window(fragments: list[dict], w0: float, w1: float,
             cap = cv2.VideoCapture(path)
             if not cap.isOpened():
                 continue
+            cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            if cap_w > 0 and cap_h > 0:
+                try:
+                    media_safety.validate_frame_dimensions(cap_w, cap_h)
+                except (media_safety.UnsupportedVideo, ValueError):
+                    continue
             fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
             t0 = float(frag["t_start"])
             idx = 0
@@ -815,6 +824,8 @@ def make_handler():
             return self.headers.get("X-Rebot-Token", "") == ACTIVITY_TOKEN
 
         def _read_json(self) -> dict:
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                raise BadRequestError("chunked transfer encoding is not supported")
             raw_len = self.headers.get("Content-Length", "0")
             try:
                 length = int(raw_len)
@@ -824,8 +835,8 @@ def make_handler():
                 raise BadRequestError("payload size %d out of bounds" % length)
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError as exc:
+                parsed = vlm_boundary.strict_json_loads(raw, max_bytes=MAX_BODY_BYTES)
+            except (json.JSONDecodeError, ValueError) as exc:
                 raise BadRequestError("body is not valid JSON: %s" % exc) from exc
             if not isinstance(parsed, dict):
                 raise BadRequestError("JSON body must be an object")
