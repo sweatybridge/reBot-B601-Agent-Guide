@@ -225,35 +225,38 @@ class _BoundedStreamProxy:
             )
         return data
 
-    async def read(self, n: int = -1) -> bytes:
-        return self._account(await self._inner.read(n))
+    async def read(self, *args, **kwargs) -> bytes:
+        return self._account(await self._inner.read(*args, **kwargs))
 
-    async def readany(self) -> bytes:
-        return self._account(await self._inner.readany())
+    async def readany(self, *args, **kwargs) -> bytes:
+        return self._account(await self._inner.readany(*args, **kwargs))
 
-    async def readexactly(self, n: int) -> bytes:
-        return self._account(await self._inner.readexactly(n))
+    async def readexactly(self, *args, **kwargs) -> bytes:
+        return self._account(await self._inner.readexactly(*args, **kwargs))
 
-    async def readline(self) -> bytes:
-        return self._account(await self._inner.readline())
+    async def readline(self, *args, **kwargs) -> bytes:
+        return self._account(await self._inner.readline(*args, **kwargs))
 
-    async def readchunk(self):
-        chunk, end_of_http_chunk = await self._inner.readchunk()
+    async def readchunk(self, *args, **kwargs):
+        chunk, end_of_http_chunk = await self._inner.readchunk(*args, **kwargs)
         return self._account(chunk), end_of_http_chunk
+
+    def readnowait(self, *args, **kwargs) -> bytes:
+        return self._account(self._inner.readnowait(*args, **kwargs))
 
     def unread_data(self, data: bytes) -> None:
         self._seen = max(0, self._seen - len(data))
         self._inner.unread_data(data)
 
-    def iter_chunked(self, n: int):
+    def iter_chunked(self, *args, **kwargs):
         async def _gen():
-            async for chunk in self._inner.iter_chunked(n):
+            async for chunk in self._inner.iter_chunked(*args, **kwargs):
                 yield self._account(chunk)
         return _gen()
 
-    def iter_any(self):
+    def iter_any(self, *args, **kwargs):
         async def _gen():
-            async for chunk in self._inner.iter_any():
+            async for chunk in self._inner.iter_any(*args, **kwargs):
                 yield self._account(chunk)
         return _gen()
 

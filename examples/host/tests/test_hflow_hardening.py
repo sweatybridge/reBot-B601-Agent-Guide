@@ -580,6 +580,10 @@ class TestHttpAndPathHardeningP13(unittest.TestCase):
             async def readany(self):
                 return self._chunks.pop(0) if self._chunks else b""
 
+            async def readline(self, *, max_line_length=None):
+                assert max_line_length == 1024
+                return self._chunks.pop(0) if self._chunks else b""
+
             def unread_data(self, data):
                 self._chunks.insert(0, data)
 
@@ -592,7 +596,7 @@ class TestHttpAndPathHardeningP13(unittest.TestCase):
 
         async def _run():
             proxy = capture_server._BoundedStreamProxy(FakePayload([b"1234", b"5678", b"90"]), max_bytes=8)
-            self.assertEqual(await proxy.readany(), b"1234")
+            self.assertEqual(await proxy.readline(max_line_length=1024), b"1234")
             proxy.unread_data(b"34")  # push back 2 bytes -> seen=2
             self.assertEqual(await proxy.readany(), b"34")  # seen=4
             self.assertEqual(await proxy.readany(), b"5678")  # seen=8 (exact limit OK)
