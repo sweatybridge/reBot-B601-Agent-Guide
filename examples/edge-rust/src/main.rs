@@ -57,6 +57,9 @@ const HOST_ID: u8 = 0xFF;
 // during playback: a blocked jaw can sit at a position error indefinitely, with
 // the position loop pressing, while every other joint tracks normally.
 const GRIPPER_ID: u8 = 7;
+const GRIPPER_OPEN_RAD: f64 = 4.90;          // rad, full open jaw position (matches rebot_ik/config.rs)
+const GRIPPER_OPEN_PEAK_SPEED: f64 = 3.0;    // rad/s, post-home gripper open speed cap
+const GRIPPER_OPEN_MIN_S: f64 = 0.8;         // s, minimum post-home gripper open leg duration
 const GRIPPER_STALL_ERROR: f64 = 0.15; // rad of commanded-vs-measured gap
 const GRIPPER_STALL_VELOCITY: f64 = 0.08; // rad/s below which the jaw is "not moving"
 const GRIPPER_STALL_MIN_S: f64 = 0.10;
@@ -234,7 +237,15 @@ struct TrajectoryFile {
     #[serde(default)]
     grasp_checks: Vec<GraspCheckSpec>,
     #[serde(default)]
+    gripper: Option<GripperMeta>,
+    #[serde(default)]
     waypoints: Vec<Waypoint>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GripperMeta {
+    #[serde(default)]
+    open: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1694,6 +1705,10 @@ struct Arm<T: Transport> {
     can_watchdog_ms: u32,
     /// Inter-frame spacing between consecutive motor TX writes in a tick.
     tx_pace: Duration,
+    /// Target open angle (rad) for motor 7 after ramping home.
+    gripper_open_rad: f64,
+    /// When true (stall, stop, latched object), hold motor 7 instead of opening on shutdown.
+    hold_gripper_on_shutdown: bool,
 }
 
 impl<T: Transport> Arm<T> {
@@ -1714,6 +1729,8 @@ impl<T: Transport> Arm<T> {
             telemetry_active: false,
             can_watchdog_ms: DEFAULT_CAN_WATCHDOG_MS,
             tx_pace: Duration::ZERO,
+            gripper_open_rad: GRIPPER_OPEN_RAD,
+            hold_gripper_on_shutdown: false,
         }
     }
 
@@ -2198,18 +2215,32 @@ impl<T: Transport> Arm<T> {
         // (module doc: every exit ramps home), so drop the latch for the ramp
         // only. A fresh fault frame re-latches and stops the ramp; the disable
         // below still runs either way.
-        if let Some(fault) = self.bus.reader_fault() {
+        let had_fault = if let Some(fault) = self.bus.reader_fault() {
             println!("  fault latched during playback: {fault}");
             println!("  clearing the latch for the return ramp");
             self.bus.clear_reader_fault();
-        }
+            true
+        } else {
+            false
+        };
         println!("  returning to the start pose...");
-        // All joints, including the gripper, return to the pose measured before
-        // playback. The ramp is capped at 1.05 rad/s so an open jaw closes in
-        // about 7.3 s. On a gripper stall the play loop has already rewritten
-        // `start[gripper]` to the blocked opening, so the return holds that
-        // instead of pressing further.
-        let home = self.start.clone();
+        // Arm joints return to the pose measured before playback. For motor 7
+        // (the gripper), on a normal exit (no stall, stop, latched object, or
+        // fault) we preserve any wider opening during the return ramp so an
+        // already-open jaw is never closed on the way home, and after the arm
+        // reaches home we smoothly open motor 7 to full open so the next run
+        // starts ready in the open position. On a gripper stall, `/stop`,
+        // latched grasp, or fault, `hold_gripper_on_shutdown` / `had_fault`
+        // keeps `start[gripper]` untouched instead of opening or pressing.
+        let mut home = self.start.clone();
+        let gripper_idx = self.ids.iter().position(|id| *id == GRIPPER_ID);
+        let open_after_home =
+            gripper_idx.is_some() && !self.hold_gripper_on_shutdown && !had_fault;
+        if let Some(g) = gripper_idx {
+            if open_after_home && self.last[g].is_finite() {
+                home[g] = self.last[g].max(home[g]).min(self.gripper_open_rad);
+            }
+        }
 
         // 1. Brake any in-flight motion smoothly while holding `last_tau` so an
         //    abort mid-leg never slams `v_cmd -> 0` or drops `tau_ff -> 0` in one
@@ -2217,6 +2248,7 @@ impl<T: Transport> Arm<T> {
         // 2. When returning an extended 6-DOF arm to park, fold via the lifted
         //    25-deg unpark staging pose first so j4 clears j2's casing before
         //    gently lowering onto the mechanical zero stops, tapering `tau_ff -> 0`.
+        // 3. Once home, open the gripper to full open if not already open.
         let ramp = self.brake_to_rest(0.25, true).and_then(|_| {
             let start_tau = self.last_tau.clone();
             let zero_tau = vec![0.0_f64; self.ids.len()];
@@ -2261,7 +2293,7 @@ impl<T: Transport> Arm<T> {
                     if has_tau { Some(&stage_tau) } else { None },
                     if has_tau { Some(&zero_tau) } else { None },
                 )?;
-                self.hold(&home, 0.5, false)
+                self.hold(&home, 0.5, false)?;
             } else {
                 let duration = shutdown_ramp_duration(&self.last, &home);
                 self.move_leg_with_tau(
@@ -2274,8 +2306,31 @@ impl<T: Transport> Arm<T> {
                     if has_tau { Some(&start_tau) } else { None },
                     if has_tau { Some(&zero_tau) } else { None },
                 )?;
-                self.hold(&home, 0.5, false)
+                self.hold(&home, 0.5, false)?;
             }
+
+            if open_after_home {
+                if let Some(g) = gripper_idx {
+                    if home[g] < self.gripper_open_rad - 0.02 {
+                        println!("  opening gripper to full open ({:.2} rad)...", self.gripper_open_rad);
+                        let mut open_pose = home.clone();
+                        open_pose[g] = self.gripper_open_rad;
+                        let open_s = gripper_open_duration(home[g], self.gripper_open_rad);
+                        self.move_leg_with_tau(
+                            &open_pose,
+                            open_s,
+                            "open",
+                            track,
+                            false,
+                            true,
+                            if has_tau { Some(&zero_tau) } else { None },
+                            if has_tau { Some(&zero_tau) } else { None },
+                        )?;
+                        self.hold(&open_pose, 0.3, false)?;
+                    }
+                }
+            }
+            Ok(())
         });
 
         if stay_enabled {
@@ -2345,6 +2400,14 @@ fn ramp_duration(from: &[f64], to: &[f64]) -> f64 {
 
 fn shutdown_ramp_duration(from: &[f64], to: &[f64]) -> f64 {
     ramp_duration_at(from, to, SHUTDOWN_PEAK_SPEED)
+}
+
+fn gripper_open_duration(from: f64, to: f64) -> f64 {
+    let travel = (to - from).abs();
+    if !travel.is_finite() {
+        return GRIPPER_OPEN_MIN_S;
+    }
+    (0.5 * std::f64::consts::PI * travel / GRIPPER_OPEN_PEAK_SPEED).max(GRIPPER_OPEN_MIN_S)
 }
 
 fn sleep_until(deadline: Instant) {
@@ -3646,6 +3709,16 @@ fn play_with_stop<T: Transport>(
             None
         };
         let gripper = arm.ids.iter().position(|id| *id == GRIPPER_ID);
+        if let Some(open) = trajectory
+            .raw
+            .gripper
+            .as_ref()
+            .and_then(|g| g.open)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 5.0)
+        {
+            arm.gripper_open_rad = open;
+        }
+        arm.hold_gripper_on_shutdown = false;
         let mut gripper_stall_since: Option<Instant> = None;
         let mut latched_gripper: Option<f64> = None;
         // Motor-7 proprioceptive grasp verification state (soft + hard objects).
@@ -3863,6 +3936,7 @@ fn play_with_stop<T: Transport>(
                             // shut_down() then ramps the arm home and drops torque.
                             arm.start[gripper] = held[gripper];
                             arm.last[gripper] = held[gripper];
+                            arm.hold_gripper_on_shutdown = true;
                             notes.gripper_stall = Some(LogGripperStall {
                                 t: elapsed,
                                 commanded: targets[gripper],
@@ -4075,6 +4149,7 @@ fn play_with_stop<T: Transport>(
             // Still holding a grasped object when playback ended or interrupted:
             // keep the latched opening through the return ramp instead of crushing it.
             arm.start[gripper] = latched_q;
+            arm.hold_gripper_on_shutdown = true;
         }
 
         if is_stopped() {
@@ -4085,6 +4160,7 @@ fn play_with_stop<T: Transport>(
                 if held[gripper] > arm.start[gripper] + 0.05 {
                     arm.start[gripper] = held[gripper];
                 }
+                arm.hold_gripper_on_shutdown = true;
             }
             if commands_sent > 0 {
                 notes.abort = Some(LogAbort {
@@ -4097,6 +4173,9 @@ fn play_with_stop<T: Transport>(
         }
 
         let exit_code = if let Some(reason) = &abort_reason {
+            if !grasp_missed {
+                arm.hold_gripper_on_shutdown = true;
+            }
             println!("  ABORTED at t={last_elapsed:.2}s: {reason}");
             notes.abort = Some(LogAbort {
                 t: last_elapsed,
@@ -7624,5 +7703,122 @@ mod tests {
             (f2.position - 25.0_f64.to_radians()).abs() < 0.03 && f4.position.abs() < 0.05
         });
         assert!(passed_unpark, "shutdown did not clear j4 via lifted unpark stage before park");
+        // After reaching home, gripper motor 7 opened to full open so next run starts open.
+        assert!(
+            (arm.last[6] - GRIPPER_OPEN_RAD).abs() < 1e-2,
+            "gripper did not open after ramp home: {}",
+            arm.last[6]
+        );
+    }
+
+    #[test]
+    fn shutdown_opens_gripper_only_after_arm_reaches_home() {
+        // Arm starts parked with jaws closed (0.0), moves to extended pose with jaws at 0.50.
+        // shut_down() must bring j1..j6 home FIRST while holding j7 at 0.50, and only
+        // open j7 -> GRIPPER_OPEN_RAD after j1..j6 are parked at 0.0.
+        let mock = MockBus::new(&[
+            (1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0), (5, 0.0), (6, 0.0), (7, 0.0),
+        ]);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2, 3, 4, 5, 6, 7],
+            vec![
+                model("rs-06"), model("rs-06"), model("rs-06"),
+                model("rs-00"), model("rs-00"), model("rs-00"), model("rs-00"),
+            ],
+            vec![50.0, 150.0, 150.0, 50.0, 50.0, 50.0, 50.0],
+            vec![3.0, 10.0, 10.0, 5.0, 4.0, 4.0, 4.0],
+            50,
+        );
+        arm.bring_up().unwrap();
+        arm.command(&[0.2, 1.2, 0.8, 0.4, 0.0, 0.0, 0.50], None, None, false)
+            .unwrap();
+        arm.bus.frames.borrow_mut().clear();
+
+        arm.shut_down(false, false).unwrap();
+
+        let frames = arm.bus.frames.borrow();
+        let j2: Vec<&MockFrame> = frames.iter().filter(|f| f.device == 2).collect();
+        let j7: Vec<&MockFrame> = frames.iter().filter(|f| f.device == 7).collect();
+        assert_eq!(j2.len(), j7.len());
+        // At the first tick where j7 moves above 0.55 rad, j2 must already be at home (< 0.02 rad).
+        let open_start_idx = j7
+            .iter()
+            .position(|f| f.position > 0.55)
+            .expect("gripper should open after ramp home");
+        assert!(
+            j2[open_start_idx].position.abs() < 0.02,
+            "j2 should already be home before gripper opens, got j2={}",
+            j2[open_start_idx].position
+        );
+        // Final gripper command is full open (4.90 rad).
+        let last_j7 = j7.last().unwrap();
+        assert!(
+            (last_j7.position - GRIPPER_OPEN_RAD).abs() < 1e-2,
+            "expected gripper open at {GRIPPER_OPEN_RAD}, got {}",
+            last_j7.position
+        );
+    }
+
+    #[test]
+    fn shutdown_keeps_already_open_gripper_open_without_closing() {
+        // Arm started closed (start[6] = 0.0), trajectory released object and finished
+        // with jaws open (last[6] = 4.90). shut_down() must NEVER close j7 on the way home.
+        let mock = MockBus::new(&[
+            (1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0), (5, 0.0), (6, 0.0), (7, 0.0),
+        ]);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 2, 3, 4, 5, 6, 7],
+            vec![
+                model("rs-06"), model("rs-06"), model("rs-06"),
+                model("rs-00"), model("rs-00"), model("rs-00"), model("rs-00"),
+            ],
+            vec![50.0, 150.0, 150.0, 50.0, 50.0, 50.0, 50.0],
+            vec![3.0, 10.0, 10.0, 5.0, 4.0, 4.0, 4.0],
+            50,
+        );
+        arm.bring_up().unwrap();
+        arm.command(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, GRIPPER_OPEN_RAD], None, None, false)
+            .unwrap();
+        arm.bus.frames.borrow_mut().clear();
+
+        arm.shut_down(false, false).unwrap();
+
+        let frames = arm.bus.frames.borrow();
+        let j7: Vec<&MockFrame> = frames.iter().filter(|f| f.device == 7).collect();
+        assert!(!j7.is_empty());
+        let min_j7 = j7.iter().map(|f| f.position).fold(f64::INFINITY, f64::min);
+        assert!(
+            min_j7 > GRIPPER_OPEN_RAD - 0.05,
+            "shutdown closed an already-open gripper down to {min_j7:.3}"
+        );
+        assert!((arm.last[6] - GRIPPER_OPEN_RAD).abs() < 1e-2);
+    }
+
+    #[test]
+    fn shutdown_holds_gripper_when_hold_flag_is_set() {
+        // When hold_gripper_on_shutdown is set (e.g., stall, /stop, or latched grasp),
+        // shut_down() must NOT open motor 7 to full open.
+        let mock = MockBus::new(&[(1, 0.0), (7, 2.0)]);
+        let mut arm = Arm::new(
+            mock,
+            vec![1, 7],
+            vec![model("rs-00"), model("rs-00")],
+            vec![50.0, 50.0],
+            vec![3.0, 4.0],
+            50,
+        );
+        arm.bring_up().unwrap();
+        arm.command(&[0.3, 2.0], None, None, false).unwrap();
+        arm.hold_gripper_on_shutdown = true;
+        arm.shut_down(false, false).unwrap();
+
+        assert!((arm.last[0] - 0.0).abs() < 1e-2, "arm joint 1 returned home");
+        assert!(
+            (arm.last[1] - 2.0).abs() < 1e-2,
+            "held gripper must stay at 2.0 rad instead of opening, got {}",
+            arm.last[1]
+        );
     }
 }

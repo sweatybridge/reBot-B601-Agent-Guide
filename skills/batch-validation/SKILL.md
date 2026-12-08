@@ -47,7 +47,8 @@ filing a GitHub issue with native attachments (modeled on Issues `#10`, `#12`, `
    curl.exe -sk https://127.0.0.1:8443/health
    curl.exe -sk https://127.0.0.1:8443/pose
    ```
-   Confirm `execute: true`, `mode: "fixed"`, and arm joints `1..7` parked near `0`.
+   Confirm `execute: true`, `mode: "fixed"`, and arm joints `1..6` parked near `0` (gripper motor `7`
+   open near `4.90 rad`).
    If `GET /pose` returns `no reply to the 0x7019 read from motor 1`, probe edge `/health` via
    `rebot-capture-planner-1` (`$REBOT_EDGE_URL/health`): if `can_up: true`, the arm's 24 V power
    supply is off or e-stop is engaged — ask the user to power on before continuing.
