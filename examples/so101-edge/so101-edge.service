@@ -1,0 +1,14 @@
+[Unit]
+Description=SO-101 edge trajectory player (rebot-edge HTTP contract, hebbian-so101 driver)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=SO101_EDGE_TOKEN=
+ExecStart=/usr/local/bin/so101-edge serve --listen 0.0.0.0:8082 --port /dev/so101-arm --calibration /etc/so101/calibration.json --allow-execute
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

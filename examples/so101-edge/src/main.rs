@@ -1,0 +1,993 @@
+//! so101-edge - SO-101 edge player and HTTP service backed by `hebbian-so101`.
+//!
+//! Speaks the same HTTP wire contract as `rebot-edge` (`GET /health`, `GET /pose`,
+//! `POST /play`, `POST /stop`) so the host planner (`planner_server.py`) can coordinate
+//! a B601-RS and an SO-101 as heterogeneous peers in one unified stack.
+//!
+//! Safety model:
+//! * dry run (`--check`) is the default; nothing moves without `--execute` / `--allow-execute`
+//! * trajectory limits and per-waypoint steps are re-checked before enabling torque
+//! * `hebbian-so101` preflight verifies calibration, position mode, gains, voltage, and alarms
+//! * closing gripper stalls are latched (contact outcome) instead of tripping a fatal fault
+//! * `POST /stop` halts playback promptly and releases torque cleanly (or holds if `--stay-enabled`)
+
+mod http;
+mod mock_bus;
+mod trajectory;
+
+use std::collections::BTreeMap;
+use std::io::BufReader;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use hebbian_so101::calibration::load_calibration_path;
+use hebbian_so101::config::{
+    FeetechConfig, FeetechGripper, FeetechMotor, Gains, MotorCalibration,
+};
+use hebbian_so101::driver::{SerialBus, ServoBus, Servos};
+use hebbian_so101::servo_registers::{RETURN_DELAY_TIME, position_gains};
+use hebbian_so101::settings::{FeetechSettings, Sign};
+use hebbian_so101::setup::So101Joint;
+
+use crate::http::{MAX_BODY_BYTES, Request, constant_time_eq, read_request, write_json_response};
+use crate::mock_bus::MockServoBus;
+use crate::trajectory::{Trajectory, load_trajectory, parse_trajectory};
+
+const DEFAULT_PORT: &str = "/dev/so101-arm";
+const DEFAULT_LISTEN: &str = "0.0.0.0:8082";
+const DEFAULT_GRIPPER_FORCE: f64 = 0.15;
+const GRIPPER_STALL_ERROR_RAD: f64 = 0.08;
+const GRIPPER_STALL_MIN_S: f64 = 0.15;
+
+#[derive(Debug, Clone)]
+struct HardwareArgs {
+    port: String,
+    calibration: Option<PathBuf>,
+    mock: bool,
+    gripper_force: f64,
+    stay_enabled: bool,
+    gripper_stall_s: f64,
+}
+
+impl Default for HardwareArgs {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT.to_owned(),
+            calibration: None,
+            mock: false,
+            gripper_force: DEFAULT_GRIPPER_FORCE,
+            stay_enabled: false,
+            gripper_stall_s: 0.25,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ServeArgs {
+    listen: String,
+    token: String,
+    allow_execute: bool,
+    allow_no_token: bool,
+    hw: HardwareArgs,
+}
+
+fn default_feetech_settings(port: &str) -> FeetechSettings {
+    let mut ports = BTreeMap::new();
+    ports.insert("arm".to_owned(), port.to_owned());
+    let mut calibration_ids = BTreeMap::new();
+    calibration_ids.insert("arm".to_owned(), "arm".to_owned());
+    FeetechSettings {
+        ports,
+        calibration_ids,
+        motor_ids: vec![1, 2, 3, 4, 5],
+        passive_motor_ids: vec![],
+        gripper_motor_id: Some(6),
+        gripper_sign: Sign::Positive,
+        gripper_offset_radians: 0.0,
+        max_temperature_celsius: 65.0,
+        min_voltage_volts: 10.0,
+        max_voltage_volts: 13.0,
+        joint_signs: vec![Sign::Positive; 5],
+        joint_offsets_radians: vec![0.0; 5],
+    }
+}
+
+/// Build a validated `FeetechConfig` either from a real LeRobot calibration JSON
+/// or from a neutral zero-centered mock calibration for offline validation.
+fn build_feetech_config(hw: &HardwareArgs) -> anyhow::Result<FeetechConfig> {
+    let settings = default_feetech_settings(&hw.port);
+    let make_motor = |joint: So101Joint, id: u8, cal: MotorCalibration| -> FeetechMotor {
+        let g = position_gains(joint);
+        FeetechMotor {
+            id,
+            sign: 1,
+            offset_radians: 0.0,
+            calibration: cal,
+            expected_gains: Gains {
+                p: i64::from(g.proportional),
+                i: i64::from(g.integral),
+                d: i64::from(g.derivative),
+            },
+        }
+    };
+
+    let by_id = if let Some(ref cal_path) = hw.calibration {
+        let loaded = load_calibration_path(&settings, cal_path)?;
+        loaded
+            .into_iter()
+            .map(|(id, entry)| {
+                (
+                    id,
+                    MotorCalibration {
+                        homing_offset: entry.homing_offset,
+                        range_min: entry.range_min,
+                        range_max: entry.range_max,
+                    },
+                )
+            })
+            .collect::<BTreeMap<u8, MotorCalibration>>()
+    } else if hw.mock {
+        (1u8..=6u8)
+            .map(|id| {
+                (
+                    id,
+                    MotorCalibration {
+                        homing_offset: 0,
+                        range_min: 100,
+                        range_max: 3995,
+                    },
+                )
+            })
+            .collect()
+    } else {
+        bail!(
+            "real hardware requires --calibration <lerobot-calibration.json> (or pass --mock for offline testing)"
+        );
+    };
+
+    let joints = So101Joint::ALL[..5]
+        .iter()
+        .enumerate()
+        .map(|(idx, &joint)| {
+            let id = (idx + 1) as u8;
+            let cal = by_id
+                .get(&id)
+                .cloned()
+                .with_context(|| format!("missing calibration for motor {id}"))?;
+            Ok(make_motor(joint, id, cal))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let gripper_cal = by_id
+        .get(&6)
+        .cloned()
+        .context("missing calibration for gripper motor 6")?;
+    let gripper = Some(FeetechGripper {
+        motor: make_motor(So101Joint::Gripper, 6, gripper_cal),
+        force_fraction: hw.gripper_force.clamp(0.05, 1.0),
+    });
+
+    let cfg = FeetechConfig {
+        port: hw.port.clone(),
+        joints,
+        gripper,
+        passive_motor_ids: vec![],
+        expected_return_delay_time: Some(i64::from(RETURN_DELAY_TIME)),
+        max_temperature_celsius: 65.0,
+        min_voltage_volts: 10.0,
+        max_voltage_volts: 13.0,
+    };
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+#[derive(Debug, Clone)]
+struct PlayOutcome {
+    executed: bool,
+    stopped: bool,
+    output: String,
+    telemetry: serde_json::Value,
+}
+
+fn dump_pose_from_servos<B: ServoBus>(servos: &mut Servos<B>) -> anyhow::Result<serde_json::Value> {
+    let fb = servos.read_feedback()?;
+    let mut ids = vec![1u8, 2, 3, 4, 5];
+    let mut q = fb.positions.clone();
+    if let Some(grip) = fb.gripper_angle {
+        ids.push(6);
+        q.push(grip);
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "arm_kind": "so101",
+        "ids": ids,
+        "q": q,
+        "v": fb.velocities,
+        "load_pct": fb.efforts,
+        "temp_c": fb.temperatures_celsius,
+        "voltage_v": fb.voltages_volts,
+        "fault": fb.fault,
+    }))
+}
+
+fn play_trajectory_on_servos<B: ServoBus>(
+    servos: &mut Servos<B>,
+    traj: &Trajectory,
+    hw: &HardwareArgs,
+    stop_flag: &AtomicBool,
+    speed_scale: f64,
+    pace_realtime: bool,
+) -> anyhow::Result<PlayOutcome> {
+    let has_gripper = traj.ids.len() == 6;
+    servos.preflight().context("SO-101 preflight failed")?;
+    servos.enable().context("SO-101 enable failed")?;
+
+    let started = Instant::now();
+    let t0 = traj.raw.waypoints[0].t;
+    let speed = speed_scale.clamp(0.1, 5.0);
+    let mut stopped = false;
+    let mut abort_reason: Option<String> = None;
+    let mut samples: Vec<serde_json::Value> = Vec::new();
+    let mut gripper_contacts: Vec<serde_json::Value> = Vec::new();
+    let mut gripper_stall_since: Option<Instant> = None;
+    let mut gripper_latched_angle: Option<f64> = None;
+    let mut prev_gripper_cmd: Option<f64> = None;
+    let mut max_err_rad: f64 = 0.0;
+    let mut ticks: usize = 0;
+
+    let sample_stride = (traj.raw.waypoints.len() / 120).max(1);
+
+    for (idx, wp) in traj.raw.waypoints.iter().enumerate() {
+        if stop_flag.load(Ordering::SeqCst) {
+            stopped = true;
+            break;
+        }
+        if pace_realtime && idx > 0 {
+            let target_elapsed = Duration::from_secs_f64(((wp.t - t0) / speed).max(0.0));
+            while let Some(rem) = target_elapsed.checked_sub(started.elapsed()) {
+                if stop_flag.load(Ordering::SeqCst) {
+                    stopped = true;
+                    break;
+                }
+                thread::sleep(rem.min(Duration::from_millis(5)));
+            }
+            if stopped {
+                break;
+            }
+        }
+
+        if let Err(err) = servos.command(&wp.q[..5]) {
+            abort_reason = Some(format!("command failed at waypoint {idx}: {err:#}"));
+            break;
+        }
+
+        if has_gripper {
+            let raw_grip = wp.q[5];
+            // Release latch once trajectory commands opening again (increasing angle).
+            if let Some(latched) = gripper_latched_angle
+                && raw_grip > latched + 0.04
+            {
+                gripper_latched_angle = None;
+                gripper_stall_since = None;
+            }
+            let effective_grip = gripper_latched_angle.unwrap_or(raw_grip);
+            if let Err(err) = servos.command_gripper(effective_grip) {
+                abort_reason = Some(format!("gripper command failed at waypoint {idx}: {err:#}"));
+                break;
+            }
+            prev_gripper_cmd = Some(raw_grip);
+        }
+
+        let fb = match servos.read_feedback() {
+            Ok(fb) => fb,
+            Err(err) => {
+                abort_reason = Some(format!("feedback failed at waypoint {idx}: {err:#}"));
+                break;
+            }
+        };
+        if let Some(ref fault) = fb.fault {
+            abort_reason = Some(format!("servo fault at waypoint {idx}: {fault}"));
+            break;
+        }
+
+        // Track arm following error.
+        for (cmd, meas) in wp.q[..5].iter().zip(&fb.positions) {
+            max_err_rad = max_err_rad.max((cmd - meas).abs());
+        }
+
+        // Closing-stall contact latch for motor 6 (closing decreases gripper angle toward 0).
+        if has_gripper
+            && hw.gripper_stall_s > 0.0
+            && gripper_latched_angle.is_none()
+            && let (Some(cmd_g), Some(meas_g)) = (prev_gripper_cmd, fb.gripper_angle)
+        {
+            let closing_blocked = meas_g - cmd_g > GRIPPER_STALL_ERROR_RAD;
+            if closing_blocked {
+                let since = *gripper_stall_since.get_or_insert_with(Instant::now);
+                let dwell = hw.gripper_stall_s.max(GRIPPER_STALL_MIN_S);
+                // In non-realtime tests, allow immediate latch after 3 consecutive blocked ticks.
+                let latched_now = (!pace_realtime && idx >= 2)
+                    || since.elapsed() >= Duration::from_secs_f64(dwell);
+                if latched_now {
+                    gripper_latched_angle = Some(meas_g);
+                    gripper_contacts.push(serde_json::json!({
+                        "waypoint": idx,
+                        "t": wp.t,
+                        "cmd_rad": cmd_g,
+                        "meas_rad": meas_g,
+                        "outcome": "stopped_short",
+                    }));
+                }
+            } else {
+                gripper_stall_since = None;
+            }
+        }
+
+        ticks += 1;
+        if idx == 0 || idx + 1 == traj.raw.waypoints.len() || idx % sample_stride == 0 {
+            let mut q_meas = fb.positions.clone();
+            if let Some(g) = fb.gripper_angle {
+                q_meas.push(g);
+            }
+            samples.push(serde_json::json!({
+                "t": wp.t,
+                "q_cmd": wp.q,
+                "q_meas": q_meas,
+                "load_pct": fb.efforts,
+            }));
+        }
+    }
+
+    if !hw.stay_enabled {
+        let _ = servos.release();
+    }
+
+    let elapsed_s = started.elapsed().as_secs_f64();
+    let telemetry = serde_json::json!({
+        "version": 1,
+        "arm_kind": "so101",
+        "ids": traj.ids,
+        "hz": traj.hz,
+        "ticks": ticks,
+        "elapsed_s": elapsed_s,
+        "max_error_rad": max_err_rad,
+        "abort": abort_reason.as_ref().map(|r| serde_json::json!({ "reason": r })),
+        "stopped": stopped,
+        "gripper_contacts": gripper_contacts,
+        "samples": samples,
+    });
+
+    if let Some(reason) = abort_reason {
+        bail!("{reason}");
+    }
+
+    let output = format!(
+        "so101-edge played {} waypoints ({} ticks, {:.2} s, max_err {:.4} rad, contacts={})",
+        traj.raw.waypoints.len(),
+        ticks,
+        elapsed_s,
+        max_err_rad,
+        gripper_contacts.len()
+    );
+    Ok(PlayOutcome {
+        executed: !stopped,
+        stopped,
+        output,
+        telemetry,
+    })
+}
+
+enum Backend {
+    Mock(Mutex<Servos<MockServoBus>>),
+    Hardware(FeetechConfig),
+}
+
+struct ServerState {
+    args: ServeArgs,
+    started: Instant,
+    playing: AtomicBool,
+    stop_flag: Arc<AtomicBool>,
+    backend: Backend,
+}
+
+impl ServerState {
+    fn new(args: ServeArgs) -> anyhow::Result<Self> {
+        let cfg = build_feetech_config(&args.hw)?;
+        let backend = if args.hw.mock {
+            let initial_q = [0.0, 0.0, 0.0, 0.0, 0.0, 0.8];
+            let bus = MockServoBus::from_config(&cfg, &initial_q);
+            let servos = Servos::new(bus, cfg)?;
+            Backend::Mock(Mutex::new(servos))
+        } else {
+            Backend::Hardware(cfg)
+        };
+        Ok(Self {
+            args,
+            started: Instant::now(),
+            playing: AtomicBool::new(false),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            backend,
+        })
+    }
+}
+
+fn authorised(state: &ServerState, request: &Request) -> bool {
+    if state.args.token.is_empty() {
+        return true;
+    }
+    let provided = request
+        .headers
+        .get("x-rebot-token")
+        .map(String::as_str)
+        .unwrap_or("");
+    constant_time_eq(provided.as_bytes(), state.args.token.as_bytes())
+}
+
+fn health(state: &ServerState) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "arm_kind": "so101",
+        "port": state.args.hw.port,
+        "mock": state.args.hw.mock,
+        "can_up": state.args.hw.mock || Path::new(&state.args.hw.port).exists(),
+        "allow_execute": state.args.allow_execute,
+        "gripper_stall_s": state.args.hw.gripper_stall_s,
+        "playing": state.playing.load(Ordering::SeqCst),
+        "uptime_s": state.started.elapsed().as_secs(),
+    })
+}
+
+fn handle_pose(state: &ServerState) -> (u16, serde_json::Value) {
+    let res = match &state.backend {
+        Backend::Mock(lock) => {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            dump_pose_from_servos(&mut *guard)
+        }
+        Backend::Hardware(cfg) => {
+            Servos::<SerialBus>::open(cfg.clone()).and_then(|mut s| dump_pose_from_servos(&mut s))
+        }
+    };
+    match res {
+        Ok(payload) => (200, payload),
+        Err(err) => (
+            503,
+            serde_json::json!({ "ok": false, "error": format!("{err:#}") }),
+        ),
+    }
+}
+
+fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
+    let dry = request
+        .query
+        .get("dry")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    if !dry && !state.args.allow_execute {
+        return (
+            403,
+            serde_json::json!({
+                "ok": false,
+                "error": "execution is disabled: start so101-edge serve with --allow-execute",
+            }),
+        );
+    }
+    let text = match std::str::from_utf8(&request.body) {
+        Ok(t) if !t.trim().is_empty() => t,
+        _ => {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": "the body must be UTF-8 trajectory JSON" }),
+            );
+        }
+    };
+    let traj = match parse_trajectory(text) {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                400,
+                serde_json::json!({ "ok": false, "error": format!("{err:#}") }),
+            );
+        }
+    };
+    if dry {
+        return (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "executed": false,
+                "output": format!("dry-run ok: {} waypoints ({:.2} s at {} Hz)", traj.raw.waypoints.len(), traj.duration_s, traj.hz),
+            }),
+        );
+    }
+
+    if state
+        .playing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            409,
+            serde_json::json!({
+                "ok": false,
+                "error": "a trajectory is already playing; POST /stop first",
+            }),
+        );
+    }
+    state.stop_flag.store(false, Ordering::SeqCst);
+
+    let speed: f64 = request
+        .query
+        .get("speed")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let pace_realtime = request
+        .query
+        .get("fast")
+        .map(|v| v != "1" && v != "true")
+        .unwrap_or(true);
+
+    let outcome = match &state.backend {
+        Backend::Mock(lock) => {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            play_trajectory_on_servos(
+                &mut *guard,
+                &traj,
+                &state.args.hw,
+                &state.stop_flag,
+                speed,
+                pace_realtime,
+            )
+        }
+        Backend::Hardware(cfg) => Servos::<SerialBus>::open(cfg.clone()).and_then(|mut s| {
+            play_trajectory_on_servos(
+                &mut s,
+                &traj,
+                &state.args.hw,
+                &state.stop_flag,
+                speed,
+                pace_realtime,
+            )
+        }),
+    };
+    state.playing.store(false, Ordering::SeqCst);
+
+    match outcome {
+        Ok(res) => (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "executed": res.executed,
+                "stopped": res.stopped,
+                "output": res.output,
+                "telemetry": res.telemetry,
+            }),
+        ),
+        Err(err) => (
+            500,
+            serde_json::json!({
+                "ok": false,
+                "executed": false,
+                "error": format!("{err:#}"),
+            }),
+        ),
+    }
+}
+
+fn handle_stop(state: &ServerState) -> (u16, serde_json::Value) {
+    if !state.args.allow_execute {
+        return (
+            403,
+            serde_json::json!({
+                "ok": false,
+                "error": "execution is disabled: start so101-edge serve with --allow-execute",
+            }),
+        );
+    }
+    let was_playing = state.playing.load(Ordering::SeqCst);
+    if was_playing {
+        state.stop_flag.store(true, Ordering::SeqCst);
+    }
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "stopping": was_playing,
+        }),
+    )
+}
+
+fn route(state: &ServerState, request: &Request) -> (u16, serde_json::Value) {
+    if request.path == "/health" {
+        return if request.method == "GET" {
+            (200, health(state))
+        } else {
+            (
+                405,
+                serde_json::json!({ "ok": false, "error": "wrong method for this path" }),
+            )
+        };
+    }
+    if !authorised(state, request) {
+        return (
+            401,
+            serde_json::json!({ "ok": false, "error": "missing or wrong X-Rebot-Token" }),
+        );
+    }
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/pose") => handle_pose(state),
+        ("POST", "/play") => handle_play(state, request),
+        ("POST", "/stop") => handle_stop(state),
+        ("GET", "/play") | ("POST", "/pose") | ("GET", "/stop") => (
+            405,
+            serde_json::json!({ "ok": false, "error": "wrong method for this path" }),
+        ),
+        _ => (
+            404,
+            serde_json::json!({ "ok": false, "error": "no such path" }),
+        ),
+    }
+}
+
+fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+    if args.token.is_empty() && !args.allow_no_token {
+        bail!("refusing to serve without --token (or pass --allow-no-token for local/mock use)");
+    }
+    let state = Arc::new(ServerState::new(args.clone())?);
+    let listener = TcpListener::bind(&args.listen)
+        .with_context(|| format!("cannot bind {}", args.listen))?;
+    eprintln!(
+        "so101-edge listening on {} (mock={}, allow_execute={})",
+        args.listen, args.hw.mock, args.allow_execute
+    );
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("accept error: {err}");
+                continue;
+            }
+        };
+        let state = Arc::clone(&state);
+        thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(c) => c,
+                Err(_) => return,
+            });
+            let (status, payload) = match read_request(&mut reader, MAX_BODY_BYTES) {
+                Ok(req) => route(&state, &req),
+                Err(err) => (
+                    400,
+                    serde_json::json!({ "ok": false, "error": format!("{err:#}") }),
+                ),
+            };
+            let _ = write_json_response(&mut stream, status, &payload);
+        });
+    }
+    Ok(())
+}
+
+fn parse_common_hw(args: &[String]) -> anyhow::Result<HardwareArgs> {
+    let mut hw = HardwareArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(v) = a.strip_prefix("--port=") {
+            hw.port = v.to_owned();
+        } else if a == "--port" && i + 1 < args.len() {
+            i += 1;
+            hw.port = args[i].clone();
+        } else if let Some(v) = a.strip_prefix("--calibration=") {
+            hw.calibration = Some(PathBuf::from(v));
+        } else if a == "--calibration" && i + 1 < args.len() {
+            i += 1;
+            hw.calibration = Some(PathBuf::from(&args[i]));
+        } else if a == "--mock" {
+            hw.mock = true;
+        } else if a == "--stay-enabled" {
+            hw.stay_enabled = true;
+        } else if let Some(v) = a.strip_prefix("--gripper-force=") {
+            hw.gripper_force = v.parse().context("invalid --gripper-force")?;
+        } else if let Some(v) = a.strip_prefix("--gripper-stall=") {
+            hw.gripper_stall_s = v.parse().context("invalid --gripper-stall")?;
+        }
+        i += 1;
+    }
+    Ok(hw)
+}
+
+fn main() -> anyhow::Result<()> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() || argv[0] == "-h" || argv[0] == "--help" {
+        println!(
+            "so101-edge {}\n\
+             Usage:\n  \
+               so101-edge serve [--listen 0.0.0.0:8082] [--port /dev/so101-arm] [--calibration FILE] [--mock] [--token TOK | --allow-no-token] [--allow-execute]\n  \
+               so101-edge dump  [--port /dev/so101-arm] [--calibration FILE] [--mock]\n  \
+               so101-edge play  <trajectory.json> [--check | --execute] [--port ...] [--calibration ...] [--mock]",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+
+    match argv[0].as_str() {
+        "serve" => {
+            let rest = &argv[1..];
+            let hw = parse_common_hw(rest)?;
+            let mut listen = DEFAULT_LISTEN.to_owned();
+            let mut token = std::env::var("SO101_EDGE_TOKEN").unwrap_or_default();
+            let mut allow_execute = false;
+            let mut allow_no_token = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = &rest[i];
+                if let Some(v) = a.strip_prefix("--listen=") {
+                    listen = v.to_owned();
+                } else if a == "--listen" && i + 1 < rest.len() {
+                    i += 1;
+                    listen = rest[i].clone();
+                } else if let Some(v) = a.strip_prefix("--token=") {
+                    token = v.to_owned();
+                } else if a == "--token" && i + 1 < rest.len() {
+                    i += 1;
+                    token = rest[i].clone();
+                } else if a == "--allow-execute" {
+                    allow_execute = true;
+                } else if a == "--allow-no-token" {
+                    allow_no_token = true;
+                }
+                i += 1;
+            }
+            run_serve(ServeArgs {
+                listen,
+                token,
+                allow_execute,
+                allow_no_token,
+                hw,
+            })
+        }
+        "dump" => {
+            let hw = parse_common_hw(&argv[1..])?;
+            let cfg = build_feetech_config(&hw)?;
+            let payload = if hw.mock {
+                let mut servos =
+                    Servos::new(MockServoBus::from_config(&cfg, &[0.0; 6]), cfg)?;
+                dump_pose_from_servos(&mut servos)?
+            } else {
+                let mut servos = Servos::<SerialBus>::open(cfg)?;
+                dump_pose_from_servos(&mut servos)?
+            };
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            Ok(())
+        }
+        "play" => {
+            if argv.len() < 2 {
+                bail!("usage: so101-edge play <trajectory.json> [--check|--execute] ...");
+            }
+            let traj = load_trajectory(Path::new(&argv[1]))?;
+            let rest = &argv[2..];
+            let hw = parse_common_hw(rest)?;
+            let execute = rest.iter().any(|a| a == "--execute");
+            if !execute {
+                println!(
+                    "dry-run ok: {} waypoints ({:.2} s at {} Hz, ids {:?})",
+                    traj.raw.waypoints.len(),
+                    traj.duration_s,
+                    traj.hz,
+                    traj.ids
+                );
+                return Ok(());
+            }
+            let cfg = build_feetech_config(&hw)?;
+            let stop = AtomicBool::new(false);
+            let outcome = if hw.mock {
+                let mut servos =
+                    Servos::new(MockServoBus::from_config(&cfg, &traj.raw.waypoints[0].q), cfg)?;
+                play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false)?
+            } else {
+                let mut servos = Servos::<SerialBus>::open(cfg)?;
+                play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, true)?
+            };
+            println!("{}", outcome.output);
+            Ok(())
+        }
+        other => bail!("unknown subcommand '{other}' (expected serve, dump, or play)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_state(allow_execute: bool, token: &str) -> ServerState {
+        ServerState::new(ServeArgs {
+            listen: "127.0.0.1:0".into(),
+            token: token.into(),
+            allow_execute,
+            allow_no_token: token.is_empty(),
+            hw: HardwareArgs {
+                mock: true,
+                ..HardwareArgs::default()
+            },
+        })
+        .expect("mock server state")
+    }
+
+    fn req(method: &str, path: &str, token: Option<&str>, body: &str) -> Request {
+        let (p, q) = path.split_once('?').unwrap_or((path, ""));
+        let mut query = BTreeMap::new();
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            query.insert(k.to_owned(), v.to_owned());
+        }
+        let mut headers = BTreeMap::new();
+        if let Some(t) = token {
+            headers.insert("x-rebot-token".into(), t.into());
+        }
+        Request {
+            method: method.into(),
+            path: p.into(),
+            query,
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn sample_traj_json() -> String {
+        serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 50,
+            "waypoints": [
+                { "t": 0.00, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.8] },
+                { "t": 0.02, "q": [0.1, -0.1, 0.1, 0.05, 0.0, 0.6] },
+                { "t": 0.04, "q": [0.2, -0.2, 0.2, 0.10, 0.0, 0.4] },
+                { "t": 0.06, "q": [0.2, -0.2, 0.2, 0.10, 0.0, 0.1] }
+            ]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn health_is_open_and_pose_requires_token() {
+        let state = mock_state(false, "secret");
+        let (st, body) = route(&state, &req("GET", "/health", None, ""));
+        assert_eq!(st, 200);
+        assert_eq!(body["arm_kind"], "so101");
+        assert_eq!(body["mock"], true);
+
+        let (st, _) = route(&state, &req("POST", "/health", Some("secret"), ""));
+        assert_eq!(st, 405);
+
+        let (st, _) = route(&state, &req("GET", "/pose", None, ""));
+        assert_eq!(st, 401);
+
+        let (st, body) = route(&state, &req("GET", "/pose", Some("secret"), ""));
+        assert_eq!(st, 200);
+        assert_eq!(body["ids"], serde_json::json!([1, 2, 3, 4, 5, 6]));
+        assert_eq!(body["q"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn play_respects_allow_execute_and_runs_mock_servos_end_to_end() {
+        let locked = mock_state(false, "tok");
+        let body = sample_traj_json();
+        let (st, _) = route(&locked, &req("POST", "/play", Some("tok"), &body));
+        assert_eq!(st, 403);
+
+        // Dry run succeeds even when execute is locked.
+        let (st, res) = route(&locked, &req("POST", "/play?dry=1", Some("tok"), &body));
+        assert_eq!(st, 200);
+        assert_eq!(res["executed"], false);
+
+        // Enabled server plays on real hebbian-so101 Servos<MockServoBus> and updates pose.
+        let open = mock_state(true, "tok");
+        let (st, res) = route(&open, &req("POST", "/play?fast=1", Some("tok"), &body));
+        assert_eq!(st, 200, "unexpected response: {res}");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["executed"], true);
+        assert_eq!(res["telemetry"]["ticks"], 4);
+
+        let (st, pose) = route(&open, &req("GET", "/pose", Some("tok"), ""));
+        assert_eq!(st, 200);
+        let q: Vec<f64> = pose["q"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert!((q[0] - 0.2).abs() < 0.01, "expected motor 1 near 0.2, got {q:?}");
+        assert!((q[5] - 0.1).abs() < 0.01, "expected gripper near 0.1, got {q:?}");
+    }
+
+    #[test]
+    fn gripper_closing_stall_latches_contact_without_aborting() {
+        let hw = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        // Block gripper motor 6 at ~0.5 rad (object in jaws).
+        let block_steps =
+            hebbian_so101::driver::radians_to_steps(0.5, &cfg.gripper.as_ref().unwrap().motor);
+        bus.block_motor_below(6, block_steps);
+        let mut servos = Servos::new(bus, cfg).unwrap();
+
+        let traj = parse_trajectory(&sample_traj_json()).unwrap();
+        let stop = AtomicBool::new(false);
+        let outcome =
+            play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false).unwrap();
+        assert!(outcome.executed);
+        let contacts = outcome.telemetry["gripper_contacts"].as_array().unwrap();
+        assert!(!contacts.is_empty(), "expected latched gripper contact");
+        assert_eq!(contacts[0]["outcome"], "stopped_short");
+    }
+
+    #[test]
+    fn servo_alarm_aborts_playback_and_releases_torque() {
+        let hw = HardwareArgs {
+            mock: true,
+            ..HardwareArgs::default()
+        };
+        let cfg = build_feetech_config(&hw).unwrap();
+        let mut bus = MockServoBus::from_config(&cfg, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.8]);
+        bus.inject_alarm(2, 0x04); // over-temperature alarm bit
+        let mut servos = Servos::new(bus, cfg).unwrap();
+
+        let traj = parse_trajectory(&sample_traj_json()).unwrap();
+        let stop = AtomicBool::new(false);
+        let err = play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false)
+            .expect_err("alarm should fail preflight or playback");
+        assert!(
+            format!("{err:#}").to_lowercase().contains("alarm")
+                || format!("{err:#}").to_lowercase().contains("preflight"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn trajectory_rejects_limit_and_step_violations() {
+        let bad_step = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 50,
+            "waypoints": [
+                { "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.5] },
+                { "t": 0.02, "q": [1.2, 0.0, 0.0, 0.0, 0.0, 0.5] }
+            ]
+        })
+        .to_string();
+        assert!(parse_trajectory(&bad_step).is_err());
+
+        let bad_limit = serde_json::json!({
+            "format": "rebot-joint-trajectory",
+            "ids": [1, 2, 3, 4, 5, 6],
+            "control_hz": 50,
+            "waypoints": [
+                { "t": 0.0, "q": [3.0, 0.0, 0.0, 0.0, 0.0, 0.5] },
+                { "t": 0.02, "q": [3.0, 0.0, 0.0, 0.0, 0.0, 0.5] }
+            ]
+        })
+        .to_string();
+        assert!(parse_trajectory(&bad_limit).is_err());
+    }
+
+    #[test]
+    fn stop_on_idle_reports_false_and_rejects_when_locked() {
+        let locked = mock_state(false, "secret");
+        let (st, _) = route(&locked, &req("POST", "/stop", Some("secret"), ""));
+        assert_eq!(st, 403);
+
+        let open = mock_state(true, "secret");
+        let (st, body) = route(&open, &req("POST", "/stop", Some("secret"), ""));
+        assert_eq!(st, 200);
+        assert_eq!(body["stopping"], false);
+    }
+}

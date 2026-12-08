@@ -13,6 +13,9 @@ use parry3d_f64::shape::ConvexPolyhedron;
 
 use crate::meshes::B601_LINK_HULLS;
 use crate::model::ArmModel;
+use crate::so101_meshes::SO101_LINK_HULLS;
+use k::prelude::*;
+use nalgebra::{Translation3, UnitQuaternion};
 
 /// Non-adjacent link index pairs into `B601_LINK_HULLS` checked for self-collision.
 ///
@@ -182,4 +185,268 @@ pub(crate) fn mesh_lowest_z_current(arm: &ArmModel) -> Option<f64> {
         }
     }
     Some(lowest)
+}
+
+// --------------------------------------------------------------------------- //
+// SO-101 kinematics + self-collision + heterogeneous B601 <-> SO-101 collision
+// --------------------------------------------------------------------------- //
+
+/// Non-adjacent SO-101 link pairs checked for self-collision.
+/// Indices: 0=base_link, 1=shoulder_link, 2=upper_arm_link, 3=lower_arm_link,
+///          4=wrist_link, 5=gripper_link, 6=moving_jaw_so101_v1_link.
+const SO101_CHECKED_PAIRS: &[(usize, usize)] = &[
+    (0, 2),
+    (0, 3),
+    (0, 4),
+    (0, 5),
+    (0, 6),
+    (1, 3),
+    (1, 4),
+    (1, 5),
+    (1, 6),
+    (2, 4),
+    (2, 5),
+    (2, 6),
+    (3, 5),
+    (3, 6),
+];
+
+const SO101_MOVING_LINK_INDICES: &[usize] = &[2, 3, 4, 5, 6];
+
+pub(crate) const SO101_ARM_JOINTS: [&str; 5] = [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+];
+
+static SO101_HULLS: OnceLock<B601Hulls> = OnceLock::new();
+
+fn so101_hulls() -> &'static B601Hulls {
+    SO101_HULLS.get_or_init(|| {
+        let mut links = Vec::with_capacity(SO101_LINK_HULLS.len());
+        for def in SO101_LINK_HULLS {
+            let points: Vec<Point3<f64>> = def
+                .vertices
+                .iter()
+                .map(|v| Point3::new(v[0], v[1], v[2]))
+                .collect();
+            let poly = ConvexPolyhedron::from_convex_hull(&points)
+                .unwrap_or_else(|| panic!("SO-101 convex hull failed for link {}", def.name));
+            links.push(LinkHull {
+                name: def.name,
+                poly,
+                points,
+            });
+        }
+        B601Hulls { links }
+    })
+}
+
+pub(crate) struct So101Model {
+    chain: k::Chain<f64>,
+    arm_indices: [usize; 5],
+    gripper_index: Option<usize>,
+}
+
+impl So101Model {
+    pub fn new(urdf: &str) -> Self {
+        let robot = urdf_rs::read_from_string(urdf)
+            .unwrap_or_else(|e| panic!("SO-101 URDF parse failed: {e}"));
+        let chain = k::Chain::<f64>::from(&robot);
+        // Map each SO-101 joint name to its exact slot in `chain.set_joint_positions_unchecked`,
+        // independent of `<joint>` declaration order in the URDF.
+        let names: Vec<String> = chain
+            .iter_joints()
+            .map(|j| j.name.clone())
+            .collect();
+        let arm_indices = std::array::from_fn(|i| {
+            let target = SO101_ARM_JOINTS[i];
+            names
+                .iter()
+                .position(|n| n == target)
+                .unwrap_or_else(|| panic!("SO-101 joint not found in chain: {target}"))
+        });
+        let gripper_index = names.iter().position(|n| n == "gripper");
+        Self {
+            chain,
+            arm_indices,
+            gripper_index,
+        }
+    }
+
+    /// Set the 5 SO-101 arm joints + optional gripper angle (rad) by joint name.
+    pub fn set_joints(&self, q5: &[f64], jaw_rad: f64) {
+        if q5.len() != 5 || !q5.iter().all(|v| v.is_finite()) || !jaw_rad.is_finite() {
+            panic!("SO-101 expects 5 finite arm joint angles and finite jaw_rad");
+        }
+        let mut q = vec![0.0; self.chain.dof()];
+        for (i, &val) in q5.iter().enumerate() {
+            q[self.arm_indices[i]] = val;
+        }
+        if let Some(g_idx) = self.gripper_index {
+            q[g_idx] = jaw_rad;
+        }
+        self.chain.set_joint_positions_unchecked(&q);
+        self.chain.update_transforms();
+    }
+
+    pub fn link_world_transform(&self, link_name: &str) -> Option<Isometry3<f64>> {
+        let node = self.chain.find_link(link_name)?;
+        let t = node.world_transform()?;
+        Some(Isometry3::from_parts(t.translation, t.rotation))
+    }
+
+    pub fn fk_pose(&self, q5: &[f64], jaw_rad: f64) -> Isometry3<f64> {
+        self.set_joints(q5, jaw_rad);
+        self.link_world_transform("gripper_frame_link")
+            .or_else(|| self.link_world_transform("gripper_link"))
+            .unwrap_or_else(|| panic!("SO-101 gripper_frame_link not found"))
+    }
+}
+
+pub(crate) fn iso_from_base_pose(base_pose: &[f64]) -> Isometry3<f64> {
+    if base_pose.is_empty() {
+        return Isometry3::identity();
+    }
+    if base_pose.len() != 6 || !base_pose.iter().all(|v| v.is_finite()) {
+        panic!("base_pose must be empty or 6 finite floats [x, y, z, roll, pitch, yaw]");
+    }
+    let tr = Translation3::new(base_pose[0], base_pose[1], base_pose[2]);
+    let rot = UnitQuaternion::from_euler_angles(base_pose[3], base_pose[4], base_pose[5]);
+    Isometry3::from_parts(tr, rot)
+}
+
+fn so101_link_poses(arm: &So101Model) -> Option<[Isometry3<f64>; 7]> {
+    let hulls = so101_hulls();
+    let mut poses = [Isometry3::identity(); 7];
+    for (idx, link) in hulls.links.iter().enumerate() {
+        poses[idx] = arm.link_world_transform(link.name)?;
+    }
+    Some(poses)
+}
+
+pub(crate) struct So101SelfCheck {
+    pub collision: bool,
+    pub min_clearance_m: f64,
+    pub pair: Option<(&'static str, &'static str)>,
+    pub lowest_z_m: f64,
+}
+
+pub(crate) fn so101_self_collision(
+    arm: &So101Model,
+    q5: &[f64],
+    jaw_rad: f64,
+) -> So101SelfCheck {
+    arm.set_joints(q5, jaw_rad);
+    let hulls = so101_hulls();
+    let poses = so101_link_poses(arm).unwrap_or_else(|| panic!("URDF is not an SO-101 link tree"));
+    let mut min_signed = f64::INFINITY;
+    let mut worst_pair = None;
+    for &(i, j) in SO101_CHECKED_PAIRS {
+        let poly_a = &hulls.links[i].poly;
+        let poly_b = &hulls.links[j].poly;
+        let signed = match query::contact(&poses[i], poly_a, &poses[j], poly_b, 0.25) {
+            Ok(Some(c)) => c.dist,
+            Ok(None) => query::distance(&poses[i], poly_a, &poses[j], poly_b).unwrap_or(f64::INFINITY),
+            Err(_) => f64::NEG_INFINITY,
+        };
+        if signed < min_signed {
+            min_signed = signed;
+            worst_pair = Some((hulls.links[i].name, hulls.links[j].name));
+        }
+    }
+    let mut lowest_z = f64::INFINITY;
+    for &idx in SO101_MOVING_LINK_INDICES {
+        let iso = &poses[idx];
+        for pt in &hulls.links[idx].points {
+            let z = (iso * pt).z;
+            if z < lowest_z {
+                lowest_z = z;
+            }
+        }
+    }
+    So101SelfCheck {
+        collision: min_signed < -0.005,
+        min_clearance_m: min_signed,
+        pair: worst_pair,
+        lowest_z_m: lowest_z,
+    }
+}
+
+pub(crate) struct InterArmCheck {
+    pub collision: bool,
+    pub min_clearance_m: f64,
+    pub b601_link: &'static str,
+    pub so101_link: &'static str,
+    pub b601_tip_world: [f64; 3],
+    pub so101_tip_world: [f64; 3],
+    pub tip_distance_m: f64,
+}
+
+/// Exact signed surface clearance (m) across all 10 x 7 = 70 convex-hull link pairs
+/// between a B601-RS and an SO-101 placed in a shared world frame via `base_pose`.
+pub(crate) fn inter_arm_clearance(
+    b601: &ArmModel,
+    b601_q6: &[f64],
+    b601_jaw_m: f64,
+    b601_base: &Isometry3<f64>,
+    so101: &So101Model,
+    so101_q5: &[f64],
+    so101_jaw_rad: f64,
+    so101_base: &Isometry3<f64>,
+) -> InterArmCheck {
+    b601.set_arm_and_jaw(b601_q6, b601_jaw_m);
+    so101.set_joints(so101_q5, so101_jaw_rad);
+
+    let bh = b601_hulls();
+    let sh = so101_hulls();
+    let bp = link_world_poses(b601).unwrap_or_else(|| panic!("b601_urdf is not a B601 link tree"));
+    let sp = so101_link_poses(so101).unwrap_or_else(|| panic!("so101_urdf is not an SO-101 link tree"));
+
+    let mut b_world = [Isometry3::identity(); 10];
+    for i in 0..10 {
+        b_world[i] = b601_base * bp[i];
+    }
+    let mut s_world = [Isometry3::identity(); 7];
+    for j in 0..7 {
+        s_world[j] = so101_base * sp[j];
+    }
+
+    let mut min_signed = f64::INFINITY;
+    let mut best_b = bh.links[0].name;
+    let mut best_s = sh.links[0].name;
+
+    for i in 0..10 {
+        let poly_b = &bh.links[i].poly;
+        for j in 0..7 {
+            let poly_s = &sh.links[j].poly;
+            let signed = match query::contact(&b_world[i], poly_b, &s_world[j], poly_s, 0.5) {
+                Ok(Some(c)) => c.dist,
+                Ok(None) => query::distance(&b_world[i], poly_b, &s_world[j], poly_s)
+                    .unwrap_or(f64::INFINITY),
+                Err(_) => f64::NEG_INFINITY,
+            };
+            if signed < min_signed {
+                min_signed = signed;
+                best_b = bh.links[i].name;
+                best_s = sh.links[j].name;
+            }
+        }
+    }
+
+    let b_tip = b_world[7].translation.vector;
+    let s_tip = (so101_base * so101.fk_pose(so101_q5, so101_jaw_rad)).translation.vector;
+    let tip_dist = (b_tip - s_tip).norm();
+
+    InterArmCheck {
+        collision: min_signed <= 0.0,
+        min_clearance_m: min_signed,
+        b601_link: best_b,
+        so101_link: best_s,
+        b601_tip_world: [b_tip.x, b_tip.y, b_tip.z],
+        so101_tip_world: [s_tip.x, s_tip.y, s_tip.z],
+        tip_distance_m: tip_dist,
+    }
 }

@@ -18,6 +18,7 @@ mod mesh_collision;
 mod meshes;
 mod model;
 mod plan;
+mod so101_meshes;
 
 pub(crate) use config::Config;
 use config::{json_finite, json_pos_usize};
@@ -520,6 +521,196 @@ fn rebot_ray_plane(
         "point": point,
         "distance": distance,
         "grazing_deg": grazing,
+    }))
+}
+
+// --------------------------------------------------------------------------- //
+// SO-101 kinematics & heterogeneous B601 <-> SO-101 inter-arm collision
+// --------------------------------------------------------------------------- //
+
+/// Forward kinematics for SO-101 `gripper_frame_link` at 5 arm joint angles + jaw angle (rad).
+/// Returns `[x, y, z, qw, qx, qy, qz]` in the SO-101 base frame.
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_so101_fk(urdf: &str, q5: Vec<f64>, jaw_rad: default!(f64, 0.0)) -> Vec<f64> {
+    let arm = mesh_collision::So101Model::new(urdf);
+    let t = arm.fk_pose(&q5, jaw_rad);
+    let tr = t.translation.vector;
+    let r = t.rotation;
+    vec![tr.x, tr.y, tr.z, r.w, r.i, r.j, r.k]
+}
+
+/// Exact convex-hull self-collision and lowest moving-link Z for an SO-101 pose.
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_so101_self_collision(
+    urdf: &str,
+    q5: Vec<f64>,
+    jaw_rad: default!(f64, 0.0),
+) -> pgrx::JsonB {
+    let arm = mesh_collision::So101Model::new(urdf);
+    let res = mesh_collision::so101_self_collision(&arm, &q5, jaw_rad);
+    pgrx::JsonB(serde_json::json!({
+        "collision": res.collision,
+        "min_clearance_m": res.min_clearance_m,
+        "pair": res.pair.map(|(a, b)| vec![a, b]),
+        "lowest_z_m": res.lowest_z_m,
+    }))
+}
+
+/// Exact `parry3d-f64` signed clearance across all 70 B601 x SO-101 link hull pairs
+/// in a shared world frame (`base_pose` = `[]` or `[x, y, z, roll, pitch, yaw]`).
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_inter_arm_clearance(
+    b601_urdf: &str,
+    b601_q6: Vec<f64>,
+    b601_jaw_m: f64,
+    b601_base_pose: Vec<f64>,
+    so101_urdf: &str,
+    so101_q5: Vec<f64>,
+    so101_jaw_rad: f64,
+    so101_base_pose: Vec<f64>,
+) -> pgrx::JsonB {
+    let b601 = ArmModel::new(b601_urdf);
+    let so101 = mesh_collision::So101Model::new(so101_urdf);
+    let b_iso = mesh_collision::iso_from_base_pose(&b601_base_pose);
+    let s_iso = mesh_collision::iso_from_base_pose(&so101_base_pose);
+    let res = mesh_collision::inter_arm_clearance(
+        &b601,
+        &b601_q6,
+        b601_jaw_m,
+        &b_iso,
+        &so101,
+        &so101_q5,
+        so101_jaw_rad,
+        &s_iso,
+    );
+    pgrx::JsonB(serde_json::json!({
+        "collision": res.collision,
+        "min_clearance_m": res.min_clearance_m,
+        "b601_link": res.b601_link,
+        "so101_link": res.so101_link,
+        "b601_tip_world": res.b601_tip_world,
+        "so101_tip_world": res.so101_tip_world,
+        "tip_distance_m": res.tip_distance_m,
+    }))
+}
+
+fn sample_traj_at(waypoints: &[serde_json::Value], t: f64, n_dof: usize) -> Vec<f64> {
+    if waypoints.is_empty() {
+        panic!("trajectory has no waypoints");
+    }
+    let read_wp = |wp: &serde_json::Value| -> (f64, Vec<f64>) {
+        let wt = json_finite(&wp["t"], "waypoint.t");
+        let qa = wp["q"]
+            .as_array()
+            .unwrap_or_else(|| panic!("waypoint missing q array"));
+        if qa.len() < n_dof {
+            panic!("waypoint q len {} < expected {n_dof}", qa.len());
+        }
+        let q: Vec<f64> = qa.iter().map(|v| json_finite(v, "waypoint.q")).collect();
+        (wt, q)
+    };
+    let (t0, q0) = read_wp(&waypoints[0]);
+    if t <= t0 || waypoints.len() == 1 {
+        return q0;
+    }
+    let (t_last, q_last) = read_wp(waypoints.last().unwrap());
+    if t >= t_last {
+        return q_last;
+    }
+    for i in 1..waypoints.len() {
+        let (ta, qa) = read_wp(&waypoints[i - 1]);
+        let (tb, qb) = read_wp(&waypoints[i]);
+        if t <= tb {
+            let dt = (tb - ta).max(1e-9);
+            let alpha = ((t - ta) / dt).clamp(0.0, 1.0);
+            return qa
+                .iter()
+                .zip(qb.iter())
+                .map(|(a, b)| a + alpha * (b - a))
+                .collect();
+        }
+    }
+    q_last
+}
+
+/// Time-synchronized inter-arm `parry3d-f64` collision sweep across two planned
+/// trajectories (`b601_traj` and `so101_traj` in `rebot-joint-trajectory` JSON format).
+#[pg_extern(immutable, parallel_safe)]
+fn rebot_inter_arm_path_safe(
+    b601_urdf: &str,
+    b601_traj: pgrx::JsonB,
+    b601_base_pose: Vec<f64>,
+    so101_urdf: &str,
+    so101_traj: pgrx::JsonB,
+    so101_base_pose: Vec<f64>,
+    min_clearance_m: default!(f64, 0.015),
+    samples: default!(i32, 60),
+) -> pgrx::JsonB {
+    if !(2..=2000).contains(&samples) || !min_clearance_m.is_finite() {
+        panic!("invalid samples or min_clearance_m");
+    }
+    let b_wps = b601_traj.0["waypoints"]
+        .as_array()
+        .unwrap_or_else(|| panic!("b601_traj missing waypoints"));
+    let s_wps = so101_traj.0["waypoints"]
+        .as_array()
+        .unwrap_or_else(|| panic!("so101_traj missing waypoints"));
+    if b_wps.is_empty() || s_wps.is_empty() {
+        panic!("trajectories must have at least one waypoint");
+    }
+    let dur_b = json_finite(&b_wps.last().unwrap()["t"], "b601 duration");
+    let dur_s = json_finite(&s_wps.last().unwrap()["t"], "so101 duration");
+    let total_dur = dur_b.max(dur_s).max(0.0);
+
+    let b601 = ArmModel::new(b601_urdf);
+    let so101 = mesh_collision::So101Model::new(so101_urdf);
+    let b_iso = mesh_collision::iso_from_base_pose(&b601_base_pose);
+    let s_iso = mesh_collision::iso_from_base_pose(&so101_base_pose);
+
+    let mut worst_clr = f64::INFINITY;
+    let mut worst_t = 0.0;
+    let mut worst_b = "";
+    let mut worst_s = "";
+
+    let n = samples as usize;
+    for i in 0..n {
+        let frac = if n > 1 { i as f64 / (n - 1) as f64 } else { 0.0 };
+        let t = frac * total_dur;
+        let bq = sample_traj_at(b_wps, t, 6);
+        let sq = sample_traj_at(s_wps, t, 5);
+        // Convert B601 motor 7 rad (0..4.9) roughly to finger slide (0..0.05 m).
+        let b_jaw_m = if bq.len() >= 7 {
+            ((bq[6] / 4.90).clamp(0.0, 1.0)) * 0.045
+        } else {
+            0.0
+        };
+        let s_jaw_rad = if sq.len() >= 6 { sq[5] } else { 0.0 };
+        let chk = mesh_collision::inter_arm_clearance(
+            &b601,
+            &bq[..6],
+            b_jaw_m,
+            &b_iso,
+            &so101,
+            &sq[..5],
+            s_jaw_rad,
+            &s_iso,
+        );
+        if chk.min_clearance_m < worst_clr {
+            worst_clr = chk.min_clearance_m;
+            worst_t = t;
+            worst_b = chk.b601_link;
+            worst_s = chk.so101_link;
+        }
+    }
+
+    pgrx::JsonB(serde_json::json!({
+        "safe": worst_clr >= min_clearance_m,
+        "min_clearance_m": worst_clr,
+        "required_clearance_m": min_clearance_m,
+        "worst_t_s": worst_t,
+        "b601_link": worst_b,
+        "so101_link": worst_s,
+        "samples_checked": n,
     }))
 }
 

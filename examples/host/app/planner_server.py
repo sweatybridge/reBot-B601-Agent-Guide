@@ -64,6 +64,8 @@ sys.path.insert(0, str(HERE))
 import numpy as np  # noqa: E402
 
 import rebot_ik  # noqa: E402
+import multi_arm  # noqa: E402
+import so101_ik  # noqa: E402
 import sweep  # noqa: E402
 import traj  # noqa: E402
 
@@ -296,8 +298,31 @@ class GatewayError(Exception):
         return body
 
 
-def edge_request(method, path, body=None, timeout=30):
-    """One call to `rebot-edge serve`; returns (status, payload)."""
+def get_arm_registry():
+    """Current arm registry (re-reads env so tests can override EDGE_URL / SO101_EDGE_URL)."""
+    return multi_arm.load_arm_registry(EDGE_URL, EDGE_TOKEN)
+
+
+def get_arm_spec(arm_id: str | None) -> multi_arm.ArmSpec:
+    reg = get_arm_registry()
+    name = str(arm_id or PG_ARM or "b601").strip()
+    if name not in reg:
+        raise GatewayError(
+            "unknown or unconfigured arm '%s' (configured: %s)"
+            % (name, ", ".join(sorted(reg))),
+            404,
+        )
+    return reg[name]
+
+
+def edge_request(method, path, body=None, timeout=30, arm=None):
+    """One call to an arm edge server (`rebot-edge` or `so101-edge`); returns (status, payload)."""
+    if arm and arm != "b601":
+        spec = get_arm_spec(arm)
+        try:
+            return multi_arm.arm_edge_request(spec, method, path, body=body, timeout=timeout)
+        except RuntimeError as error:
+            raise GatewayError(str(error), 502) from error
     data = None
     headers = {}
     if body is not None:
@@ -319,8 +344,11 @@ def edge_request(method, path, body=None, timeout=30):
         raise GatewayError("cannot reach the edge at %s: %s" % (EDGE_URL, error), 502) from error
 
 
-def dump_pose():
-    status, payload = edge_request("GET", "/pose", timeout=20)
+def dump_pose(arm=None):
+    if arm and arm != "b601":
+        status, payload = edge_request("GET", "/pose", timeout=20, arm=arm)
+    else:
+        status, payload = edge_request("GET", "/pose", timeout=20)
     if status != 200:
         raise GatewayError(payload.get("error", "the edge refused the pose dump"), 502)
     if "ids" not in payload or "q" not in payload:
@@ -391,12 +419,27 @@ def read_telemetry(entry_id):
 def fk_one(body):
     """Forward kinematics of a measured pose: the tool tip and the joint origins.
 
-    Read-only and offline-safe: rebot_ik is pure numpy (no Pinocchio), so the
-    capture server can ask for FK of telemetry joints without an arm or a
-    planner image. Motor 7 is the gripper and not part of the chain; it is
-    accepted and ignored, exactly as the player treats it.
+    Supports both B601 (default: 7 angles, motor 7 gripper) and SO-101
+    (`arm="so101"`: 5 or 6 angles, motor 6 gripper).
     """
+    arm_name = str(body.get("arm") or "").strip().lower()
     q = body.get("q")
+    if arm_name == "so101":
+        if not isinstance(q, (list, tuple)) or len(q) not in (5, 6):
+            raise GatewayError("SO-101 'q' must have 5 or 6 joint angles (motor 6 is the gripper)")
+        try:
+            values = [float(value) for value in q]
+        except (TypeError, ValueError) as error:
+            raise GatewayError("'q' must be numeric") from error
+        if not all(math.isfinite(value) for value in values):
+            raise GatewayError("'q' must be finite")
+        tool, links = so101_ik.forward(np.asarray(values[:5], dtype=float), with_links=True)
+        return {
+            "ok": True,
+            "arm": "so101",
+            "tip_m": [float(v) for v in tool[:3, 3]],
+            "points_m": [[float(v) for v in p] for p in links],
+        }
     if not isinstance(q, (list, tuple)) or len(q) != 7:
         raise GatewayError("'q' must be seven joint angles (motor 7 is the gripper)")
     try:
@@ -553,8 +596,68 @@ def compact_targets(body):
     return targets, gripper
 
 
+def _save_plan_payload(plan_id: str, arm_id: str, payload: dict, summary: dict) -> tuple[str, int]:
+    """Persist one trajectory payload to PG substrate (when configured) or OUT_DIR."""
+    raw = json.dumps(payload, separators=(",", ":"))
+    mirror = pg_mirror()
+    if mirror is not None:
+        try:
+            mirror.mirror_plan(plan_id, plan_id, arm_id, raw.encode("utf-8"), summary)
+            return "pg:evidence.plan/%s" % plan_id, len(raw)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("PG plan persist for %s/%s failed, falling back to OUT_DIR: %s",
+                            arm_id, plan_id, exc)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUT_DIR / ("%s.json" % plan_id)
+    path.write_text(raw, encoding="utf-8")
+    return str(path), path.stat().st_size
+
+
+def _load_plan_payload(plan_id: str) -> dict:
+    mirror = pg_mirror()
+    if mirror is not None:
+        try:
+            row = mirror.store.plan_fetch(plan_id, MAX_AGE_S)
+        except Exception as exc:  # noqa: BLE001
+            raise GatewayError("plan store unavailable: %s" % exc, 503) from exc
+        if row is not None:
+            if row["expired"]:
+                raise GatewayError("plan %s is %.0f s old (limit %.0f s): plan again"
+                                   % (plan_id, row["age_s"], MAX_AGE_S), 409)
+            return json.loads(row["bytes"])
+    path = OUT_DIR / ("%s.json" % plan_id)
+    if not path.is_file():
+        raise GatewayError("no plan %s found" % plan_id, 404)
+    age = time.time() - path.stat().st_mtime
+    if age > MAX_AGE_S:
+        raise GatewayError("plan %s is %.0f s old (limit %.0f s): plan again" % (plan_id, age, MAX_AGE_S),
+                           409)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def plan_targets(body):
-    """One planning route for one or many tip points."""
+    """One planning route for one or many tip points (B601 or SO-101)."""
+    arm_id = str(body.get("arm") or "").strip()
+    if arm_id:
+        spec = get_arm_spec(arm_id)
+        if spec.kind == "so101":
+            started = time.time()
+            try:
+                payload, summary = multi_arm.plan_so101_request(body, spec)
+            except (ValueError, RuntimeError) as error:
+                raise GatewayError(str(error), 422) from error
+            plan_id = new_id()
+            summary["compute_s"] = round(time.time() - started, 3)
+            location, size = _save_plan_payload(plan_id, spec.arm_id, payload, summary)
+            return {
+                "ok": True,
+                "id": plan_id,
+                "arm": spec.arm_id,
+                "path": location,
+                "bytes": size,
+                "summary": summary,
+                "execute": EXECUTE,
+            }
     targets, gripper = compact_targets(body)
     pose = body.get("pose")
     if pose is None:
@@ -883,9 +986,23 @@ def move_one(body):
     return answer
 
 
-def stop_playback():
-    """Interrupt an in-progress edge playback (controlled ramp back to park)."""
-    status, payload = edge_request("POST", "/stop", timeout=10)
+def stop_playback(body=None):
+    """Interrupt in-progress edge playback (one arm, or arm='all' to stop every configured arm)."""
+    arm = str((body or {}).get("arm") or "").strip()
+    if arm == "all":
+        reg = get_arm_registry()
+        results = {}
+        for arm_id, spec in reg.items():
+            try:
+                st, pay = multi_arm.arm_edge_request(spec, "POST", "/stop", timeout=10)
+                results[arm_id] = {"ok": st == 200, **pay}
+            except RuntimeError as error:
+                results[arm_id] = {"ok": False, "error": str(error)}
+        return {"ok": all(r.get("ok") for r in results.values()), "arms": results}
+    if arm and arm != "b601":
+        status, payload = edge_request("POST", "/stop", timeout=10, arm=arm)
+    else:
+        status, payload = edge_request("POST", "/stop", timeout=10)
     if status != 200:
         raise GatewayError(payload.get("error", "the edge refused /stop"), 502)
     return {"ok": True, **payload}
@@ -897,33 +1014,27 @@ def execute_one(body):
     plan_id = str(body.get("id") or "")
     if not PLAN_ID.match(plan_id):
         raise GatewayError("'id' must be a plan id")
-    mirror = pg_mirror()
-    if mirror is not None:
-        # PG mode: 1 SQL round trip (plan_fetch returns verified bytes + age check).
-        try:
-            row = mirror.store.plan_fetch(plan_id, MAX_AGE_S)
-        except Exception as exc:  # noqa: BLE001
-            raise GatewayError("plan store unavailable: %s" % exc, 503) from exc
-        if row is None:
-            raise GatewayError("no plan %s in the substrate" % plan_id, 404)
-        if row["expired"]:
-            raise GatewayError("plan %s is %.0f s old (limit %.0f s): plan again"
-                               % (plan_id, row["age_s"], MAX_AGE_S), 409)
-        trajectory = json.loads(row["bytes"])
+    trajectory = _load_plan_payload(plan_id)
+    arm_id = str(
+        body.get("arm")
+        or trajectory.get("arm_id")
+        or ("so101" if trajectory.get("arm_kind") == "so101" else "b601")
+    ).strip()
+    spec = get_arm_spec(arm_id)
+    if spec.kind == "so101":
+        qparams = {}
+        if body.get("fast"):
+            qparams["fast"] = "1"
+        if body.get("speed") is not None:
+            qparams["speed"] = str(body["speed"])
+        path = "/play" + (("?" + urllib.parse.urlencode(qparams)) if qparams else "")
+        status, payload = edge_request("POST", path, body=trajectory, timeout=PLAY_TIMEOUT, arm=spec.arm_id)
     else:
-        path = OUT_DIR / ("%s.json" % plan_id)
-        if not path.is_file():
-            raise GatewayError("no plan %s on disk" % plan_id, 404)
-        trajectory = json.loads(path.read_text(encoding="utf-8"))
-        age = time.time() - path.stat().st_mtime
-        if age > MAX_AGE_S:
-            raise GatewayError("plan %s is %.0f s old (limit %.0f s): plan again" % (plan_id, age, MAX_AGE_S),
-                               409)
-    query = urllib.parse.urlencode({
-        "kp": str(body.get("kp") or KP),
-        "kd": str(body.get("kd") or KD),
-    })
-    status, payload = edge_request("POST", "/play?" + query, body=trajectory, timeout=PLAY_TIMEOUT)
+        query = urllib.parse.urlencode({
+            "kp": str(body.get("kp") or KP),
+            "kd": str(body.get("kd") or KD),
+        })
+        status, payload = edge_request("POST", "/play?" + query, body=trajectory, timeout=PLAY_TIMEOUT)
     if status != 200:
         # Same rule as /move: an aborted playback's log is evidence, not noise.
         save_telemetry(plan_id, payload.get("telemetry"))
@@ -956,6 +1067,243 @@ def execute_one(body):
     if telemetry is not None:
         answer["telemetry"] = telemetry
     return answer
+
+
+def check_inter_arm_request(body):
+    """Read-only B601 <-> SO-101 clearance check at a pair of joint poses."""
+    b601_q = body.get("b601_q")
+    so101_q = body.get("so101_q")
+    if not isinstance(b601_q, list) or not isinstance(so101_q, list):
+        raise GatewayError("'b601_q' and 'so101_q' must be joint angle lists")
+    reg = get_arm_registry()
+    poses = body.get("base_poses") if isinstance(body.get("base_poses"), dict) else {}
+    b_pose = poses.get("b601", reg["b601"].base_pose if "b601" in reg else multi_arm.DEFAULT_B601_BASE_POSE)
+    s_pose = poses.get("so101", reg["so101"].base_pose if "so101" in reg else multi_arm.DEFAULT_SO101_BASE_POSE)
+    store = pg_mirror().store if pg_mirror() is not None else None
+    try:
+        res = multi_arm.check_inter_arm_pose(b601_q, so101_q, b_pose, s_pose, pg_store=store)
+    except ValueError as error:
+        raise GatewayError(str(error), 400) from error
+    return {"ok": True, **res}
+
+
+def _persist_group_record(group_id: str, record: dict) -> str:
+    """Persist a multi-arm plan group to OUT_DIR and (when configured) Postgres."""
+    mirror = pg_mirror()
+    if mirror is not None:
+        try:
+            with mirror.store.connect() as conn:
+                ep_id = group_id
+                conn.execute(
+                    "INSERT INTO evidence.episode (episode_id, workspace_id, arm_ids, kind) "
+                    "VALUES (%s, %s, %s::jsonb, 'execution') ON CONFLICT (episode_id) DO NOTHING",
+                    (ep_id, PG_WORKSPACE, json.dumps(sorted(record["plans"].keys()))),
+                )
+                conn.execute(
+                    "INSERT INTO evidence.plan_group (group_id, episode_id, workspace_id, arm_ids) "
+                    "VALUES (%s, %s, %s, %s::jsonb) ON CONFLICT (group_id) DO NOTHING",
+                    (group_id, ep_id, PG_WORKSPACE, json.dumps(sorted(record["plans"].keys()))),
+                )
+                arm_ids = sorted(record["plans"].keys())
+                if record.get("sync") == "rendezvous" and len(arm_ids) >= 2:
+                    row = conn.execute(
+                        "INSERT INTO coord.rendezvous (group_id, arm_a, arm_b) "
+                        "VALUES (%s, %s, %s) RETURNING id",
+                        (group_id, arm_ids[0], arm_ids[1]),
+                    ).fetchone()
+                    if row:
+                        record["rendezvous_id"] = int(row[0])
+                conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("PG plan_group persist for %s failed: %s", group_id, exc)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUT_DIR / ("%s.group.json" % group_id)
+    path.write_text(json.dumps(record, separators=(",", ":")), encoding="utf-8")
+    return str(path)
+
+
+def plan_group_request(body):
+    """Plan a coordinated B601 + SO-101 motion group with inter-arm collision checking."""
+    arms_req = body.get("arms")
+    if not isinstance(arms_req, dict) or len(arms_req) < 2:
+        raise GatewayError("'arms' must be an object with at least two arms (e.g. b601 and so101)")
+    sync_mode = str(body.get("sync") or "simultaneous").strip().lower()
+    if sync_mode not in ("simultaneous", "rendezvous"):
+        raise GatewayError("'sync' must be 'simultaneous' or 'rendezvous'")
+    frame = str(body.get("frame") or "world").strip().lower()
+    if frame not in ("world", "arm"):
+        raise GatewayError("'frame' must be 'world' or 'arm'")
+    min_clearance_m = float(body.get("min_clearance_m", 0.015))
+    if not math.isfinite(min_clearance_m) or min_clearance_m < 0.0:
+        raise GatewayError("'min_clearance_m' must be a non-negative finite number")
+
+    reg = get_arm_registry()
+    base_poses_override = body.get("base_poses") if isinstance(body.get("base_poses"), dict) else {}
+    planned_trajs = {}
+    planned_summaries = {}
+    resolved_base_poses = {}
+
+    for arm_id, arm_body in arms_req.items():
+        if arm_id not in reg:
+            raise GatewayError("arm '%s' is not configured (available: %s)"
+                               % (arm_id, ", ".join(sorted(reg))), 404)
+        if not isinstance(arm_body, dict):
+            raise GatewayError("arms.%s must be a JSON object" % arm_id)
+        spec = reg[arm_id]
+        base_pose = multi_arm.parse_base_pose(base_poses_override.get(arm_id), spec.base_pose)
+        resolved_base_poses[arm_id] = list(base_pose)
+
+        if spec.kind == "so101":
+            req_copy = dict(arm_body)
+            req_copy.setdefault("frame", frame)
+            req_copy["base_pose"] = list(base_pose)
+            try:
+                traj_doc, summary = multi_arm.plan_so101_request(req_copy, spec)
+            except (ValueError, RuntimeError) as error:
+                raise GatewayError("so101 plan failed: %s" % error, 422) from error
+            planned_trajs[arm_id] = traj_doc
+            planned_summaries[arm_id] = summary
+        else:
+            req_copy = dict(arm_body)
+            req_copy["targets"] = multi_arm.convert_targets_frame(
+                arm_body.get("targets") or [], frame, base_pose
+            )
+            req_copy.setdefault("gripper", "none")
+            res = plan_targets(req_copy)
+            traj_doc = _load_plan_payload(res["id"])
+            traj_doc["arm_id"] = arm_id
+            planned_trajs[arm_id] = traj_doc
+            planned_summaries[arm_id] = res["summary"]
+
+    # In simultaneous mode, time-align trajectories so both arms arrive together
+    # without speeding up either arm above its planned velocity limits.
+    if sync_mode == "simultaneous":
+        max_dur = max(float(t["waypoints"][-1]["t"]) for t in planned_trajs.values())
+        for arm_id, tdoc in list(planned_trajs.items()):
+            aligned = so101_ik.retime_trajectory(tdoc, max_dur)
+            planned_trajs[arm_id] = aligned
+            planned_summaries[arm_id]["duration_s"] = aligned.get("duration_s", max_dur)
+
+    # Inter-arm collision sweep for B601 <-> SO-101 pairs.
+    inter_arm_report = None
+    if "b601" in planned_trajs and "so101" in planned_trajs:
+        store = pg_mirror().store if pg_mirror() is not None else None
+        inter_arm_report = multi_arm.check_inter_arm_trajectories(
+            planned_trajs["b601"],
+            planned_trajs["so101"],
+            resolved_base_poses["b601"],
+            resolved_base_poses["so101"],
+            min_clearance_m=min_clearance_m,
+            pg_store=store,
+        )
+        if not inter_arm_report["safe"]:
+            raise GatewayError(
+                "inter-arm collision/clearance violation at t=%.2fs (%s <-> %s, clearance=%.1f mm < %.1f mm)"
+                % (
+                    inter_arm_report["worst_t_s"],
+                    inter_arm_report["b601_link"],
+                    inter_arm_report["so101_link"],
+                    inter_arm_report["min_clearance_m"] * 1000.0,
+                    min_clearance_m * 1000.0,
+                ),
+                422,
+                extra={"inter_arm": inter_arm_report},
+            )
+
+    group_id = new_id()
+    plan_ids = {}
+    for arm_id, tdoc in planned_trajs.items():
+        pid = new_id()
+        _save_plan_payload(pid, arm_id, tdoc, planned_summaries[arm_id])
+        plan_ids[arm_id] = pid
+
+    record = {
+        "group_id": group_id,
+        "sync": sync_mode,
+        "frame": frame,
+        "created_at": time.time(),
+        "base_poses": resolved_base_poses,
+        "plans": plan_ids,
+        "summaries": planned_summaries,
+        "inter_arm": inter_arm_report,
+    }
+    _persist_group_record(group_id, record)
+    return {
+        "ok": True,
+        "group_id": group_id,
+        "sync": sync_mode,
+        "plans": plan_ids,
+        "summaries": planned_summaries,
+        "inter_arm": inter_arm_report,
+        "rendezvous_id": record.get("rendezvous_id"),
+        "execute": EXECUTE,
+    }
+
+
+def execute_group_request(body):
+    """Execute a planned multi-arm group with synchronized start and partner-abort `/stop`."""
+    if not EXECUTE:
+        raise GatewayError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)", 403)
+    group_id = str(body.get("group_id") or "")
+    if not PLAN_ID.match(group_id):
+        raise GatewayError("'group_id' must be a valid plan group id")
+    group_path = OUT_DIR / ("%s.group.json" % group_id)
+    if not group_path.is_file():
+        raise GatewayError("no plan group %s found" % group_id, 404)
+    record = json.loads(group_path.read_text(encoding="utf-8"))
+    age = time.time() - float(record.get("created_at") or group_path.stat().st_mtime)
+    if age > MAX_AGE_S:
+        raise GatewayError("plan group %s is %.0f s old (limit %.0f s): plan again"
+                           % (group_id, age, MAX_AGE_S), 409)
+
+    reg = get_arm_registry()
+    arm_specs = {}
+    arm_trajs = {}
+    for arm_id, pid in record["plans"].items():
+        if arm_id not in reg:
+            raise GatewayError("arm '%s' is no longer configured" % arm_id, 503)
+        arm_specs[arm_id] = reg[arm_id]
+        arm_trajs[arm_id] = _load_plan_payload(pid)
+
+    def query_for(spec: multi_arm.ArmSpec) -> str:
+        if spec.kind == "so101":
+            qp = {}
+            if body.get("fast"):
+                qp["fast"] = "1"
+            return urllib.parse.urlencode(qp)
+        return urllib.parse.urlencode({
+            "kp": str(body.get("kp") or KP),
+            "kd": str(body.get("kd") or KD),
+        })
+
+    rv_id = record.get("rendezvous_id")
+    mirror = pg_mirror()
+
+    def on_rv(event: str):
+        if rv_id is None or mirror is None:
+            return event
+        try:
+            with mirror.store.connect() as conn:
+                row = conn.execute("SELECT rendezvous_transition(%s, %s)", (rv_id, event)).fetchone()
+                conn.commit()
+                return row[0] if row else None
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("rendezvous_transition(%s, %s) failed: %s", rv_id, event, exc)
+            return None
+
+    result = multi_arm.execute_group_trajectories(
+        group_id,
+        str(record.get("sync") or "simultaneous"),
+        arm_specs,
+        arm_trajs,
+        play_query_for=query_for,
+        play_timeout=PLAY_TIMEOUT,
+        on_rendezvous_event=on_rv,
+    )
+    for arm_id, arm_res in result["arms"].items():
+        if arm_res.get("telemetry") is not None:
+            save_telemetry(record["plans"][arm_id], arm_res["telemetry"])
+    return result
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -992,15 +1340,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802 - stdlib signature
         try:
-            if self.path == "/health":
-                edge = {"url": EDGE_URL, "ok": False}
-                try:
-                    status, payload = edge_request("GET", "/health", timeout=3)
-                    edge["ok"] = status == 200
-                    for key in ("version", "can_up", "allow_execute", "playing"):
-                        edge[key] = payload.get(key)
-                except GatewayError as error:
-                    edge["error"] = str(error)
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            query = urllib.parse.parse_qs(parsed.query)
+            if path == "/health":
+                reg = get_arm_registry()
+                arms_health = {}
+                for arm_id, spec in reg.items():
+                    info = {
+                        "kind": spec.kind,
+                        "url": spec.edge_url,
+                        "base_pose": list(spec.base_pose),
+                        "ok": False,
+                    }
+                    try:
+                        st, payload = multi_arm.arm_edge_request(spec, "GET", "/health", timeout=3)
+                        info["ok"] = st == 200
+                        for key in ("version", "can_up", "allow_execute", "playing", "mock"):
+                            if key in payload:
+                                info[key] = payload.get(key)
+                    except RuntimeError as error:
+                        info["error"] = str(error)
+                    arms_health[arm_id] = info
+                edge = dict(arms_health.get("b601", {"url": EDGE_URL, "ok": False}))
                 mirror = pg_mirror()
                 if mirror is not None:
                     try:
@@ -1015,18 +1377,20 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "execute": EXECUTE,
                     "edge": edge,
+                    "arms": arms_health,
                     "out": stores["out"],
                     "telemetry": stores["telemetry"],
                     "plans": plans,
                 })
-            elif self.path == "/pose":
-                self._send(200, {"ok": True, "pose": dump_pose()})
-            elif self.path.startswith("/telemetry/"):
+            elif path == "/pose":
+                arm = (query.get("arm") or [None])[0]
+                self._send(200, {"ok": True, "arm": arm or PG_ARM, "pose": dump_pose(arm=arm)})
+            elif path.startswith("/telemetry/"):
                 # GET is open on the other routes, but a playback log carries
                 # the whole motion record: the token is checked here explicitly.
                 if not self._authorised():
                     raise GatewayError("missing or wrong X-Rebot-Token", 401)
-                entry_id = self.path[len("/telemetry/"):]
+                entry_id = path[len("/telemetry/"):]
                 if not PLAN_ID.match(entry_id):
                     raise GatewayError("not a plan or move id", 404)
                 self._send(200, {"ok": True, "id": entry_id,
@@ -1040,18 +1404,25 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self._authorised():
                 raise GatewayError("missing or wrong X-Rebot-Token", 401)
-            if self.path == "/plan":
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/plan":
                 self._send(200, plan_targets(self._body()))
-            elif self.path == "/plan-sequence":
+            elif path == "/plan_group":
+                self._send(200, plan_group_request(self._body()))
+            elif path == "/plan-sequence":
                 raise GatewayError(
                     "/plan-sequence is deprecated; POST /plan with targets and gripper", 410)
-            elif self.path == "/execute":
+            elif path == "/execute":
                 self._send(200, execute_one(self._body()))
-            elif self.path == "/stop":
-                self._send(200, stop_playback())
-            elif self.path == "/move":
+            elif path == "/execute_group":
+                self._send(200, execute_group_request(self._body()))
+            elif path == "/check_inter_arm":
+                self._send(200, check_inter_arm_request(self._body()))
+            elif path == "/stop":
+                self._send(200, stop_playback(self._body()))
+            elif path == "/move":
                 self._send(200, move_one(self._body()))
-            elif self.path == "/fk":
+            elif path == "/fk":
                 self._send(200, fk_one(self._body()))
             else:
                 self._send(404, {"ok": False, "error": "no such route"})
