@@ -21,6 +21,7 @@ Please follow the workflow in AGENTS.md (https://github.com/sweatybridge/reBot-B
 - [Examples](examples/README.md) — `edge-rust/` (Pi), `host/` (workstation) and `trajectories/` code, including the measured trajectory pipeline
 - [Phone Capture](examples/host/docs/phone-camera.md) — a phone browser or a fixed camera as a calibrated sensor: tap an object in the phone or workstation view and the arm plans to it, with no tag in the scene on a fixed mount
 - [Kitchen Deployment Manuals](manuals/README.md) — three kitchen layouts, optional hood or under-cabinet cameras, and 15 mess-cleaning scenarios for the B601-RS
+- [X-Harness Benchmarks](examples/host/docs/xharness-benchmarks.md) — 3-stage adoption of `x-as-policies` (`mock`, `maniskill`, `simpler`, `robocasa`, and `rebot_b601` 15 kitchen messes + `.npz` replay)
 
 ### 中文
 
