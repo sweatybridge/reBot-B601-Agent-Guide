@@ -321,11 +321,13 @@ def execute_group_trajectories(
     *,
     play_query_for: Callable[[ArmSpec], str],
     play_timeout: float = 900.0,
+    start_lead_ms: int = 350,
     on_rendezvous_event: Callable[[str], str | None] | None = None,
 ) -> dict:
-    """Execute a multi-arm plan group with partner-abort `/stop` fan-out.
+    """Execute a multi-arm plan group with synchronized `start_at_ms` and partner-abort `/stop`.
 
-    - `simultaneous`: barrier-aligned concurrent `POST /play` on all arms.
+    - `simultaneous`: schedules a shared `start_at_ms = now_ms + start_lead_ms` query param
+      on both `/play` calls (when `start_lead_ms > 0`) and dispatches them concurrently.
       If any arm errors/aborts, immediately sends `POST /stop` to every other arm.
     - `rendezvous`: runs arms sequentially in deterministic order (`b601` then `so101`),
       firing `on_rendezvous_event("a_arrived")`, `on_rendezvous_event("b_arrived")`,
@@ -334,6 +336,10 @@ def execute_group_trajectories(
     arm_ids = sorted(arm_trajectories.keys())
     if len(arm_ids) < 2:
         raise ValueError("a plan group requires at least two arms")
+
+    scheduled_start_ms: int | None = None
+    if sync_mode == "simultaneous" and start_lead_ms > 0:
+        scheduled_start_ms = int(time.time() * 1000) + int(start_lead_ms)
 
     partner_stopped: dict[str, bool] = {}
 
@@ -352,6 +358,9 @@ def execute_group_trajectories(
         spec = arm_specs[arm_id]
         traj = arm_trajectories[arm_id]
         query = play_query_for(spec)
+        if scheduled_start_ms is not None:
+            extra = f"start_at_ms={scheduled_start_ms}"
+            query = f"{query}&{extra}" if query else extra
         path = "/play" + (("?" + query) if query else "")
         if barrier is not None:
             barrier.wait(timeout=15.0)
@@ -417,6 +426,15 @@ def execute_group_trajectories(
         "executed": all_ok and all(r.get("executed") for r in results.values()),
         "arms": results,
     }
+    if scheduled_start_ms is not None:
+        out["start_at_ms"] = scheduled_start_ms
+    started_stamps = [
+        int(r["telemetry"]["started_at_ms"])
+        for r in results.values()
+        if isinstance(r.get("telemetry"), dict) and r["telemetry"].get("started_at_ms") is not None
+    ]
+    if len(started_stamps) >= 2:
+        out["sync_offset_ms"] = max(started_stamps) - min(started_stamps)
     if partner_stopped:
         out["partner_stopped"] = partner_stopped
     if rendezvous_states:

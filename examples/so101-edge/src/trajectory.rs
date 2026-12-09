@@ -41,6 +41,7 @@ pub struct TrajectoryFile {
     pub limits: Option<Vec<[f64; 2]>>,
     pub waypoints: Vec<Waypoint>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub hold_windows: Option<Vec<serde_json::Value>>,
 }
 

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use hebbian_so101::calibration::load_calibration_path;
@@ -43,6 +43,42 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:8082";
 const DEFAULT_GRIPPER_FORCE: f64 = 0.15;
 const GRIPPER_STALL_ERROR_RAD: f64 = 0.08;
 const GRIPPER_STALL_MIN_S: f64 = 0.15;
+const MAX_START_AHEAD_MS: u64 = 30_000;
+const MAX_START_STALE_MS: u64 = 5_000;
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn validate_start_at_ms(raw: &str) -> Result<u64, (u16, String)> {
+    let target = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| (400, format!("start_at_ms must be a unix epoch millisecond integer, got {raw:?}")))?;
+    let now = unix_now_ms();
+    if target > now.saturating_add(MAX_START_AHEAD_MS) {
+        return Err((
+            400,
+            format!(
+                "start_at_ms {target} is more than {} s in the future (now={now})",
+                MAX_START_AHEAD_MS / 1000
+            ),
+        ));
+    }
+    if now > target.saturating_add(MAX_START_STALE_MS) {
+        return Err((
+            409,
+            format!(
+                "start_at_ms {target} is more than {} s in the past (now={now}); check clock sync",
+                MAX_START_STALE_MS / 1000
+            ),
+        ));
+    }
+    Ok(target)
+}
 
 #[derive(Debug, Clone)]
 struct HardwareArgs {
@@ -222,15 +258,29 @@ fn play_trajectory_on_servos<B: ServoBus>(
     stop_flag: &AtomicBool,
     speed_scale: f64,
     pace_realtime: bool,
+    start_at_ms: Option<u64>,
 ) -> anyhow::Result<PlayOutcome> {
     let has_gripper = traj.ids.len() == 6;
     servos.preflight().context("SO-101 preflight failed")?;
     servos.enable().context("SO-101 enable failed")?;
 
+    let mut stopped = false;
+    let wait_started = Instant::now();
+    if let Some(target_ms) = start_at_ms {
+        while unix_now_ms() < target_ms {
+            if stop_flag.load(Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
+            let rem_ms = target_ms.saturating_sub(unix_now_ms());
+            thread::sleep(Duration::from_millis(rem_ms.min(2).max(1)));
+        }
+    }
+    let start_wait_ms = wait_started.elapsed().as_millis() as u64;
+    let started_at_ms = unix_now_ms();
     let started = Instant::now();
     let t0 = traj.raw.waypoints[0].t;
     let speed = speed_scale.clamp(0.1, 5.0);
-    let mut stopped = false;
     let mut abort_reason: Option<String> = None;
     let mut samples: Vec<serde_json::Value> = Vec::new();
     let mut gripper_contacts: Vec<serde_json::Value> = Vec::new();
@@ -355,6 +405,8 @@ fn play_trajectory_on_servos<B: ServoBus>(
         "hz": traj.hz,
         "ticks": ticks,
         "elapsed_s": elapsed_s,
+        "started_at_ms": started_at_ms,
+        "start_wait_ms": start_wait_ms,
         "max_error_rad": max_err_rad,
         "abort": abort_reason.as_ref().map(|r| serde_json::json!({ "reason": r })),
         "stopped": stopped,
@@ -495,12 +547,23 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
             );
         }
     };
+    let start_at_ms = match request.query.get("start_at_ms") {
+        Some(raw) if !raw.trim().is_empty() => match validate_start_at_ms(raw) {
+            Ok(ms) => Some(ms),
+            Err((code, msg)) => {
+                return (code, serde_json::json!({ "ok": false, "error": msg }));
+            }
+        },
+        _ => None,
+    };
+
     if dry {
         return (
             200,
             serde_json::json!({
                 "ok": true,
                 "executed": false,
+                "start_at_ms": start_at_ms,
                 "output": format!("dry-run ok: {} waypoints ({:.2} s at {} Hz)", traj.raw.waypoints.len(), traj.duration_s, traj.hz),
             }),
         );
@@ -542,6 +605,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
                 &state.stop_flag,
                 speed,
                 pace_realtime,
+                start_at_ms,
             )
         }
         Backend::Hardware(cfg) => Servos::<SerialBus>::open(cfg.clone()).and_then(|mut s| {
@@ -552,6 +616,7 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
                 &state.stop_flag,
                 speed,
                 pace_realtime,
+                start_at_ms,
             )
         }),
     };
@@ -789,10 +854,10 @@ fn main() -> anyhow::Result<()> {
             let outcome = if hw.mock {
                 let mut servos =
                     Servos::new(MockServoBus::from_config(&cfg, &traj.raw.waypoints[0].q), cfg)?;
-                play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false)?
+                play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false, None)?
             } else {
                 let mut servos = Servos::<SerialBus>::open(cfg)?;
-                play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, true)?
+                play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, true, None)?
             };
             println!("{}", outcome.output);
             Ok(())
@@ -923,7 +988,7 @@ mod tests {
         let traj = parse_trajectory(&sample_traj_json()).unwrap();
         let stop = AtomicBool::new(false);
         let outcome =
-            play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false).unwrap();
+            play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false, None).unwrap();
         assert!(outcome.executed);
         let contacts = outcome.telemetry["gripper_contacts"].as_array().unwrap();
         assert!(!contacts.is_empty(), "expected latched gripper contact");
@@ -943,12 +1008,56 @@ mod tests {
 
         let traj = parse_trajectory(&sample_traj_json()).unwrap();
         let stop = AtomicBool::new(false);
-        let err = play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false)
+        let err = play_trajectory_on_servos(&mut servos, &traj, &hw, &stop, 1.0, false, None)
             .expect_err("alarm should fail preflight or playback");
         assert!(
             format!("{err:#}").to_lowercase().contains("alarm")
                 || format!("{err:#}").to_lowercase().contains("preflight"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn play_honors_start_at_ms_and_rejects_out_of_bounds_timestamps() {
+        let open = mock_state(true, "tok");
+        let body = sample_traj_json();
+
+        // Non-numeric -> 400
+        let (st, _) = route(&open, &req("POST", "/play?start_at_ms=soon", Some("tok"), &body));
+        assert_eq!(st, 400);
+
+        // > 30 s in the future -> 400
+        let too_far = unix_now_ms() + 60_000;
+        let (st, _) = route(
+            &open,
+            &req("POST", &format!("/play?start_at_ms={too_far}"), Some("tok"), &body),
+        );
+        assert_eq!(st, 400);
+
+        // > 5 s in the past -> 409
+        let stale = unix_now_ms().saturating_sub(10_000);
+        let (st, _) = route(
+            &open,
+            &req("POST", &format!("/play?start_at_ms={stale}"), Some("tok"), &body),
+        );
+        assert_eq!(st, 409);
+
+        // Valid near-future timestamp: waits until target_ms and records started_at_ms
+        let target_ms = unix_now_ms() + 60;
+        let (st, res) = route(
+            &open,
+            &req(
+                "POST",
+                &format!("/play?fast=1&start_at_ms={target_ms}"),
+                Some("tok"),
+                &body,
+            ),
+        );
+        assert_eq!(st, 200, "unexpected response: {res}");
+        let started_at = res["telemetry"]["started_at_ms"].as_u64().unwrap();
+        assert!(
+            started_at >= target_ms,
+            "started_at_ms {started_at} preceded target_ms {target_ms}"
         );
     }
 

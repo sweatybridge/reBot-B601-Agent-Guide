@@ -38,6 +38,7 @@ class _MockEdgeState:
         self.fail_play = False
         self.play_delay_s = 0.0
         self.play_calls: list[dict] = []
+        self.play_queries: list[dict] = []
         self.stop_calls: int = 0
         self.lock = threading.Lock()
 
@@ -81,10 +82,18 @@ def _start_mock_edge(state: _MockEdgeState):
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             if self.path.startswith("/play"):
+                import urllib.parse
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if "start_at_ms" in qs:
+                    target_ms = int(qs["start_at_ms"][0])
+                    while int(time.time() * 1000) < target_ms:
+                        time.sleep(0.002)
+                started_at_ms = int(time.time() * 1000)
                 if state.play_delay_s > 0:
                     time.sleep(state.play_delay_s)
                 with state.lock:
                     state.play_calls.append(body)
+                    state.play_queries.append({k: v[0] for k, v in qs.items()})
                     if state.fail_play:
                         self._send(500, {"ok": False, "error": f"{state.arm_kind} injected fault"})
                         return
@@ -96,7 +105,12 @@ def _start_mock_edge(state: _MockEdgeState):
                     "executed": True,
                     "stopped": False,
                     "output": f"{state.arm_kind} mock played {len(wps)} waypoints",
-                    "telemetry": {"version": 1, "arm_kind": state.arm_kind, "ticks": len(wps)},
+                    "telemetry": {
+                        "version": 1,
+                        "arm_kind": state.arm_kind,
+                        "ticks": len(wps),
+                        "started_at_ms": started_at_ms,
+                    },
                 })
             elif self.path.startswith("/stop"):
                 with state.lock:
@@ -297,18 +311,30 @@ class TestDualArmOrchestration(unittest.TestCase):
         )
         self.assertFalse(chk_bad["safe"], f"Expected collision detection: {chk_bad}")
 
-        # 3. Synchronized simultaneous execution succeeds on both mock edges
+        # 3. Synchronized simultaneous execution sends identical start_at_ms and reports sync_offset_ms
         res = multi_arm.execute_group_trajectories(
             "20261208T000000Z-abc123",
             "simultaneous",
             reg,
             {"b601": b_traj, "so101": s_traj},
             play_query_for=lambda spec: "fast=1" if spec.kind == "so101" else "kp=50",
+            start_lead_ms=80,
         )
         self.assertTrue(res["ok"], f"Group execution failed: {res}")
         self.assertTrue(res["executed"])
         self.assertEqual(len(self.b601_state.play_calls), 1)
         self.assertEqual(len(self.so101_state.play_calls), 1)
+        self.assertIn("start_at_ms", res)
+        self.assertEqual(
+            self.b601_state.play_queries[-1].get("start_at_ms"),
+            str(res["start_at_ms"]),
+        )
+        self.assertEqual(
+            self.so101_state.play_queries[-1].get("start_at_ms"),
+            str(res["start_at_ms"]),
+        )
+        self.assertIn("sync_offset_ms", res)
+        self.assertLessEqual(res["sync_offset_ms"], 50)
 
         # 4. Rendezvous mode transitions through a_arrived -> b_arrived -> release
         rv_events = []

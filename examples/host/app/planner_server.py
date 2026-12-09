@@ -1291,6 +1291,12 @@ def execute_group_request(body):
             logging.warning("rendezvous_transition(%s, %s) failed: %s", rv_id, event, exc)
             return None
 
+    raw_lead = body.get("start_lead_ms", 350)
+    try:
+        start_lead_ms = max(0, min(15_000, int(raw_lead)))
+    except (TypeError, ValueError) as error:
+        raise GatewayError("'start_lead_ms' must be an integer in 0..15000") from error
+
     result = multi_arm.execute_group_trajectories(
         group_id,
         str(record.get("sync") or "simultaneous"),
@@ -1298,6 +1304,7 @@ def execute_group_request(body):
         arm_trajs,
         play_query_for=query_for,
         play_timeout=PLAY_TIMEOUT,
+        start_lead_ms=start_lead_ms,
         on_rendezvous_event=on_rv,
     )
     for arm_id, arm_res in result["arms"].items():

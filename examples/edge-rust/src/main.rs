@@ -2494,6 +2494,7 @@ struct Args {
     allow_kp_mismatch: bool,
     log: Option<PathBuf>,
     delay: f64,
+    start_at_ms: Option<u64>,
     execute: bool,
     stay_enabled: bool,
     track: bool,
@@ -2523,6 +2524,7 @@ impl Default for Args {
             allow_kp_mismatch: false,
             log: None,
             delay: 0.0,
+            start_at_ms: None,
             execute: false,
             stay_enabled: false,
             track: false,
@@ -2784,6 +2786,18 @@ fn parse_args(argv: Vec<String>) -> Result<Command> {
                     None
                 } else {
                     Some(PathBuf::from(value))
+                };
+            }
+            "--start-at-ms" => {
+                let value = take_value(&mut iter, inline, "--start-at-ms")?;
+                args.start_at_ms = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| Error::new(format!("--start-at-ms: invalid u64 '{value}'")))?,
+                    )
                 };
             }
             _ => {
@@ -3252,6 +3266,8 @@ struct LogNotes {
     coalesced_ticks: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     follow_error_max: Option<LogFollowError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -3356,6 +3372,43 @@ fn write_log(
         samples.len()
     );
     Ok(())
+}
+
+const MAX_START_AHEAD_MS: u64 = 30_000;
+const MAX_START_STALE_MS: u64 = 5_000;
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn validate_start_at_ms(raw: &str) -> std::result::Result<u64, (u16, String)> {
+    let target = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| (400, format!("start_at_ms must be a unix epoch millisecond integer, got {raw:?}")))?;
+    let now = unix_now_ms();
+    if target > now.saturating_add(MAX_START_AHEAD_MS) {
+        return Err((
+            400,
+            format!(
+                "start_at_ms {target} is more than {} s in the future (now={now})",
+                MAX_START_AHEAD_MS / 1000
+            ),
+        ));
+    }
+    if now > target.saturating_add(MAX_START_STALE_MS) {
+        return Err((
+            409,
+            format!(
+                "start_at_ms {target} is more than {} s in the past (now={now}); check clock sync",
+                MAX_START_STALE_MS / 1000
+            ),
+        ));
+    }
+    Ok(target)
 }
 
 /// UTC ISO-8601, no chrono dependency. An explicit `Z` is unambiguous and good
@@ -3683,6 +3736,22 @@ fn play_with_stop<T: Transport>(
             println!("    GO");
         }
 
+        if let Some(target_ms) = args.start_at_ms {
+            while unix_now_ms() < target_ms {
+                if is_stopped() {
+                    println!("Interrupted - ramping home before disabling.");
+                    return Ok(130);
+                }
+                // Keep feeding MIT hold frames while waiting so CAN motor watchdogs stay fed.
+                arm.command(&trajectory.start, None, None, true)?;
+                let rem_ms = target_ms.saturating_sub(unix_now_ms());
+                if rem_ms == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(rem_ms).min(arm.period).min(Duration::from_millis(5)));
+            }
+        }
+
         if let (Some(start), Some(end)) = (trajectory.raw.hold_start_s, trajectory.raw.hold_end_s) {
             println!(
                 "  far point reached at t=+{start:.1} s, held until t=+{end:.1} s (hold {:.1} s)",
@@ -3691,6 +3760,7 @@ fn play_with_stop<T: Transport>(
         }
 
         println!("\nPlaying {} waypoints...", trajectory.raw.waypoints.len());
+        notes.started_at_ms = Some(unix_now_ms());
         let t0 = Instant::now();
         let total = trajectory.last_t / speed;
         let mut next_follow_check = 0.5_f64;
@@ -4744,6 +4814,14 @@ fn handle_play(state: &ServerState, request: &Request) -> (u16, serde_json::Valu
         return (400, serde_json::json!({ "ok": false, "error": error.0 }));
     }
 
+    if let Some(raw_start) = request.query.get("start_at_ms") {
+        if !raw_start.trim().is_empty() {
+            if let Err((code, msg)) = validate_start_at_ms(raw_start) {
+                return (code, serde_json::json!({ "ok": false, "error": msg }));
+            }
+        }
+    }
+
     if state
         .playing
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -4843,6 +4921,12 @@ fn run_child(
     }
     if !dry {
         command.arg(format!("--log={}", log_path.display()));
+        if let Some(raw_start) = request.query.get("start_at_ms") {
+            let trimmed = raw_start.trim();
+            if !trimmed.is_empty() {
+                command.arg(format!("--start-at-ms={trimmed}"));
+            }
+        }
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -5646,6 +5730,7 @@ mod tests {
             tick: Some(LogTick { mean_ms: 33.3, p95_ms: 35.0, max_ms: 40.0 }),
             coalesced_ticks: None,
             follow_error_max: Some(LogFollowError { motor: 1, rad: 0.42 }),
+            started_at_ms: None,
         };
         let path = std::env::temp_dir().join(format!("rebot-log-test-{}.json", std::process::id()));
         write_log(&path, &trajectory, &args, &BTreeMap::new(), &BTreeMap::new(),
@@ -7819,6 +7904,59 @@ mod tests {
             (arm.last[1] - 2.0).abs() < 1e-2,
             "held gripper must stay at 2.0 rad instead of opening, got {}",
             arm.last[1]
+        );
+    }
+
+    #[test]
+    fn play_http_validates_start_at_ms_query_param() {
+        let open = serve_state(true, "secret");
+        let payload = "{\"format\":\"rebot-joint-trajectory\",\"ids\":[1],\"control_hz\":50,\
+                       \"waypoints\":[{\"t\":0.0,\"q\":[0.0]},{\"t\":0.02,\"q\":[0.02]}]}";
+
+        let mut req_bad = http_request("POST", "/play", Some("secret"), payload);
+        req_bad.query.insert("start_at_ms".into(), "nope".into());
+        let (status, _) = route(&open, &req_bad);
+        assert_eq!(status, 400);
+
+        let mut req_far = http_request("POST", "/play", Some("secret"), payload);
+        req_far.query.insert("start_at_ms".into(), (unix_now_ms() + 60_000).to_string());
+        let (status, _) = route(&open, &req_far);
+        assert_eq!(status, 400);
+
+        let mut req_stale = http_request("POST", "/play", Some("secret"), payload);
+        req_stale.query.insert("start_at_ms".into(), unix_now_ms().saturating_sub(10_000).to_string());
+        let (status, _) = route(&open, &req_stale);
+        assert_eq!(status, 409);
+    }
+
+    #[test]
+    fn play_waits_for_start_at_ms_while_holding_start_pose() {
+        let mock = MockBus::new(&[(1, 0.0)]);
+        let mut arm = Arm::new(
+            mock,
+            vec![1],
+            vec![model("rs-00")],
+            vec![50.0],
+            vec![3.0],
+            50,
+        );
+        let raw = "{\"format\":\"rebot-joint-trajectory\",\"ids\":[1],\"control_hz\":50,\
+                   \"waypoints\":[{\"t\":0.0,\"q\":[0.0]},{\"t\":0.02,\"q\":[0.02]}]}";
+        let traj = parse_trajectory(Path::new("<test>"), raw).unwrap();
+        let target_ms = unix_now_ms() + 60;
+        let mut args = Args::default();
+        args.execute = true;
+        args.tx_pace_us = 0;
+        args.start_at_ms = Some(target_ms);
+        let mut logged = Vec::new();
+        let mut notes = LogNotes::default();
+
+        let code = play(&mut arm, &traj, &args, &mut logged, &mut notes).unwrap();
+        assert_eq!(code, 0);
+        let started_at = notes.started_at_ms.expect("started_at_ms should be recorded");
+        assert!(
+            started_at >= target_ms,
+            "started_at_ms {started_at} preceded target_ms {target_ms}"
         );
     }
 }
