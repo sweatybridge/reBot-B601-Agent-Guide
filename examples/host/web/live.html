@@ -180,6 +180,81 @@
     font-variant-numeric: tabular-nums; }
   .chat-ctx-pill { font-size: 10px; padding: 1px 6px; border-radius: 999px;
     border: 1px solid #2b3644; color: #9aa4b2; }
+  .chat-ctx-btn { font: inherit; font-size: 10px; padding: 1px 7px; border-radius: 999px;
+    border: 1px solid #2b3644; background: #141a22; color: #9aa4b2; cursor: pointer; }
+  .chat-ctx-btn:hover:not(:disabled) { border-color: #4ea1ff; color: #e8eaed; }
+  .chat-ctx-btn:disabled { opacity: .4; cursor: default; }
+  .chat-harness { display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 6px 12px; border-bottom: 1px solid #1e242c; background: #0d1117; font-size: 11px; }
+  .chat-harness[hidden] { display: none; }
+  .chat-harness select, .chat-harness button { font: inherit; font-size: 11px; padding: 2px 7px;
+    border-radius: 6px; border: 1px solid #2b3644; background: #141a22; color: #c7d1de; cursor: pointer; }
+  .chat-harness select:hover, .chat-harness button:hover:not(:disabled) { border-color: #4ea1ff; color: #e8eaed; }
+  .chat-harness button:disabled, .chat-harness select:disabled { opacity: .45; cursor: default; }
+  #execModeSelect.mode-confirm { border-color: #b47d1e; color: #f7c36a; background: #1d180e; }
+  #execModeSelect.mode-dry { border-color: #2f6ea8; color: #8cc8ff; background: #101c29; }
+  #thinkToggleBtn.off { color: #7e8a99; border-style: dashed; }
+  #chatSessionSelect { flex: 1 1 95px; min-width: 80px; max-width: 170px; text-overflow: ellipsis; }
+  .msg.tool { flex-wrap: wrap; cursor: pointer; }
+  .msg.tool:hover { border-color: #425164; }
+  .msg.tool .tool-ms { margin-left: auto; color: #647182; font-size: 10px; }
+  .tool-detail { flex: 1 0 100%; margin-top: 6px; padding-top: 6px; border-top: 1px dashed #252e3a;
+    display: flex; flex-direction: column; gap: 6px; cursor: default; }
+  .tool-detail[hidden] { display: none; }
+  .tool-detail-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: #7e8a99; }
+  .tool-detail pre { margin: 2px 0 0; padding: 6px 8px; border-radius: 6px; background: #0b0f14;
+    border: 1px solid #1e2530; color: #b7c2d0; font-size: 10.8px; line-height: 1.35;
+    max-height: 170px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .msg-frames { margin-top: 6px; }
+  .msg-frames summary { cursor: pointer; font-size: 11px; color: #8fb8e6; user-select: none; }
+  .msg-frames-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+  .msg-frame-thumb { display: flex; flex-direction: column; gap: 2px; background: #0b0f14;
+    border: 1px solid #263140; border-radius: 6px; padding: 3px; cursor: zoom-in; }
+  .msg-frame-thumb img { width: 112px; height: 68px; object-fit: cover; border-radius: 4px; display: block; }
+  .msg-frame-thumb span { font-size: 9.5px; color: #8f9aa8; text-align: center; }
+  .msg.approval { flex-direction: column; align-items: stretch; gap: 6px; align-self: stretch;
+    background: #1c180f; border: 1px solid #8a6420; color: #f3d79b; font-size: 12px; }
+  .approval-head { font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  .approval-summary { color: #d6c59f; font-size: 11.5px; white-space: pre-wrap; }
+  .approval-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .approval-row input { flex: 1 1 130px; min-width: 0; font: inherit; font-size: 11.5px;
+    padding: 4px 8px; border-radius: 7px; border: 1px solid #4a3a1a; background: #0f0d08; color: #f3e8d2; }
+  .approval-row button { font: inherit; font-size: 11.5px; font-weight: 600; padding: 4px 10px;
+    border-radius: 7px; border: 1px solid #3c4858; background: #151b23; color: #e8eaed; cursor: pointer; }
+  .approval-row button.approve { border-color: #2f8f5b; background: #173625; color: #7be3aa; }
+  .approval-row button.reject { border-color: #8f3535; background: #2d1416; color: #ff9d9d; }
+  .approval-row button:disabled { opacity: .45; cursor: default; }
+  .retry-btn { margin-left: 8px; font: inherit; font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid #6b3b3b; background: #1e1214; color: #ffb3b3; cursor: pointer; }
+  .retry-btn:hover:not(:disabled) { border-color: #ff6b6b; color: #fff; }
+  .chat-steer { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 12px;
+    border-top: 1px solid #1e242c; background: #101722; font-size: 11px; }
+  .chat-steer[hidden] { display: none; }
+  .steer-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+    border-radius: 999px; background: #1b2b3f; border: 1px solid #355a85; color: #c9dff7; max-width: 100%; }
+  .steer-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+  .steer-chip button { border: 0; background: transparent; color: #8fb8e6; cursor: pointer; padding: 0 2px; font-size: 12px; }
+  .chat-input-wrap { position: relative; }
+  .chat-suggest { position: absolute; left: 10px; right: 10px; bottom: 100%; margin-bottom: 4px;
+    background: #121820; border: 1px solid #2d3b4d; border-radius: 10px; padding: 4px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .55); max-height: 220px; overflow-y: auto; z-index: 30; }
+  .chat-suggest[hidden] { display: none; }
+  .chat-suggest-item { display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+    width: 100%; text-align: left; font: inherit; font-size: 12px; padding: 5px 8px; border: 0;
+    border-radius: 6px; background: transparent; color: #e6edf3; cursor: pointer; }
+  .chat-suggest-item.active, .chat-suggest-item:hover { background: #1e2c3d; }
+  .chat-suggest-item small { color: #8c96a5; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #chatQueueBtn { flex: 0 0 auto; font: inherit; font-size: 11.5px; font-weight: 600;
+    padding: 6px 10px; border-radius: 999px; border: 1px solid #355a85; background: #17273a;
+    color: #9bc8f7; cursor: pointer; }
+  #chatQueueBtn[hidden] { display: none; }
+  #chatQueueBtn:hover:not(:disabled) { border-color: #4ea1ff; color: #e8f3ff; }
+  #chatQueueBtn:disabled { opacity: .4; cursor: default; }
+  #frameLightbox { position: fixed; inset: 0; background: rgba(5, 8, 12, .86); z-index: 90;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 20px; }
+  #frameLightbox[hidden] { display: none; }
+  #frameLightbox img { max-width: 92vw; max-height: 82vh; border-radius: 8px; border: 1px solid #334155; }
+  #frameLightbox .lb-cap { color: #c7d1de; font-size: 12.5px; }
   .chat-ctx-track { height: 3px; border-radius: 999px; background: #1c232d; overflow: hidden; }
   .chat-ctx-fill { height: 100%; width: 0%; background: #4ea1ff;
     transition: width .18s ease, background-color .18s ease; }
@@ -239,7 +314,7 @@
   .side-tabs button.on { background: #1f2b3a; color: #e8eaed; }
   #libraryPanel { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px;
     display: flex; flex-direction: column; gap: 12px; font-size: 12.5px; }
-  #libraryPanel[hidden], #chatLog[hidden], .chat-input[hidden], #chatCtxBar[hidden] { display: none; }
+  #libraryPanel[hidden], #chatLog[hidden], .chat-input[hidden], #chatCtxBar[hidden], #chatHarnessBar[hidden], #chatSteerBar[hidden] { display: none; }
   .lib-sec-head { display: flex; align-items: center; justify-content: space-between;
     color: #9aa4b2; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
   .lib-list { display: flex; flex-direction: column; gap: 6px; }
@@ -391,6 +466,16 @@
     <span id="chatModel">checking the host…</span>
     <button type="button" id="chatNewBtn" title="Clear conversation and start fresh" disabled>Clear</button>
   </div>
+  <div id="chatHarnessBar" class="chat-harness" aria-label="Agent harness controls">
+    <select id="execModeSelect" title="Execution safety policy">
+      <option value="auto">Auto move</option>
+      <option value="confirm">Confirm moves</option>
+      <option value="dry">Dry-run lock</option>
+    </select>
+    <button type="button" id="thinkToggleBtn" title="Toggle model reasoning / thinking">Think: on</button>
+    <select id="chatSessionSelect" title="Switch recent chat sessions"></select>
+    <button type="button" id="chatExportBtn" title="Export session transcript and history JSON">↓</button>
+  </div>
   <div id="chatLog" role="log" aria-live="polite"></div>
   <div id="libraryPanel" hidden>
     <div id="libRunStatus" class="lib-status" hidden>
@@ -433,16 +518,28 @@
   <div id="chatCtxBar" class="chat-ctx" aria-label="Context usage">
     <div class="chat-ctx-row">
       <span id="chatCtxLabel"><span class="chat-ctx-pct">Context 0%</span> · 0 / 22.3k tok</span>
-      <span id="chatCtxPill" class="chat-ctx-pill" hidden>compacted</span>
+      <span style="display:inline-flex;align-items:center;gap:5px;">
+        <span id="chatCtxPill" class="chat-ctx-pill" hidden>compacted</span>
+        <button type="button" id="chatCompactBtn" class="chat-ctx-btn" title="Compact context now (/compact)" disabled>Compact</button>
+      </span>
     </div>
     <div class="chat-ctx-track"><div id="chatCtxFill" class="chat-ctx-fill"></div></div>
   </div>
-  <div class="chat-input" id="chatInputBar">
-    <textarea id="chatText" rows="2" placeholder="Move the soft toy next to the water bottle"
-              aria-label="Message the agent"></textarea>
-    <button id="chatSend" type="button" aria-label="Send" title="Send"></button>
+  <div id="chatSteerBar" class="chat-steer" hidden aria-label="Queued steering messages"></div>
+  <div class="chat-input-wrap" id="chatInputWrap">
+    <div id="chatSuggest" class="chat-suggest" hidden role="listbox" aria-label="Command and skill suggestions"></div>
+    <div class="chat-input" id="chatInputBar">
+      <textarea id="chatText" rows="2" placeholder="Message agent, /command, or @skill"
+                aria-label="Message the agent"></textarea>
+      <button id="chatQueueBtn" type="button" hidden title="Queue steering message for next step">Queue</button>
+      <button id="chatSend" type="button" aria-label="Send" title="Send"></button>
+    </div>
   </div>
 </aside>
+<div id="frameLightbox" hidden role="dialog" aria-label="Delivered camera frame preview">
+  <img id="frameLightboxImg" alt="Camera frame sent to model">
+  <div id="frameLightboxCap" class="lb-cap"></div>
+</div>
 <script src="/api.js"></script>
 <script src="/trace.js"></script>
 <script src="/stream.js"></script>
@@ -515,10 +612,22 @@ const chatText = $("#chatText");
 const chatSend = $("#chatSend");
 const chatModel = $("#chatModel");
 const chatNewBtn = $("#chatNewBtn");
+const chatHarnessBar = $("#chatHarnessBar");
+const execModeSelect = $("#execModeSelect");
+const thinkToggleBtn = $("#thinkToggleBtn");
+const chatSessionSelect = $("#chatSessionSelect");
+const chatExportBtn = $("#chatExportBtn");
 const chatCtxBar = $("#chatCtxBar");
 const chatCtxLabel = $("#chatCtxLabel");
 const chatCtxFill = $("#chatCtxFill");
 const chatCtxPill = $("#chatCtxPill");
+const chatCompactBtn = $("#chatCompactBtn");
+const chatSteerBar = $("#chatSteerBar");
+const chatSuggest = $("#chatSuggest");
+const chatQueueBtn = $("#chatQueueBtn");
+const frameLightbox = $("#frameLightbox");
+const frameLightboxImg = $("#frameLightboxImg");
+const frameLightboxCap = $("#frameLightboxCap");
 
 // What the hint says when nothing is wrong. The health loop swaps it for the
 // disabled message and back, so a host restarted with --no-whip (or without it)
@@ -1494,11 +1603,17 @@ function newSessionId() {
 }
 
 const CHAT_STORAGE_KEY = "rebot.chat.v1";
+const CHAT_SESSIONS_INDEX_KEY = "rebot.sessions.index.v1";
+const CHAT_SESSION_PREFIX = "rebot.session.v1.";
+const HARNESS_PREFS_KEY = "rebot.harness.prefs.v1";
 
 const CHAT = {
   sessionId: newSessionId(),
   history: [],        // OpenAI messages, frames included
   uiLog: [],          // persisted visible chat lines (minus ephemeral thinking bubbles)
+  steerQueue: [],     // mid-run operator steering notes injected at next turn boundary
+  execMode: "auto",   // "auto" | "confirm" | "dry"
+  thinkingEnabled: true,
   busy: false,
   ready: false,       // the host has a model configured
   abort: null,        // the controller behind the stop square
@@ -1516,6 +1631,77 @@ const CHAT = {
 
 let chatSaveTimer = null;
 let chatRestoring = false;
+let activePhaseSetter = null;
+
+function loadHarnessPrefs() {
+  try {
+    const raw = localStorage.getItem(HARNESS_PREFS_KEY);
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (p && (p.execMode === "auto" || p.execMode === "confirm" || p.execMode === "dry")) {
+      CHAT.execMode = p.execMode;
+    }
+    if (p && typeof p.thinkingEnabled === "boolean") {
+      CHAT.thinkingEnabled = p.thinkingEnabled;
+    }
+  } catch (_err) {}
+}
+
+function saveHarnessPrefs() {
+  try {
+    localStorage.setItem(HARNESS_PREFS_KEY, JSON.stringify({
+      execMode: CHAT.execMode,
+      thinkingEnabled: CHAT.thinkingEnabled,
+    }));
+  } catch (_err) {}
+}
+
+function renderHarnessControls() {
+  if (execModeSelect) {
+    execModeSelect.value = CHAT.execMode;
+    execModeSelect.classList.toggle("mode-confirm", CHAT.execMode === "confirm");
+    execModeSelect.classList.toggle("mode-dry", CHAT.execMode === "dry");
+  }
+  if (thinkToggleBtn) {
+    thinkToggleBtn.textContent = CHAT.thinkingEnabled ? "Think: on" : "Think: off";
+    thinkToggleBtn.classList.toggle("off", !CHAT.thinkingEnabled);
+  }
+}
+
+function readSessionIndex() {
+  try {
+    const raw = localStorage.getItem(CHAT_SESSIONS_INDEX_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x) => x && x.sessionId) : [];
+  } catch (_err) {
+    return [];
+  }
+}
+
+function writeSessionIndex(index) {
+  try { localStorage.setItem(CHAT_SESSIONS_INDEX_KEY, JSON.stringify(index || [])); } catch (_err) {}
+}
+
+function renderSessionPicker() {
+  if (!chatSessionSelect) return;
+  const ctx = window.RebotChatContext;
+  const index = readSessionIndex();
+  chatSessionSelect.innerHTML = "";
+  const curOpt = document.createElement("option");
+  curOpt.value = CHAT.sessionId;
+  const curTitle = ctx ? ctx.deriveSessionTitle(CHAT.uiLog, "Current session") : "Current session";
+  curOpt.textContent = curTitle;
+  chatSessionSelect.appendChild(curOpt);
+  for (const item of index) {
+    if (item.sessionId === CHAT.sessionId) continue;
+    const opt = document.createElement("option");
+    opt.value = item.sessionId;
+    opt.textContent = item.title || item.sessionId;
+    chatSessionSelect.appendChild(opt);
+  }
+  chatSessionSelect.value = CHAT.sessionId;
+  chatSessionSelect.disabled = CHAT.busy;
+}
 
 function saveChatNow() {
   if (chatRestoring) return;
@@ -1527,6 +1713,7 @@ function saveChatNow() {
   const draftText = chatText ? chatText.value : "";
   if (!CHAT.history.length && !CHAT.uiLog.length && !draftText) {
     try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch (_err) {}
+    renderSessionPicker();
     return;
   }
   const writeSnapshot = (maxBytes, maxEntries) => {
@@ -1543,7 +1730,22 @@ function saveChatNow() {
       progressState: CHAT.progressState || { completed: [], unresolvedFailures: [] },
       draftText: draftText.slice(0, 4000),
     };
-    localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(payload));
+    const encoded = JSON.stringify(payload);
+    localStorage.setItem(CHAT_STORAGE_KEY, encoded);
+    localStorage.setItem(CHAT_SESSION_PREFIX + CHAT.sessionId, encoded);
+    if (ctx && CHAT.uiLog.length) {
+      const turns = CHAT.uiLog.filter((e) => e && e.kind === "user").length;
+      const upd = ctx.upsertSessionIndex(readSessionIndex(), {
+        sessionId: CHAT.sessionId,
+        title: ctx.deriveSessionTitle(CHAT.uiLog, CHAT.sessionId),
+        updatedAt: new Date().toISOString(),
+        turns: turns,
+      }, 15);
+      writeSessionIndex(upd.index);
+      for (const oldId of upd.evicted) {
+        try { localStorage.removeItem(CHAT_SESSION_PREFIX + oldId); } catch (_e) {}
+      }
+    }
   };
   try {
     writeSnapshot(350000, 200);
@@ -1552,12 +1754,104 @@ function saveChatNow() {
       writeSnapshot(80000, 60);
     } catch (_err2) {}
   }
+  renderSessionPicker();
 }
 
 function scheduleSaveChat() {
   if (chatRestoring) return;
   if (chatSaveTimer) clearTimeout(chatSaveTimer);
   chatSaveTimer = setTimeout(saveChatNow, 150);
+}
+
+function openFrameLightbox(url, caption) {
+  if (!frameLightbox || !frameLightboxImg) return;
+  frameLightboxImg.src = url;
+  if (frameLightboxCap) frameLightboxCap.textContent = caption || "";
+  frameLightbox.hidden = false;
+}
+
+function attachFramesPreview(line, frames) {
+  if (!line || !Array.isArray(frames) || !frames.length) return;
+  const body = line.querySelector(".text") || line;
+  const det = document.createElement("details");
+  det.className = "msg-frames";
+  const sum = document.createElement("summary");
+  sum.textContent = "Sent " + frames.length + " frame" + (frames.length === 1 ? "" : "s")
+    + " (" + frames.map((f) => f.camera || "cam").join(" + ") + ")";
+  const grid = document.createElement("div");
+  grid.className = "msg-frames-grid";
+  for (const f of frames) {
+    if (!f || !f.url) continue;
+    const card = document.createElement("div");
+    card.className = "msg-frame-thumb";
+    const img = document.createElement("img");
+    img.src = f.url;
+    img.alt = (f.camera || "cam") + " frame";
+    const cap = document.createElement("span");
+    cap.textContent = (f.camera || "cam") + (f.width && f.height ? (" · " + f.width + "×" + f.height) : "");
+    card.append(img, cap);
+    card.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openFrameLightbox(f.url, cap.textContent);
+    });
+    grid.appendChild(card);
+  }
+  det.append(sum, grid);
+  body.appendChild(det);
+}
+
+function attachToolDetail(line, detail) {
+  if (!line || !detail) return;
+  const existing = line.querySelector(".tool-detail");
+  if (existing) existing.remove();
+  const oldMs = line.querySelector(".tool-ms");
+  if (oldMs) oldMs.remove();
+  if (Number.isFinite(Number(detail.ms))) {
+    const msEl = document.createElement("span");
+    msEl.className = "tool-ms";
+    msEl.textContent = Math.round(Number(detail.ms)) + " ms";
+    line.appendChild(msEl);
+  }
+  const box = document.createElement("div");
+  box.className = "tool-detail";
+  box.hidden = true;
+  box.addEventListener("click", (ev) => ev.stopPropagation());
+  const aLbl = document.createElement("div");
+  aLbl.className = "tool-detail-lbl";
+  aLbl.textContent = "Arguments" + (detail.planId ? (" · id " + detail.planId) : "");
+  const aPre = document.createElement("pre");
+  aPre.textContent = detail.argsText || "{}";
+  const rLbl = document.createElement("div");
+  rLbl.className = "tool-detail-lbl";
+  rLbl.textContent = "Result";
+  const rPre = document.createElement("pre");
+  rPre.textContent = detail.resultText || "{}";
+  box.append(aLbl, aPre, rLbl, rPre);
+  line.appendChild(box);
+  line.classList.toggle("bad", Boolean(detail.bad));
+  line.title = "Click to inspect tool arguments & JSON result";
+  if (!line._toolToggleBound) {
+    line._toolToggleBound = true;
+    line.addEventListener("click", () => {
+      const d = line.querySelector(".tool-detail");
+      if (d) d.hidden = !d.hidden;
+    });
+  }
+}
+
+function attachRetryAction(line) {
+  if (!line || line.querySelector(".retry-btn")) return;
+  const body = line.querySelector(".text") || line;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "retry-btn";
+  btn.textContent = "↺ Retry";
+  btn.title = "Retry from the last user message (/retry)";
+  btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    retryLastTurn();
+  });
+  body.appendChild(btn);
 }
 
 function rebuildChatLogFromUiLog(entries) {
@@ -1570,6 +1864,12 @@ function rebuildChatLogFromUiLog(entries) {
         pushReasoning(entry.text, entry.turn || 1, entry);
       } else {
         const line = pushChat(entry.kind, entry.text, entry);
+        if (entry.kind === "tool" && entry.toolDetail) {
+          attachToolDetail(line, entry.toolDetail);
+        }
+        if (entry.retryable) {
+          attachRetryAction(line);
+        }
         if (entry.kind === "agent" && (entry.execId || entry.feedbackVerdict || entry.defaultSkillName)) {
           addFeedback(line, entry.execId || "", entry.defaultSkillName || "", {
             verdict: entry.feedbackVerdict || "",
@@ -1584,18 +1884,14 @@ function rebuildChatLogFromUiLog(entries) {
   }
 }
 
-function restoreChatState() {
-  let raw = "";
-  try { raw = localStorage.getItem(CHAT_STORAGE_KEY) || ""; } catch (_err) { return; }
-  if (!raw) return;
-  let parsed = null;
-  try { parsed = JSON.parse(raw); } catch (_err) { return; }
-  if (!parsed || typeof parsed !== "object") return;
+function hydrateSessionPayload(parsed) {
+  if (!parsed || typeof parsed !== "object") return false;
   const ctx = window.RebotChatContext;
   if (typeof parsed.sessionId === "string" && parsed.sessionId.trim()) {
     CHAT.sessionId = parsed.sessionId.trim().slice(0, 64);
   }
   CHAT.history = ctx ? ctx.restoreHistoryFromStorage(parsed.history) : [];
+  CHAT.promptTokens = 0;
   CHAT.contextNote = typeof parsed.contextNote === "string" ? parsed.contextNote : "";
   if (parsed.progressState && typeof parsed.progressState === "object") {
     CHAT.progressState = {
@@ -1604,13 +1900,242 @@ function restoreChatState() {
       unresolvedFailures: Array.isArray(parsed.progressState.unresolvedFailures)
         ? parsed.progressState.unresolvedFailures.map((x) => String(x)).slice(-5) : [],
     };
+  } else {
+    CHAT.progressState = ctx ? ctx.createProgressState() : { completed: [], unresolvedFailures: [] };
   }
-  if (chatText && typeof parsed.draftText === "string" && parsed.draftText) {
-    chatText.value = parsed.draftText;
+  if (chatText) {
+    chatText.value = typeof parsed.draftText === "string" ? parsed.draftText : "";
   }
   const entries = ctx ? ctx.sanitizeUiLog(parsed.uiLog, { maxEntries: 200 }) : [];
   rebuildChatLogFromUiLog(entries);
   renderContextMeter();
+  renderSessionPicker();
+  return true;
+}
+
+function restoreChatState() {
+  loadHarnessPrefs();
+  renderHarnessControls();
+  let raw = "";
+  try { raw = localStorage.getItem(CHAT_STORAGE_KEY) || ""; } catch (_err) { renderSessionPicker(); return; }
+  if (!raw) { renderSessionPicker(); return; }
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (_err) { renderSessionPicker(); return; }
+  hydrateSessionPayload(parsed);
+}
+
+function switchChatSession(targetId) {
+  if (CHAT.busy || !targetId || targetId === CHAT.sessionId) return;
+  saveChatNow();
+  let raw = "";
+  try { raw = localStorage.getItem(CHAT_SESSION_PREFIX + targetId) || ""; } catch (_err) { return; }
+  if (!raw) return;
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (_err) { return; }
+  if (!hydrateSessionPayload(parsed)) return;
+  try { localStorage.setItem(CHAT_STORAGE_KEY, raw); } catch (_err) {}
+  RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
+  RebotTrace.trace("session_start", { page: location.pathname, switched: true });
+  updateSendButton();
+}
+
+function exportCurrentSession() {
+  if (!window.RebotChatContext) return;
+  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  const usage = window.RebotChatContext.computeContextUsage(CHAT.history, {
+    overheadChars: overhead,
+    contextTokens: CHAT.contextTokens,
+    maxTokens: CHAT.maxTokens,
+    fallbackContextTokens: CHAT.fallbackContextTokens,
+    promptTokens: CHAT.promptTokens,
+    hasCompaction: Boolean(CHAT.contextNote),
+  });
+  const bundle = window.RebotChatContext.buildSessionExport({
+    sessionId: CHAT.sessionId,
+    history: CHAT.history,
+    uiLog: CHAT.uiLog,
+    contextNote: CHAT.contextNote,
+    progressState: CHAT.progressState,
+    settings: { execMode: CHAT.execMode, thinkingEnabled: CHAT.thinkingEnabled },
+    usage: usage,
+  });
+  const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "rebot-session-" + CHAT.sessionId + ".json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  pushChat("meta", "exported session JSON (" + bundle.history.length + " messages)");
+}
+
+function manualCompactChat() {
+  if (CHAT.busy || !CHAT.history.length || !window.RebotChatContext) return;
+  const before = estimateTokens(CHAT.history);
+  const target = Math.max(1024, Math.floor(before * 0.45));
+  const changed = compactHistory(target, "manual_compact");
+  if (!changed) {
+    const dropped = window.RebotChatContext.pruneFrames(CHAT.history, 1);
+    const shrunk = window.RebotChatContext.shrinkOldToolResults(CHAT.history, 2, summariseResult);
+    if (dropped || shrunk) {
+      CHAT.promptTokens = 0;
+      pushChat("meta", "compacted context: stripped " + dropped + " frame(s), shrunk " + shrunk + " tool output(s)");
+      saveChatNow();
+      renderContextMeter();
+    } else {
+      pushChat("meta", "context is already minimal (" + before + " est. tok)");
+    }
+  }
+}
+
+async function retryLastTurn() {
+  if (CHAT.busy || !CHAT.ready || !window.RebotChatContext) return;
+  const res = window.RebotChatContext.prepareRetryLastTurn(CHAT.history, CHAT.uiLog);
+  if (!res.ok) {
+    pushChat("meta", "nothing to retry yet");
+    return;
+  }
+  CHAT.history = res.history;
+  CHAT.promptTokens = 0;
+  rebuildChatLogFromUiLog(res.uiLog);
+  renderContextMeter();
+  saveChatNow();
+  await runAgent();
+}
+
+function renderSteerQueue() {
+  if (!chatSteerBar) return;
+  chatSteerBar.innerHTML = "";
+  if (!CHAT.steerQueue.length) {
+    chatSteerBar.hidden = true;
+    return;
+  }
+  chatSteerBar.hidden = false;
+  CHAT.steerQueue.forEach((text, idx) => {
+    const chip = document.createElement("span");
+    chip.className = "steer-chip";
+    const lbl = document.createElement("span");
+    lbl.textContent = "Queued: " + text;
+    lbl.title = text;
+    const x = document.createElement("button");
+    x.type = "button";
+    x.textContent = "×";
+    x.title = "Cancel queued message";
+    x.addEventListener("click", () => {
+      CHAT.steerQueue.splice(idx, 1);
+      renderSteerQueue();
+    });
+    chip.append(lbl, x);
+    chatSteerBar.appendChild(chip);
+  });
+}
+
+function queueSteeringMessage(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return false;
+  CHAT.steerQueue.push(text);
+  renderSteerQueue();
+  RebotTrace.trace("steer_queued", { text: text, depth: CHAT.steerQueue.length });
+  return true;
+}
+
+function drainSteerQueueIntoHistory() {
+  if (!CHAT.steerQueue.length) return false;
+  const merged = CHAT.steerQueue.splice(0, CHAT.steerQueue.length).join("\n");
+  renderSteerQueue();
+  const uLine = pushChat("user", merged);
+  const content = [{ type: "text", text: merged }];
+  const frames = grabFrames();
+  frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
+  attachFramesPreview(uLine, frames);
+  CHAT.history.push({ role: "user", content: content });
+  RebotTrace.trace("steer_injected", { text: merged, cameras: frames.map((f) => f.camera) });
+  renderContextMeter();
+  saveChatNow();
+  return true;
+}
+
+function requestOperatorApproval(toolName, args, drySummary, signal) {
+  return new Promise((resolve) => {
+    const card = document.createElement("div");
+    card.className = "msg approval";
+    const head = document.createElement("div");
+    head.className = "approval-head";
+    head.textContent = "Approval required: " + toolName;
+    const sum = document.createElement("div");
+    sum.className = "approval-summary";
+    sum.textContent = drySummary || JSON.stringify(args);
+    const row = document.createElement("div");
+    row.className = "approval-row";
+    const noteIn = document.createElement("input");
+    noteIn.type = "text";
+    noteIn.placeholder = "optional rejection reason / guidance";
+    const approveBtn = document.createElement("button");
+    approveBtn.type = "button";
+    approveBtn.className = "approve";
+    approveBtn.textContent = "Approve & Move";
+    const rejectBtn = document.createElement("button");
+    rejectBtn.type = "button";
+    rejectBtn.className = "reject";
+    rejectBtn.textContent = "Reject";
+    row.append(approveBtn, rejectBtn, noteIn);
+    card.append(head, sum, row);
+    chatLog.appendChild(card);
+    chatLog.scrollTop = chatLog.scrollHeight;
+
+    let settled = false;
+    const finish = (approved, note) => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener("abort", onAbort);
+      approveBtn.disabled = true;
+      rejectBtn.disabled = true;
+      noteIn.disabled = true;
+      head.textContent = approved
+        ? ("✓ Approved: " + toolName)
+        : ("✕ Declined: " + toolName + (note ? (" — " + note) : ""));
+      resolve({ approved: approved, note: note || "" });
+    };
+    const onAbort = () => finish(false, "stopped by operator");
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    approveBtn.addEventListener("click", () => finish(true, ""));
+    rejectBtn.addEventListener("click", () => finish(false, noteIn.value.trim()));
+    noteIn.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); finish(false, noteIn.value.trim()); }
+    });
+    approveBtn.focus();
+  });
+}
+
+function createPhaseTracker(line, initialLabel) {
+  const started = performance.now();
+  let phase = initialLabel || "Waiting for model…";
+  let timer = null;
+  const render = () => {
+    if (!line || !line.isConnected) {
+      if (timer) { clearInterval(timer); timer = null; }
+      return;
+    }
+    const elapsed = ((performance.now() - started) / 1000).toFixed(1);
+    setChatText(line, phase + " (" + elapsed + "s)");
+  };
+  render();
+  timer = setInterval(render, 250);
+  return {
+    set(nextPhase) {
+      phase = nextPhase;
+      render();
+    },
+    stop() {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (line && line.isConnected) line.remove();
+    },
+  };
 }
 
 function applyConversationRevert(entry, mode) {
@@ -1644,6 +2169,7 @@ function resetChatSession() {
   CHAT.sessionId = newSessionId();
   CHAT.history = [];
   CHAT.uiLog = [];
+  CHAT.steerQueue = [];
   CHAT.promptTokens = 0;
   CHAT.contextNote = "";
   CHAT.progressState = window.RebotChatContext
@@ -1651,11 +2177,13 @@ function resetChatSession() {
     : { completed: [], unresolvedFailures: [] };
   chatLog.innerHTML = "";
   if (chatText) chatText.value = "";
+  renderSteerQueue();
   try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch (_err) {}
   RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
   RebotTrace.trace("session_start", { page: location.pathname, reset: true });
   updateSendButton();
   renderContextMeter();
+  renderSessionPicker();
   if (chatText) chatText.focus();
 }
 
@@ -1693,6 +2221,7 @@ function renderContextMeter() {
   );
   chatCtxLabel.append(pctEl, detail);
   if (chatCtxPill) chatCtxPill.hidden = !usage.compacted;
+  if (chatCompactBtn) chatCompactBtn.disabled = CHAT.busy || !CHAT.history.length;
   chatCtxBar.title = "Prompt usage: " + usage.usedTokens + " / " + usage.budgetTokens
     + " tokens (" + usage.percent + "% of prompt budget; window " + usage.contextLimit
     + (usage.isFallbackBudget ? " fallback" : "") + ", output reserve " + usage.reserveTokens
@@ -2013,15 +2542,30 @@ function setChatText(line, text) {
 
 function updateSendButton() {
   const busy = CHAT.busy;
+  const hasDraft = Boolean(chatText && chatText.value.trim());
   chatSend.classList.toggle("stop", busy);
   chatSend.innerHTML = busy ? ICON_STOP : ICON_SEND;
   chatSend.title = busy ? "Stop the agent" : "Send";
   chatSend.setAttribute("aria-label", chatSend.title);
-  chatSend.disabled = busy ? !CHAT.ready : (!CHAT.ready || !chatText.value.trim());
+  chatSend.disabled = busy ? !CHAT.ready : (!CHAT.ready || !hasDraft);
+  // Keep chatText enabled while busy so operators can queue mid-run steering notes!
   chatText.disabled = !CHAT.ready;
+  chatText.placeholder = busy
+    ? "Queue a steering note for the next step… (Enter to queue)"
+    : "Message agent, /command, or @skill";
+  if (chatQueueBtn) {
+    chatQueueBtn.hidden = !busy;
+    chatQueueBtn.disabled = !busy || !hasDraft;
+  }
   if (chatNewBtn) {
-    const hasChat = Boolean(CHAT.history.length || CHAT.uiLog.length || (chatText && chatText.value.trim()));
+    const hasChat = Boolean(CHAT.history.length || CHAT.uiLog.length || hasDraft);
     chatNewBtn.disabled = busy || !hasChat;
+  }
+  if (chatCompactBtn) {
+    chatCompactBtn.disabled = busy || !CHAT.history.length;
+  }
+  if (chatSessionSelect) {
+    chatSessionSelect.disabled = busy;
   }
 }
 
@@ -2981,6 +3525,61 @@ async function runTool(name, args) {
   return result;
 }
 
+async function runToolWithPolicy(name, args) {
+  const policy = window.RebotChatContext
+    ? window.RebotChatContext.evaluateExecutionPolicy(name, args, CHAT.execMode)
+    : { action: "allow", isPhysical: false };
+  const execFn = name === "move_arm" ? toolMoveArm : toolRunLibraryItem;
+  if (policy.action === "dry_block") {
+    const dryRes = await execFn(Object.assign({}, args, { execute: false }));
+    pushChat("meta", "dry-run lock blocked physical execution of " + name + " (previewed only)");
+    return Object.assign({}, dryRes, {
+      executed: false,
+      dry_run_locked: true,
+      note: "Dry-run mode is enabled by the operator; planned/previewed without moving the physical arm.",
+    });
+  }
+  if (policy.action === "confirm") {
+    if (activePhaseSetter) activePhaseSetter("Dry-run previewing " + name + " for approval…");
+    const dryRes = await execFn(Object.assign({}, args, { execute: false }));
+    if (!dryRes || dryRes.ok === false || dryRes.adjusted) {
+      return dryRes;
+    }
+    const summaryParts = [];
+    if (name === "move_arm") {
+      const s = dryRes.summary || {};
+      summaryParts.push((dryRes.markers || 0) + " marker(s)");
+      if (Number.isFinite(s.duration_s) && s.duration_s > 0) summaryParts.push(s.duration_s.toFixed(1) + "s");
+      if (Number.isFinite(s.worst_ik_m)) summaryParts.push("IK " + (s.worst_ik_m * 1000).toFixed(1) + "mm");
+      if (Number.isFinite(s.peak_tau_nm)) summaryParts.push("peak " + s.peak_tau_nm.toFixed(2) + " N·m");
+      if (dryRes.plan_id) summaryParts.push("plan " + dryRes.plan_id);
+    } else {
+      summaryParts.push((args.kind || "item") + " '" + (args.id_or_name || "") + "'");
+      if (dryRes.note) summaryParts.push(String(dryRes.note));
+    }
+    if (activePhaseSetter) activePhaseSetter("Awaiting operator approval for " + name + "…");
+    const decision = await requestOperatorApproval(
+      name,
+      args,
+      "Dry-run OK: " + summaryParts.join(" · "),
+      CHAT.abort ? CHAT.abort.signal : null
+    );
+    RebotTrace.trace("approval_decision", { tool: name, approved: decision.approved, note: decision.note || "" });
+    if (!decision.approved) {
+      return {
+        ok: false,
+        executed: false,
+        rejected_by_operator: true,
+        error: decision.note
+          ? ("Operator declined physical execution: " + decision.note)
+          : "Operator declined physical execution",
+      };
+    }
+    if (activePhaseSetter) activePhaseSetter("Approved — executing " + name + "…");
+  }
+  return execFn(args);
+}
+
 async function runToolDispatch(name, args) {
   switch (name) {
     case "rig": return toolRig();
@@ -2993,11 +3592,11 @@ async function runToolDispatch(name, args) {
     case "clear_markers":
       markersOverlay.clear();
       return { ok: true, count: 0 };
-    case "move_arm": return toolMoveArm(args);
+    case "move_arm": return runToolWithPolicy("move_arm", args);
     case "capture_view":
       return { ok: true, note: "fresh camera frame(s) arrive in the next user message" };
     case "list_library": return toolListLibrary();
-    case "run_library_item": return toolRunLibraryItem(args);
+    case "run_library_item": return runToolWithPolicy("run_library_item", args);
     default:
       return { ok: false, error: "no such tool: " + name };
   }
@@ -3074,7 +3673,7 @@ async function postAgent(signal, onEvent, options) {
     tools: AGENT_TOOLS,
     stream: true,
   };
-  if (opts.disableThinking) body.disable_thinking = true;
+  if (opts.disableThinking || !CHAT.thinkingEnabled) body.disable_thinking = true;
   if (opts.maxTokensBump) body.max_tokens_bump = true;
   const response = await api("/agent", {
     method: "POST",
@@ -3202,7 +3801,7 @@ async function runAgent() {
   CHAT.abort = new AbortController();
   const signal = CHAT.abort.signal;
   setChatBusy(true);
-  let thinkingLine = null;
+  let phaseTracker = null;
   let consecutiveRetryTurns = 0;
   let consecutiveExecFailures = 0;
   let lastReadSig = "";
@@ -3235,22 +3834,31 @@ async function runAgent() {
       for (let attempt = 0; attempt <= MAX_STEP_RETRIES; attempt += 1) {
         if (signal.aborted) break;
         draft = { reasoning: "", content: "", reasoningLine: null, contentLine: null };
-        // Until the first token arrives there is nothing else in the log: make
-        // the wait visible, and remove it the moment reasoning or content starts.
-        thinkingLine = pushChat("thinking",
-          attempt > 0 ? "Retrying turn (concise mode)…" : "Agent is thinking…");
+        const streamStarted = performance.now();
+        let streamedChars = 0;
+        // Live phase & performance status indicator (elapsed time, reasoning/streaming tok/s).
+        const tLine = pushChat("thinking",
+          attempt > 0 ? "Retrying turn (concise mode)…" : "Waiting for model…");
+        phaseTracker = createPhaseTracker(tLine,
+          attempt > 0 ? "Retrying turn (concise mode)…" : "Waiting for model…");
+        activePhaseSetter = (msg) => { if (phaseTracker) phaseTracker.set(msg); };
         try {
           turn = await postAgent(signal, (kind, text) => {
-            if (thinkingLine) {
-              thinkingLine.remove();
-              thinkingLine = null;
-            }
+            streamedChars += String(text || "").length;
+            const dtSec = Math.max(0.1, (performance.now() - streamStarted) / 1000);
+            const approxTokSec = Math.round((streamedChars / 3.5) / dtSec);
             if (kind === "reasoning") {
               draft.reasoning += text;
               if (!draft.reasoningLine) draft.reasoningLine = pushReasoning("", step + 1);
               updateReasoning(draft.reasoningLine, draft.reasoning, step + 1);
+              if (phaseTracker) {
+                phaseTracker.set("Reasoning… " + draft.reasoning.length + " chars · ~" + approxTokSec + " tok/s");
+              }
             } else if (kind === "content") {
               draft.content += text;
+              if (phaseTracker) {
+                phaseTracker.set("Streaming… ~" + approxTokSec + " tok/s");
+              }
               // Do not render an empty/whitespace-only agent bubble while
               // tokens after </think> are still just leading newlines.
               if (draft.content.trim()) {
@@ -3260,10 +3868,11 @@ async function runAgent() {
             }
           }, retryOpts);
         } catch (error) {
-          if (thinkingLine) {
-            thinkingLine.remove();
-            thinkingLine = null;
+          if (phaseTracker) {
+            phaseTracker.stop();
+            phaseTracker = null;
           }
+          activePhaseSetter = null;
           if (isAbort(error)) throw error;
           if (error && error.retryable && attempt < MAX_STEP_RETRIES
               && consecutiveRetryTurns < MAX_CONSECUTIVE_RETRY_TURNS) {
@@ -3293,10 +3902,11 @@ async function runAgent() {
           if (draft.contentLine && !draft.content.trim()) draft.contentLine.remove();
           throw error;
         }
-        if (thinkingLine) {
-          thinkingLine.remove();
-          thinkingLine = null;
+        if (phaseTracker) {
+          phaseTracker.stop();
+          phaseTracker = null;
         }
+        activePhaseSetter = null;
         // Check for a client-side truncated or malformed tool call before
         // accepting the turn; if retryable, loop cleanly without touching history.
         const msg = turn.message || {};
@@ -3398,9 +4008,13 @@ async function runAgent() {
       }
       CHAT.history.push(assistant);
       if (!rawCalls.length) {
+        addFeedback(draft.contentLine, lastExecId, activePromptText);
+        // If the operator queued a steering/follow-up note while streaming, inject it and keep going!
+        if (drainSteerQueueIntoHistory()) {
+          continue;
+        }
         RebotTrace.trace("task_end", { final_text: contentText, turns: step + 1,
                                        exhausted: false });
-        addFeedback(draft.contentLine, lastExecId, activePromptText);
         return;
       }
 
@@ -3421,6 +4035,13 @@ async function runAgent() {
         if (!READ_ONLY_TOOLS.has(toolName)) lastReadSig = "";
         else if (!argsError) lastReadSig = sig;
         const line = pushChat("tool", summariseCall(toolName, args) + " ...");
+        const toolStarted = performance.now();
+        const tPhase = createPhaseTracker(
+          pushChat("thinking", "Running " + toolName + "…"),
+          "Running " + toolName + "…"
+        );
+        phaseTracker = tPhase;
+        activePhaseSetter = (msg) => { if (phaseTracker) phaseTracker.set(msg); };
         let result;
         try {
           if (argsError) {
@@ -3436,11 +4057,34 @@ async function runAgent() {
           }
         } catch (error) {
           result = { ok: false, error: (error && error.message) || String(error) };
+        } finally {
+          tPhase.stop();
+          phaseTracker = null;
+          activePhaseSetter = null;
         }
+        const toolMs = Math.round(performance.now() - toolStarted);
         setChatText(line, summariseCall(toolName, args)
           + " → " + summariseResult(result));
         line.classList.toggle("bad", result.ok === false);
+        const detail = window.RebotChatContext
+          ? window.RebotChatContext.sanitizeToolDetail({
+            name: toolName,
+            args: args,
+            result: result,
+            ms: toolMs,
+            bad: result.ok === false,
+            planId: (result && (result.plan_id || result.exec_id)) || "",
+          })
+          : null;
+        if (detail) {
+          if (line._uiEntry) {
+            line._uiEntry.toolDetail = detail;
+            scheduleSaveChat();
+          }
+          attachToolDetail(line, detail);
+        }
         CHAT.history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
+        renderContextMeter();
         if (toolName === "capture_view" && result.ok) wantsFrame = true;
         // Track unresolved failures strictly for physical turns (move_arm(execute=true));
         // read-only/planning calls neither trigger nor prematurely clear a physical streak,
@@ -3482,39 +4126,55 @@ async function runAgent() {
               { camera: f.camera, width: f.width, height: f.height, reason: "capture_view" },
               f.url);
           });
-          pushChat("meta", frames.length > 1
+          const fLine = pushChat("meta", frames.length > 1
             ? "sent fresh Cam 1 + Cam 2 frames to the model"
             : "sent a fresh frame to the model");
+          attachFramesPreview(fLine, frames);
         }
       }
+      // Inject any operator steering messages queued while tools were executing.
+      drainSteerQueueIntoHistory();
     }
     if (signal.aborted) {
       cancelUnansweredTools();
       RebotTrace.trace("abort", {});
-      pushChat("meta", "stopped");
+      const stopLine = pushChat("meta", "stopped");
+      if (stopLine._uiEntry) stopLine._uiEntry.retryable = true;
+      attachRetryAction(stopLine);
     } else if (trippedReason) {
       const last = CHAT.history.slice().reverse().find((m) => m.role === "assistant");
       RebotTrace.trace("task_end", { final_text: (last && last.content) || "",
                                      turns: step + 1, exhausted: true, reason: trippedReason });
       const agentLines = chatLog.querySelectorAll(".msg.agent");
       addFeedback(agentLines[agentLines.length - 1], lastExecId, activePromptText);
-      pushChat("meta", trippedReason);
+      const tripLine = pushChat("meta", trippedReason);
+      if (tripLine._uiEntry) tripLine._uiEntry.retryable = true;
+      attachRetryAction(tripLine);
     }
   } catch (error) {
-    if (thinkingLine) {
-      thinkingLine.remove();
-      thinkingLine = null;
+    if (phaseTracker) {
+      phaseTracker.stop();
+      phaseTracker = null;
     }
+    activePhaseSetter = null;
     if (isAbort(error)) {
       cancelUnansweredTools();
       RebotTrace.trace("abort", {});
-      pushChat("meta", "stopped");
+      const stopLine = pushChat("meta", "stopped");
+      if (stopLine._uiEntry) stopLine._uiEntry.retryable = true;
+      attachRetryAction(stopLine);
     } else {
       RebotTrace.trace("stream_error", { error: String((error && error.message) || error) });
-      pushChat("error", String((error && error.message) || error));
+      const errLine = pushChat("error", String((error && error.message) || error));
+      if (errLine._uiEntry) errLine._uiEntry.retryable = true;
+      attachRetryAction(errLine);
     }
   } finally {
-    if (thinkingLine) thinkingLine.remove();
+    if (phaseTracker) {
+      phaseTracker.stop();
+      phaseTracker = null;
+    }
+    activePhaseSetter = null;
     CHAT.abort = null;
     setChatBusy(false);
     pruneFrames();
@@ -3524,15 +4184,163 @@ async function runAgent() {
   }
 }
 
+let suggestItems = [];
+let suggestActiveIdx = 0;
+
+function closeSuggest() {
+  suggestItems = [];
+  suggestActiveIdx = 0;
+  if (chatSuggest) {
+    chatSuggest.hidden = true;
+    chatSuggest.innerHTML = "";
+  }
+}
+
+function applySuggestion(item) {
+  if (!item || !chatText) return;
+  chatText.value = item.insert;
+  closeSuggest();
+  updateSendButton();
+  scheduleSaveChat();
+  chatText.focus();
+}
+
+function renderSuggest() {
+  if (!chatSuggest || !chatText || !window.RebotChatContext) return;
+  const items = window.RebotChatContext.suggestChatCompletions(
+    chatText.value,
+    (typeof LIB !== "undefined" && LIB.skills) || [],
+    (typeof LIB !== "undefined" && LIB.tasks) || []
+  );
+  suggestItems = items;
+  if (!items.length) {
+    closeSuggest();
+    return;
+  }
+  suggestActiveIdx = Math.min(suggestActiveIdx, items.length - 1);
+  chatSuggest.innerHTML = "";
+  items.forEach((item, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-suggest-item" + (idx === suggestActiveIdx ? " active" : "");
+    btn.setAttribute("role", "option");
+    const left = document.createElement("span");
+    left.textContent = item.label;
+    const right = document.createElement("small");
+    right.textContent = item.desc || "";
+    btn.append(left, right);
+    btn.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      applySuggestion(item);
+    });
+    chatSuggest.appendChild(btn);
+  });
+  chatSuggest.hidden = false;
+}
+
+async function runSlashCommand(cmd) {
+  if (!cmd) return false;
+  switch (cmd.type) {
+    case "compact":
+      manualCompactChat();
+      return true;
+    case "clear":
+      resetChatSession();
+      return true;
+    case "retry":
+      await retryLastTurn();
+      return true;
+    case "stop":
+      if (CHAT.busy) stopAgent();
+      await api("/stop", { method: "POST" }).catch(() => {});
+      return true;
+    case "mode":
+      CHAT.execMode = cmd.mode;
+      saveHarnessPrefs();
+      renderHarnessControls();
+      pushChat("meta", "execution mode set to: " + cmd.mode);
+      return true;
+    case "think":
+      CHAT.thinkingEnabled = cmd.enabled === null ? !CHAT.thinkingEnabled : Boolean(cmd.enabled);
+      saveHarnessPrefs();
+      renderHarnessControls();
+      pushChat("meta", "model thinking: " + (CHAT.thinkingEnabled ? "on" : "off"));
+      return true;
+    case "export":
+      exportCurrentSession();
+      return true;
+    case "help":
+      pushChat("meta", (window.RebotChatContext ? window.RebotChatContext.SLASH_COMMANDS : [])
+        .map((c) => c.cmd + " — " + c.desc).join("\n"));
+      return true;
+    case "run_library": {
+      if (!cmd.query) {
+        pushChat("meta", "usage: /run <saved skill or task name>");
+        return true;
+      }
+      await fetchLibrary();
+      const q = cmd.query.toLowerCase();
+      const sk = (LIB.skills || []).find((s) => s.skill_id.toLowerCase() === q || s.name.toLowerCase() === q);
+      const tk = !sk && (LIB.tasks || []).find((t) => t.task_id.toLowerCase() === q || t.name.toLowerCase() === q);
+      if (!sk && !tk) {
+        pushChat("error", "no saved skill or task matching '" + cmd.query + "'");
+        return true;
+      }
+      const kind = sk ? "skill" : "task";
+      const ref = sk ? sk.name : tk.name;
+      const line = pushChat("tool", "/run " + kind + " '" + ref + "' ...");
+      const t0 = performance.now();
+      const res = await runToolWithPolicy("run_library_item", {
+        kind: kind,
+        id_or_name: ref,
+        execute: true,
+      });
+      setChatText(line, "/run " + kind + " '" + ref + "' → " + summariseResult(res));
+      line.classList.toggle("bad", res && res.ok === false);
+      if (window.RebotChatContext) {
+        const detail = window.RebotChatContext.sanitizeToolDetail({
+          name: "run_library_item",
+          args: { kind: kind, id_or_name: ref, execute: true },
+          result: res,
+          ms: Math.round(performance.now() - t0),
+          bad: res && res.ok === false,
+        });
+        if (line._uiEntry) { line._uiEntry.toolDetail = detail; scheduleSaveChat(); }
+        attachToolDetail(line, detail);
+      }
+      return true;
+    }
+    default:
+      pushChat("error", "unknown command " + cmd.command + " (try /help)");
+      return true;
+  }
+}
+
 async function sendChat() {
   const text = chatText.value.trim();
-  if (!text || CHAT.busy || !CHAT.ready) return;
+  if (!text) return;
+  closeSuggest();
+  const parsedCmd = window.RebotChatContext ? window.RebotChatContext.parseChatCommand(text) : null;
+  if (parsedCmd) {
+    chatText.value = "";
+    updateSendButton();
+    await runSlashCommand(parsedCmd);
+    return;
+  }
+  if (CHAT.busy) {
+    chatText.value = "";
+    queueSteeringMessage(text);
+    updateSendButton();
+    return;
+  }
+  if (!CHAT.ready) return;
   chatText.value = "";
   updateSendButton();
-  pushChat("user", text);
+  const userLine = pushChat("user", text);
   const content = [{ type: "text", text: text }];
   const frames = grabFrames();
   frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
+  attachFramesPreview(userLine, frames);
   const primary = frames[0] || null;
   RebotTrace.traceFrame("user_message",
     { text: text, cameras: frames.map((f) => f.camera),
@@ -3548,18 +4356,94 @@ chatSend.addEventListener("click", () => {
   if (CHAT.busy) stopAgent();
   else sendChat();
 });
+if (chatQueueBtn) {
+  chatQueueBtn.addEventListener("click", () => {
+    if (CHAT.busy) sendChat();
+  });
+}
 if (chatNewBtn) {
   chatNewBtn.addEventListener("click", resetChatSession);
+}
+if (execModeSelect) {
+  execModeSelect.addEventListener("change", () => {
+    CHAT.execMode = execModeSelect.value;
+    saveHarnessPrefs();
+    renderHarnessControls();
+    pushChat("meta", "execution mode: " + CHAT.execMode);
+  });
+}
+if (thinkToggleBtn) {
+  thinkToggleBtn.addEventListener("click", () => {
+    CHAT.thinkingEnabled = !CHAT.thinkingEnabled;
+    saveHarnessPrefs();
+    renderHarnessControls();
+  });
+}
+if (chatSessionSelect) {
+  chatSessionSelect.addEventListener("change", () => {
+    switchChatSession(chatSessionSelect.value);
+  });
+}
+if (chatExportBtn) {
+  chatExportBtn.addEventListener("click", exportCurrentSession);
+}
+if (chatCompactBtn) {
+  chatCompactBtn.addEventListener("click", manualCompactChat);
+}
+if (frameLightbox) {
+  frameLightbox.addEventListener("click", () => { frameLightbox.hidden = true; });
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !frameLightbox.hidden) frameLightbox.hidden = true;
+  });
 }
 chatText.addEventListener("input", () => {
   updateSendButton();
   scheduleSaveChat();
+  renderSuggest();
+});
+chatText.addEventListener("blur", () => {
+  setTimeout(closeSuggest, 120);
 });
 window.addEventListener("beforeunload", () => {
   saveChatNow();
   saveLibraryDraft();
 });
 chatText.addEventListener("keydown", (event) => {
+  if (suggestItems.length && chatSuggest && !chatSuggest.hidden) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      suggestActiveIdx = (suggestActiveIdx + 1) % suggestItems.length;
+      renderSuggest();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      suggestActiveIdx = (suggestActiveIdx - 1 + suggestItems.length) % suggestItems.length;
+      renderSuggest();
+      return;
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      applySuggestion(suggestItems[suggestActiveIdx]);
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      const chosen = suggestItems[suggestActiveIdx];
+      if (chosen && chatText.value.trim().toLowerCase() !== chosen.insert.trim().toLowerCase()) {
+        applySuggestion(chosen);
+      } else {
+        closeSuggest();
+        sendChat();
+      }
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSuggest();
+      return;
+    }
+  }
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     sendChat();
@@ -4738,8 +5622,10 @@ function initLibraryUI() {
     const isLib = which === "library";
     if (tabAgent) { tabAgent.classList.toggle("on", !isLib); tabAgent.setAttribute("aria-selected", String(!isLib)); }
     if (tabLib) { tabLib.classList.toggle("on", isLib); tabLib.setAttribute("aria-selected", String(isLib)); }
+    if (chatHarnessBar) chatHarnessBar.hidden = isLib;
     if (chatLog) chatLog.hidden = isLib;
     if (chatCtxBar) chatCtxBar.hidden = isLib;
+    if (chatSteerBar) chatSteerBar.hidden = isLib || !CHAT.steerQueue.length;
     if (chatInputBar) chatInputBar.hidden = isLib;
     if (libPanel) libPanel.hidden = !isLib;
     if (!skipSave) saveLibraryDraft();

@@ -368,4 +368,69 @@ function makeToolPair(id, name, resultObj, argsObj = {}) {
   assert.equal(rewindPastCompact.restoredPrompt, "Second prompt");
 }
 
-console.log("chat-context tests OK (9/9)");
+// 9. Harness execution policy gate (auto / confirm / dry).
+{
+  assert.equal(ctx.evaluateExecutionPolicy("pixel_to_arm", {}, "confirm").action, "allow");
+  assert.equal(ctx.evaluateExecutionPolicy("move_arm", { execute: false }, "dry").action, "allow");
+  assert.equal(ctx.evaluateExecutionPolicy("move_arm", { execute: true }, "auto").action, "allow");
+  assert.equal(ctx.evaluateExecutionPolicy("move_arm", { execute: true }, "confirm").action, "confirm");
+  assert.equal(ctx.evaluateExecutionPolicy("move_arm", { execute: true }, "dry").action, "dry_block");
+  assert.equal(ctx.evaluateExecutionPolicy("run_library_item", { kind: "task", execute: true }, "confirm").action, "confirm");
+  assert.equal(ctx.evaluateExecutionPolicy("run_library_item", { kind: "skill", execute: true }, "dry").action, "dry_block");
+}
+
+// 10. Retry last turn, toolDetail sanitization, multi-session index & export, slash/@ commands.
+{
+  const hist = [
+    { role: "user", content: "First task" },
+    { role: "assistant", content: "Done." },
+    { role: "user", content: "Pick up the mug" },
+    ...makeToolPair("c1", "pixel_to_arm", { ok: true }),
+    { role: "assistant", content: "partial..." },
+  ];
+  const ui = [
+    { kind: "user", text: "First task" },
+    { kind: "agent", text: "Done." },
+    { kind: "user", text: "Pick up the mug" },
+    { kind: "tool", text: "pixel_to_arm -> ok", toolDetail: { name: "pixel_to_arm", args: { u: 10 }, result: { ok: true }, ms: 42 } },
+    { kind: "error", text: "stream dropped", retryable: true },
+  ];
+  const retry = ctx.prepareRetryLastTurn(hist, ui);
+  assert.equal(retry.ok, true);
+  assert.equal(retry.promptText, "Pick up the mug");
+  assert.equal(retry.history.length, 3);
+  assert.equal(retry.uiLog.length, 3);
+  assert.equal(retry.uiLog[2].text, "Pick up the mug");
+
+  const sanitizedUi = ctx.sanitizeUiLog(ui);
+  assert.equal(sanitizedUi[3].toolDetail.ms, 42);
+  assert.equal(sanitizedUi[4].retryable, true);
+
+  let idx = [];
+  for (let i = 1; i <= 5; i += 1) {
+    const r = ctx.upsertSessionIndex(idx, { sessionId: "s" + i, title: "Session " + i, turns: i }, 3);
+    idx = r.index;
+    if (i === 5) assert.deepEqual(r.evicted, ["s2"]);
+  }
+  assert.equal(idx.length, 3);
+  assert.equal(idx[0].sessionId, "s5");
+
+  const exp = ctx.buildSessionExport({ sessionId: "s5", history: hist, uiLog: ui });
+  assert.equal(exp.format, "rebot-agent-session");
+  assert.equal(exp.title, "First task");
+  assert.equal(exp.history.length, hist.length);
+
+  assert.equal(ctx.parseChatCommand("/compact").type, "compact");
+  assert.equal(ctx.parseChatCommand("/dry").mode, "dry");
+  assert.equal(ctx.parseChatCommand("/think off").enabled, false);
+  assert.equal(ctx.parseChatCommand("/run Pick Red").query, "Pick Red");
+  assert.equal(ctx.parseChatCommand("hello robot"), null);
+
+  const skills = [{ skill_id: "pick-red-1", name: "Pick Red", marker_count: 2 }];
+  const tasks = [{ task_id: "clear-1", name: "Clear Table", mode: "sequential" }];
+  assert.ok(ctx.suggestChatCompletions("/co", skills, tasks).some((s) => s.label === "/compact"));
+  assert.ok(ctx.suggestChatCompletions("/run pi", skills, tasks).some((s) => s.label === "/run Pick Red"));
+  assert.ok(ctx.suggestChatCompletions("please @cl", skills, tasks).some((s) => s.label === "@Clear Table"));
+}
+
+console.log("chat-context tests OK (11/11)");

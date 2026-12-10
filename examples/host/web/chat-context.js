@@ -575,6 +575,31 @@
     return repaired;
   }
 
+  const VALID_EXEC_MODES = new Set(["auto", "confirm", "dry"]);
+
+  function sanitizeToolDetail(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const capJson = (val, maxLen) => {
+      try {
+        const s = typeof val === "string" ? val : JSON.stringify(val, null, 2);
+        return s.length > maxLen ? s.slice(0, maxLen) + "\n…(truncated)" : s;
+      } catch (_e) {
+        return String(val || "").slice(0, maxLen);
+      }
+    };
+    const out = {
+      name: String(raw.name || "tool").slice(0, 64),
+      argsText: capJson(raw.args !== undefined ? raw.args : (raw.argsText || "{}"), 2000),
+      resultText: capJson(raw.result !== undefined ? raw.result : (raw.resultText || "{}"), 4000),
+    };
+    if (Number.isFinite(Number(raw.ms)) && Number(raw.ms) >= 0) {
+      out.ms = Math.round(Number(raw.ms));
+    }
+    if (raw.bad === true) out.bad = true;
+    if (typeof raw.planId === "string" && raw.planId) out.planId = raw.planId.slice(0, 64);
+    return out;
+  }
+
   function sanitizeUiLog(rawEntries, options) {
     const opts = options || {};
     const maxEntries = Math.max(10, Number(opts.maxEntries) || 200);
@@ -600,9 +625,201 @@
         entry.feedbackVerdict = item.feedbackVerdict;
       }
       if (item.skillSaved === true) entry.skillSaved = true;
+      if (item.retryable === true) entry.retryable = true;
+      const td = sanitizeToolDetail(item.toolDetail);
+      if (td) entry.toolDetail = td;
       out.push(entry);
     }
     return out;
+  }
+
+  function evaluateExecutionPolicy(toolName, args, mode) {
+    const cleanMode = VALID_EXEC_MODES.has(mode) ? mode : "auto";
+    const name = String(toolName || "");
+    const isPhysTool = name === "move_arm" || name === "run_library_item";
+    const wantsExec = isPhysTool && Boolean(args && args.execute === true);
+    if (!wantsExec) {
+      return { action: "allow", isPhysical: false, mode: cleanMode };
+    }
+    if (cleanMode === "dry") {
+      return { action: "dry_block", isPhysical: true, mode: cleanMode };
+    }
+    if (cleanMode === "confirm") {
+      return { action: "confirm", isPhysical: true, mode: cleanMode };
+    }
+    return { action: "allow", isPhysical: true, mode: cleanMode };
+  }
+
+  function prepareRetryLastTurn(history, uiLog) {
+    const srcHistory = Array.isArray(history) ? history.slice() : [];
+    const srcUi = Array.isArray(uiLog) ? uiLog.slice() : [];
+    let lastHistUser = -1;
+    for (let i = srcHistory.length - 1; i >= 0; i -= 1) {
+      if (isRealUserTurn(srcHistory[i])) {
+        lastHistUser = i;
+        break;
+      }
+    }
+    if (lastHistUser < 0) {
+      return { ok: false, history: srcHistory, uiLog: srcUi, promptText: "" };
+    }
+    const userMsg = srcHistory[lastHistUser];
+    const promptText = typeof userMsg.content === "string"
+      ? userMsg.content
+      : (Array.isArray(userMsg.content)
+        ? String((userMsg.content.find((p) => p && p.type === "text") || {}).text || "")
+        : "");
+    const newHistory = repairDanglingToolCalls(srcHistory.slice(0, lastHistUser + 1));
+
+    let lastUiUser = -1;
+    for (let i = srcUi.length - 1; i >= 0; i -= 1) {
+      if (srcUi[i] && srcUi[i].kind === "user") {
+        lastUiUser = i;
+        break;
+      }
+    }
+    const newUi = lastUiUser >= 0 ? srcUi.slice(0, lastUiUser + 1) : srcUi;
+    return { ok: true, history: newHistory, uiLog: newUi, promptText: promptText };
+  }
+
+  function deriveSessionTitle(uiLog, fallback) {
+    for (const item of uiLog || []) {
+      if (item && item.kind === "user" && typeof item.text === "string" && item.text.trim()) {
+        const clean = item.text.trim().replace(/\s+/g, " ");
+        return clean.length > 44 ? clean.slice(0, 41) + "…" : clean;
+      }
+    }
+    return String(fallback || "New session");
+  }
+
+  function upsertSessionIndex(index, meta, maxSessions) {
+    const limit = Math.max(3, Number(maxSessions) || 15);
+    const list = Array.isArray(index) ? index.filter((x) => x && x.sessionId && x.sessionId !== meta.sessionId) : [];
+    const entry = {
+      sessionId: String(meta.sessionId),
+      title: String(meta.title || "New session").slice(0, 64),
+      updatedAt: String(meta.updatedAt || new Date().toISOString()),
+      turns: Math.max(0, Number(meta.turns) || 0),
+    };
+    list.unshift(entry);
+    const kept = list.slice(0, limit);
+    const evicted = list.slice(limit).map((x) => x.sessionId);
+    return { index: kept, evicted: evicted };
+  }
+
+  function buildSessionExport(data) {
+    const src = data || {};
+    return {
+      format: "rebot-agent-session",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      sessionId: String(src.sessionId || ""),
+      title: deriveSessionTitle(src.uiLog, src.sessionId),
+      settings: src.settings || {},
+      usage: src.usage || {},
+      contextNote: String(src.contextNote || ""),
+      progressState: src.progressState || createProgressState(),
+      history: serializeHistoryForStorage(src.history || [], { maxBytes: 2000000, maxMessages: 500 }),
+      uiLog: sanitizeUiLog(src.uiLog || [], { maxEntries: 500 }),
+    };
+  }
+
+  const SLASH_COMMANDS = [
+    { cmd: "/compact", desc: "Compact chat context now (strip stale frames & old tool output)" },
+    { cmd: "/clear", desc: "Clear conversation and start a fresh session" },
+    { cmd: "/retry", desc: "Retry the last user turn" },
+    { cmd: "/auto", desc: "Execution mode: run physical arm moves automatically" },
+    { cmd: "/confirm", desc: "Execution mode: ask for approval before physical moves" },
+    { cmd: "/dry", desc: "Execution mode: dry-run lock (plan/preview only, never move arm)" },
+    { cmd: "/think on", desc: "Enable model reasoning / thinking" },
+    { cmd: "/think off", desc: "Disable model thinking for faster direct replies" },
+    { cmd: "/run ", desc: "Replay a saved skill or task by name (e.g. /run Pick Red)" },
+    { cmd: "/stop", desc: "Stop the active agent turn or arm motion" },
+    { cmd: "/export", desc: "Download this session transcript & history as JSON" },
+    { cmd: "/help", desc: "Show available chat commands" },
+  ];
+
+  function parseChatCommand(rawText) {
+    const text = String(rawText || "").trim();
+    if (!text.startsWith("/")) return null;
+    const parts = text.split(/\s+/);
+    const cmd = parts[0].toLowerCase();
+    const arg = text.slice(parts[0].length).trim();
+    switch (cmd) {
+      case "/compact": return { type: "compact" };
+      case "/clear":
+      case "/new": return { type: "clear" };
+      case "/retry": return { type: "retry" };
+      case "/auto": return { type: "mode", mode: "auto" };
+      case "/confirm": return { type: "mode", mode: "confirm" };
+      case "/dry": return { type: "mode", mode: "dry" };
+      case "/think": {
+        const sub = arg.toLowerCase();
+        if (sub === "off" || sub === "false" || sub === "0") return { type: "think", enabled: false };
+        if (sub === "on" || sub === "true" || sub === "1") return { type: "think", enabled: true };
+        return { type: "think", enabled: null };
+      }
+      case "/run": return { type: "run_library", query: arg };
+      case "/stop": return { type: "stop" };
+      case "/export": return { type: "export" };
+      case "/help": return { type: "help" };
+      default: return { type: "unknown", command: cmd };
+    }
+  }
+
+  function suggestChatCompletions(rawText, skills, tasks) {
+    const text = String(rawText || "");
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith("/") && !trimmed.includes("\n")) {
+      const lower = trimmed.toLowerCase();
+      if (lower.startsWith("/run ")) {
+        const q = lower.slice(5).trim();
+        const items = [];
+        for (const s of skills || []) {
+          if (!q || String(s.name || "").toLowerCase().includes(q) || String(s.skill_id || "").toLowerCase().includes(q)) {
+            items.push({ label: "/run " + s.name, insert: "/run " + s.name, desc: "skill · " + (s.marker_count || 0) + " marker(s)", replaceAll: true });
+          }
+        }
+        for (const t of tasks || []) {
+          if (!q || String(t.name || "").toLowerCase().includes(q) || String(t.task_id || "").toLowerCase().includes(q)) {
+            items.push({ label: "/run " + t.name, insert: "/run " + t.name, desc: "task · " + (t.mode || "seq"), replaceAll: true });
+          }
+        }
+        return items.slice(0, 8);
+      }
+      return SLASH_COMMANDS
+        .filter((c) => c.cmd.toLowerCase().startsWith(lower))
+        .slice(0, 8)
+        .map((c) => ({ label: c.cmd, insert: c.cmd, desc: c.desc, replaceAll: true }));
+    }
+    const atMatch = text.match(/(^|\s)@([^\s@]*)$/);
+    if (atMatch) {
+      const q = atMatch[2].toLowerCase();
+      const prefix = text.slice(0, text.length - atMatch[2].length - 1);
+      const items = [];
+      for (const s of skills || []) {
+        if (!q || String(s.name || "").toLowerCase().includes(q) || String(s.skill_id || "").toLowerCase().includes(q)) {
+          items.push({
+            label: "@" + s.name,
+            insert: prefix + "run saved skill \"" + s.name + "\" ",
+            desc: "skill · " + (s.marker_count || 0) + " marker(s)",
+            replaceAll: true,
+          });
+        }
+      }
+      for (const t of tasks || []) {
+        if (!q || String(t.name || "").toLowerCase().includes(q) || String(t.task_id || "").toLowerCase().includes(q)) {
+          items.push({
+            label: "@" + t.name,
+            insert: prefix + "run saved task \"" + t.name + "\" ",
+            desc: "task · " + (t.mode || "seq"),
+            replaceAll: true,
+          });
+        }
+      }
+      return items.slice(0, 8);
+    }
+    return [];
   }
 
   function computeContextUsage(history, options) {
@@ -738,7 +955,16 @@
     serializeHistoryForStorage: serializeHistoryForStorage,
     restoreHistoryFromStorage: restoreHistoryFromStorage,
     sanitizeUiLog: sanitizeUiLog,
+    sanitizeToolDetail: sanitizeToolDetail,
     computeContextUsage: computeContextUsage,
     revertConversation: revertConversation,
+    evaluateExecutionPolicy: evaluateExecutionPolicy,
+    prepareRetryLastTurn: prepareRetryLastTurn,
+    deriveSessionTitle: deriveSessionTitle,
+    upsertSessionIndex: upsertSessionIndex,
+    buildSessionExport: buildSessionExport,
+    SLASH_COMMANDS: SLASH_COMMANDS,
+    parseChatCommand: parseChatCommand,
+    suggestChatCompletions: suggestChatCompletions,
   };
 });
