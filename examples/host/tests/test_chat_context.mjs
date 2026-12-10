@@ -19,12 +19,12 @@ function makeFrameMsg(label) {
   };
 }
 
-function makeToolPair(id, name, resultObj) {
+function makeToolPair(id, name, resultObj, argsObj = {}) {
   return [
     {
       role: "assistant",
       content: "",
-      tool_calls: [{ id, type: "function", function: { name, arguments: "{}" } }],
+      tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(argsObj) } }],
     },
     {
       role: "tool",
@@ -153,21 +153,45 @@ function makeToolPair(id, name, resultObj) {
   assert.ok(res.contextNote.includes("Completed earlier:"));
 }
 
-// 5. Unresolved failures AFTER the last success ARE preserved until a later success clears them.
+// 5. Unresolved physical failures ARE preserved across read-only/planning calls
+//    (capture_view, pixel_to_arm, move_arm(false)), and cleared ONLY when a physical
+//    move succeeds! Non-physical tool failures are ignored completely.
 {
-  const progress = ctx.createProgressState();
-  ctx.recordProgressStep(progress, { ok: false, failure: "move_arm -> grasp missed #1" });
-  ctx.recordProgressStep(progress, { ok: false, failure: "move_arm -> grasp missed #2" });
-  assert.equal(progress.unresolvedFailures.length, 2);
-  let note = ctx.formatProgressNote(progress, true);
-  assert.ok(note.includes("unresolved failures since last success (2)"));
+  // Classification checks
+  assert.equal(ctx.classifyToolOutcome("pixel_to_arm", { ok: false, error: "out of reach" }).isExecution, false);
+  assert.equal(ctx.classifyToolOutcome("move_arm", { ok: false, error: "IK refused" }, { execute: false }).isExecution, false);
+  assert.equal(ctx.classifyToolOutcome("move_arm", { ok: false, adjusted: true }, { execute: true }).isExecution, false);
+  const physFail = ctx.classifyToolOutcome("move_arm", { ok: false, error: "planner busy" }, { execute: true });
+  assert.equal(physFail.isExecution, true);
+  assert.equal(physFail.ok, false);
 
-  // Next attempt succeeds -> clears all prior unresolved failures!
+  // Folded non-physical failures do NOT populate unresolvedFailures, while a folded
+  // physical failure is NOT prematurely cleared by capture_view() / add_marker() in live history.
+  const progress = ctx.createProgressState();
+  const history = [
+    { role: "user", content: "Pick up the red fish" },
+    ...makeToolPair("c0", "move_arm", { ok: false, error: "IK refused " + "r".repeat(1200) }, { execute: false }),
+    ...makeToolPair("c1", "move_arm", { ok: false, grasp_missed: true, error: "air grasp " + "e".repeat(1200) }, { execute: true }),
+    ...makeToolPair("c2", "capture_view", { ok: true, note: "v".repeat(1800) }, {}),
+    ...makeToolPair("c3", "add_marker", { ok: true, note: "m".repeat(1800) }, { u: 500, v: 400 }),
+  ];
+  const res = ctx.compactHistory(history, {
+    targetTokens: 1024,
+    overheadChars: 200,
+    keepRecentToolTurns: 4,
+    progressState: progress,
+  });
+  assert.equal(res.tier, 4);
+  // Only c1 (physical move_arm(true)) counted; c0 (dry-run plan) ignored; c2/c3 (read-only) did NOT clear c1!
+  assert.equal(progress.unresolvedFailures.length, 1);
+  assert.ok(res.contextNote.includes("unresolved physical move failures since last successful move (1)"));
+
+  // Next physical move succeeds -> clears all prior unresolved physical failures!
   ctx.recordProgressStep(progress, { ok: true, milestone: "move_arm -> executed (effect: supported)" });
   assert.equal(progress.unresolvedFailures.length, 0);
-  note = ctx.formatProgressNote(progress, true);
-  assert.ok(!note.includes("unresolved failures"));
+  const note = ctx.formatProgressNote(progress, true);
+  assert.ok(!note.includes("unresolved physical move failures"));
   assert.ok(note.includes("executed (effect: supported)"));
 }
 
-console.log("chat-context tests OK (5/5)");
+console.log("chat-context tests OK (6/6)");

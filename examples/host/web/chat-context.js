@@ -99,15 +99,22 @@
     }
   }
 
-  function classifyToolOutcome(toolName, parsed) {
-    if (!parsed || typeof parsed !== "object") {
-      return { ok: true, isExecution: false, label: toolName || "tool" };
-    }
+  function classifyToolOutcome(toolName, parsed, rawArgs) {
     const name = String(toolName || "");
+    const parsedArgs = typeof rawArgs === "string"
+      ? safeParseJson(rawArgs)
+      : (rawArgs && typeof rawArgs === "object" ? rawArgs : null);
+    if (!parsed || typeof parsed !== "object") {
+      const requestedExec = name === "move_arm" && Boolean(parsedArgs && parsedArgs.execute === true);
+      return { ok: true, isExecution: requestedExec, label: name || "tool", effectStatus: "" };
+    }
     const effectStatus = parsed.effect && typeof parsed.effect === "object"
       ? String(parsed.effect.status || "") : "";
-    const isExecution = name === "move_arm" && Boolean(
-      parsed.executed || parsed.grasp_missed || parsed.stopped || effectStatus
+    // A physical turn is strictly a move_arm(execute=true) execution (not planning,
+    // not read-only localization/capture, and not a pre-motion `adjusted: true` plan tweak).
+    const isExecution = name === "move_arm" && parsed.adjusted !== true && (
+      Boolean(parsedArgs && parsedArgs.execute === true)
+      || Boolean(parsed.executed || parsed.grasp_missed || parsed.stopped || effectStatus)
     );
     const failed = parsed.ok === false
       || parsed.grasp_missed === true
@@ -181,7 +188,7 @@
     }
     if (progressState && progressState.unresolvedFailures && progressState.unresolvedFailures.length) {
       parts.push(
-        "Recent unresolved failures since last success ("
+        "Recent unresolved physical move failures since last successful move ("
         + progressState.unresolvedFailures.length + "): "
         + progressState.unresolvedFailures.join("; ") + "."
       );
@@ -212,7 +219,7 @@
   }
 
   function summariseUnitIntoProgress(history, start, end, progressState, summariseResult) {
-    const nameById = new Map();
+    const callById = new Map();
     const summariser = typeof summariseResult === "function" ? summariseResult : defaultSummariseResult;
     let sawTool = false;
     for (let i = start; i < end; i += 1) {
@@ -221,21 +228,27 @@
       if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
         for (const call of msg.tool_calls) {
           if (call && call.id && call.function && call.function.name) {
-            nameById.set(call.id, String(call.function.name));
+            callById.set(call.id, {
+              name: String(call.function.name),
+              arguments: call.function.arguments,
+            });
           }
         }
       } else if (msg.role === "tool") {
         sawTool = true;
-        const toolName = nameById.get(msg.tool_call_id) || "tool";
+        const callInfo = callById.get(msg.tool_call_id) || { name: "tool", arguments: null };
+        const toolName = callInfo.name;
         const parsed = safeParseJson(msg.content);
-        const outcome = classifyToolOutcome(toolName, parsed);
+        const outcome = classifyToolOutcome(toolName, parsed, callInfo.arguments);
+        // Failure/success streak tracking applies strictly to physical turns
+        // (move_arm(execute=true)); read-only & planning calls neither trigger
+        // nor prematurely clear an active physical failure streak.
+        if (!outcome.isExecution) continue;
         const text = parsed ? summariser(parsed) : String(msg.content || "").slice(0, 80);
         if (outcome.ok) {
-          // Only record meaningful milestones (physical moves / markers) in completed list,
-          // but ANY successful tool clears resolved failures if it matches recovery.
           recordProgressStep(progressState, {
             ok: true,
-            milestone: outcome.isExecution ? (toolName + " -> " + text) : "",
+            milestone: toolName + " -> " + text,
           });
         } else {
           recordProgressStep(progressState, {
@@ -289,24 +302,29 @@
     return shrunk;
   }
 
-  function historyHasSuccessfulToolOrReply(history) {
-    const nameById = new Map();
+  function historyHasSuccessfulPhysicalMove(history) {
+    const callById = new Map();
     for (const msg of history || []) {
       if (!msg) continue;
       if (msg.role === "assistant") {
         if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
           for (const call of msg.tool_calls) {
             if (call && call.id && call.function && call.function.name) {
-              nameById.set(call.id, String(call.function.name));
+              callById.set(call.id, {
+                name: String(call.function.name),
+                arguments: call.function.arguments,
+              });
             }
           }
         } else if (typeof msg.content === "string" && msg.content.trim()) {
+          // A completed assistant reply (no further tool calls) ends the prior attempt.
           return true;
         }
       } else if (msg.role === "tool") {
-        const toolName = nameById.get(msg.tool_call_id) || "tool";
+        const callInfo = callById.get(msg.tool_call_id) || { name: "tool", arguments: null };
         const parsed = safeParseJson(msg.content);
-        if (classifyToolOutcome(toolName, parsed).ok) {
+        const outcome = classifyToolOutcome(callInfo.name, parsed, callInfo.arguments);
+        if (outcome.isExecution && outcome.ok) {
           return true;
         }
       }
@@ -392,9 +410,11 @@
     }
 
     // If any turn still remaining in live `history` (which comes strictly AFTER
-    // any folded/dropped prefix) succeeded, every folded failure before it is
-    // already resolved and must not remain in `unresolvedFailures`.
-    if (progressState.unresolvedFailures.length > 0 && historyHasSuccessfulToolOrReply(history)) {
+    // any folded/dropped prefix) is a successful physical move (or completed task
+    // reply), every folded physical failure before it is already resolved and
+    // must not remain in `unresolvedFailures`. Read-only/planning calls in live
+    // history do NOT clear unresolved physical failures.
+    if (progressState.unresolvedFailures.length > 0 && historyHasSuccessfulPhysicalMove(history)) {
       progressState.unresolvedFailures = [];
     }
 

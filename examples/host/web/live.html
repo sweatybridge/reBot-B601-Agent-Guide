@@ -1608,7 +1608,7 @@ function systemPrompt() {
     "- When advice.kind is \"tool_axis\" (only gripper orientation changed), call move_arm(false) to confirm the plan, then move_arm(true).",
     "- When advice.kind is \"tip\" (marker snapped to adjusted_pixel), check advice.distance_mm and adjusted_pixel (or call capture_view() to inspect the moved pin): if it still lands on the target object, call move_arm(false) then move_arm(true); if it shifted off the object, tell the user it is unreachable instead of executing a miss.",
     "If a plan or a move fails without adjusted: true, read the error, change the marker or the height, and try again if you have a concrete fix.",
-    "Use your own judgment on repeated failures and spin loops: if a plan, localization, or grasp fails 2-3 times in a row on the same target without clear progress, stop, explain what you saw in the frames, and ask the engineer instead of retrying blindly. Once an attempt succeeds, move on cleanly to the next step.",
+    "Use your own judgment on repeated physical failures: if physical arm moves (move_arm(true)) fail or miss 2-3 times in a row on the same target without clear progress, stop, explain what you saw in the frames, and ask the engineer instead of retrying blindly. Read-only checks and dry-run plans (move_arm(false)) do not count as physical failures, and once a physical move succeeds, move on cleanly to the next step.",
     "Never say the arm moved unless a tool result says executed: true.",
     "Heights are metres above the worktop, clamped to the floor; the badge height is the default.",
     "Keep replies to a few sentences: the engineer is watching the arm, not reading an essay.",
@@ -2698,15 +2698,16 @@ async function runAgent() {
   setChatBusy(true);
   let thinkingLine = null;
   let consecutiveRetryTurns = 0;
-  let consecutiveToolErrors = 0;
+  let consecutiveExecFailures = 0;
   let lastReadSig = "";
   let step = 0;
   let trippedReason = "";
   const MAX_STEP_RETRIES = 2;
   const MAX_CONSECUTIVE_RETRY_TURNS = 4;
-  // Last-resort spin-loop backstop only: resets to 0 on every successful tool call
-  // so resolved failures never accumulate across a long multi-step conversation.
-  const MAX_CONSECUTIVE_TOOL_ERRORS = 8;
+  // Last-resort physical-execution backstop only: tracks consecutive failed
+  // move_arm(execute=true) turns and resets to 0 on any successful physical move,
+  // ignoring read-only/planning calls and never accumulating resolved failures.
+  const MAX_CONSECUTIVE_EXEC_FAILURES = 8;
   try {
     for (step = 0; ; step += 1) {
       if (signal.aborted) break;
@@ -2923,26 +2924,32 @@ async function runAgent() {
         line.classList.toggle("bad", result.ok === false);
         CHAT.history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         if (toolName === "capture_view" && result.ok) wantsFrame = true;
-        // Track only unresolved consecutive tool errors; any successful tool
-        // resets both the error counter and any compacted unresolved failure streak.
+        // Track unresolved failures strictly for physical turns (move_arm(execute=true));
+        // read-only/planning calls neither trigger nor prematurely clear a physical streak,
+        // and any successful physical move resets both the counter and compacted failures.
         const outcome = window.RebotChatContext
-          ? window.RebotChatContext.classifyToolOutcome(toolName, result)
-          : { ok: result.ok !== false };
-        if (outcome.ok) {
-          consecutiveToolErrors = 0;
-          if (CHAT.progressState && CHAT.progressState.unresolvedFailures.length) {
-            CHAT.progressState.unresolvedFailures = [];
-            CHAT.contextNote = window.RebotChatContext
-              ? window.RebotChatContext.formatProgressNote(CHAT.progressState, Boolean(CHAT.contextNote))
-              : CHAT.contextNote;
+          ? window.RebotChatContext.classifyToolOutcome(toolName, result, args)
+          : {
+            ok: result.ok !== false,
+            isExecution: toolName === "move_arm" && args && args.execute === true && result.adjusted !== true,
+          };
+        if (outcome.isExecution) {
+          if (outcome.ok) {
+            consecutiveExecFailures = 0;
+            if (CHAT.progressState && CHAT.progressState.unresolvedFailures.length) {
+              CHAT.progressState.unresolvedFailures = [];
+              CHAT.contextNote = window.RebotChatContext
+                ? window.RebotChatContext.formatProgressNote(CHAT.progressState, Boolean(CHAT.contextNote))
+                : CHAT.contextNote;
+            }
+          } else {
+            consecutiveExecFailures += 1;
           }
-        } else {
-          consecutiveToolErrors += 1;
         }
       }
       if (signal.aborted) break;
-      if (consecutiveToolErrors >= MAX_CONSECUTIVE_TOOL_ERRORS) {
-        trippedReason = "stopped after " + consecutiveToolErrors + " consecutive tool errors";
+      if (consecutiveExecFailures >= MAX_CONSECUTIVE_EXEC_FAILURES) {
+        trippedReason = "stopped after " + consecutiveExecFailures + " consecutive physical move failures";
         break;
       }
       if (wantsFrame) {
