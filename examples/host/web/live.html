@@ -314,6 +314,7 @@
 <script src="/api.js"></script>
 <script src="/trace.js"></script>
 <script src="/stream.js"></script>
+<script src="/chat-context.js"></script>
 <script src="/video.js"></script>
 <script src="/viewer.js"></script>
 <script src="/aruco.js"></script>
@@ -1332,127 +1333,70 @@ const CHAT = {
   busy: false,
   ready: false,       // the host has a model configured
   abort: null,        // the controller behind the stop square
-  maxTurns: 12,       // tool round trips before the page stops a runaway: a
-                      // refusal plus one fix-and-retry fits inside this
-  maxFrames: 6,       // older frames are dropped so a turn stays small (room for dual views)
-  maxMessages: 48,    // older turns are dropped to stay under the host's cap
+  maxFrames: 6,       // older frames dropped between turns so idle history stays light
+  hardMessageCap: 200,// structural sanity cap under capture_server's AGENT_MAX_MESSAGES (256)
+  fallbackContextTokens: 24576, // used only when /health reports context_tokens = 0
   contextTokens: 0,   // /health agent.context_tokens; 0 means unknown
   maxTokens: 0,       // /health agent.max_tokens, reserved from the context
   promptTokens: 0,    // last reported usage.prompt_tokens
   contextNote: "",    // appended to the system prompt after compaction
+  progressState: window.RebotChatContext
+    ? window.RebotChatContext.createProgressState()
+    : { completed: [], unresolvedFailures: [] },
 };
 
-// Drop whole turns from the front. A tool result without its assistant message
-// is invalid for a strict server, so an assistant message always takes the tool
-// results that follow it.
 function countFrames(messages) {
-  let frames = 0;
-  for (const message of messages) {
-    if (!Array.isArray(message.content)) continue;
-    for (const part of message.content) {
-      if (part && part.type === "image_url") frames += 1;
-    }
-  }
-  return frames;
+  return window.RebotChatContext
+    ? window.RebotChatContext.countFrames(messages)
+    : 0;
 }
 
-function trimHistory(limit) {
-  const framesBefore = countFrames(CHAT.history);
-  let dropped = 0;
-  while (CHAT.history.length > limit) {
-    const first = CHAT.history.shift();
-    if (!first) break;
-    dropped += 1;
-    if (first.role === "assistant" && Array.isArray(first.tool_calls)) {
-      while (CHAT.history.length && CHAT.history[0].role === "tool") {
-        CHAT.history.shift();
-        dropped += 1;
-      }
-    }
-  }
-  // Compaction of the model context is an event, never a rewrite of the log:
-  // the trace keeps every dropped turn (§3).
-  if (dropped) {
-    RebotTrace.trace("compaction", {
-      dropped_messages: dropped,
-      dropped_frames: framesBefore - countFrames(CHAT.history),
-      reason: "message_limit",
-    });
-  }
-  return dropped;
-}
-
-// Rough but conservative: text at ~3.5 chars/token, and a vision frame at
-// ~1200 tokens. prepareContext also uses the server's real usage.prompt_tokens
-// as a floor, and context_overflow auto-compacts if a high-res mmproj runs larger.
 function estimateTokens(messages) {
-  let chars = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
-  let images = 0;
-  for (const message of messages) {
-    if (typeof message.content === "string") {
-      chars += message.content.length;
-    } else if (Array.isArray(message.content)) {
-      for (const part of message.content) {
-        if (!part) continue;
-        if (part.type === "text") chars += String(part.text || "").length;
-        else if (part.type === "image_url") images += 1;
-      }
-    }
-    if (Array.isArray(message.tool_calls)) chars += JSON.stringify(message.tool_calls).length;
-  }
-  return Math.ceil(chars / 3.5) + images * 1200;
-}
-
-// Synthetic user messages injected by capture_view() belong to the current
-// task, not a new user turn; compaction must not drop the real user prompt
-// before them mid-task.
-function isRealUserTurn(message) {
-  if (!message || message.role !== "user") return false;
-  if (Array.isArray(message.content)) {
-    const firstText = message.content.find((p) => p && p.type === "text");
-    if (firstText && firstText.text === "A fresh camera frame, taken just now.") return false;
-  }
-  return true;
+  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  return window.RebotChatContext
+    ? window.RebotChatContext.estimateTokens(messages, overhead)
+    : Math.ceil(overhead / 3.5);
 }
 
 function compactHistory(targetTokens, reason) {
-  const framesBefore = countFrames(CHAT.history);
-  pruneFrames(1);
-  let dropped = 0;
-  // Drop whole old user tasks, not one message at a time: an assistant left
-  // without its user is as invalid as a tool result left without its assistant
-  // call, and a capture_view frame must never orphan the active user request.
-  while (estimateTokens(CHAT.history) > targetTokens) {
-    const nextUser = CHAT.history.findIndex((message, index) =>
-      index > 0 && isRealUserTurn(message));
-    if (nextUser <= 0) break;
-    CHAT.history.splice(0, nextUser);
-    dropped += nextUser;
-  }
-  const droppedFrames = framesBefore - countFrames(CHAT.history);
-  if (dropped || droppedFrames) {
+  if (!window.RebotChatContext) return false;
+  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  const res = window.RebotChatContext.compactHistory(CHAT.history, {
+    targetTokens: targetTokens,
+    overheadChars: overhead,
+    maxMessages: CHAT.hardMessageCap,
+    keepRecentFrames: 2,
+    keepRecentToolTurns: 4,
+    progressState: CHAT.progressState,
+    summariseResult: summariseResult,
+  });
+  if (res.changed) {
     CHAT.promptTokens = 0;
     RebotTrace.trace("compaction", {
-      dropped_messages: dropped,
-      dropped_frames: droppedFrames,
+      dropped_messages: res.droppedMessages,
+      dropped_frames: res.droppedFrames,
+      shrunk_tools: res.shrunkTools,
+      folded_units: res.foldedUnits,
+      tier: res.tier,
       reason: reason || "context_tokens",
     });
   }
-  if (dropped) {
-    CHAT.contextNote = "Earlier turns were trimmed to fit the model context; "
-      + "continue from the latest messages and the current frame.";
-    pushChat("meta", "context compacted: dropped " + dropped + " older message(s)");
+  if (res.droppedMessages > 0 || res.foldedUnits > 0) {
+    CHAT.contextNote = res.contextNote;
+    pushChat("meta", "context compacted (tier " + res.tier + "): dropped "
+      + res.droppedMessages + " message(s)"
+      + (res.shrunkTools ? ", shrunk " + res.shrunkTools + " tool result(s)" : ""));
   }
-  return dropped || droppedFrames;
+  return res.changed;
 }
 
 function prepareContext() {
-  if (!CHAT.contextTokens) return;
+  const ctxLimit = CHAT.contextTokens > 0 ? CHAT.contextTokens : CHAT.fallbackContextTokens;
   const reserve = CHAT.maxTokens > 0 ? CHAT.maxTokens : 2048;
-  const promptBudget = Math.max(1024, CHAT.contextTokens - reserve - 256);
+  const promptBudget = Math.max(1024, ctxLimit - reserve - 256);
   const current = Math.max(estimateTokens(CHAT.history), CHAT.promptTokens || 0);
-  if (current > promptBudget * 0.85) {
-    compactHistory(promptBudget * 0.6);
+  if (current > promptBudget * 0.85 || CHAT.history.length > CHAT.hardMessageCap) {
+    compactHistory(promptBudget * 0.65, "context_budget");
   }
 }
 
@@ -1663,7 +1607,8 @@ function systemPrompt() {
     "If move_arm returns adjusted: true, do NOT call clear_markers() — the page already applied the planner's advice without moving the arm:",
     "- When advice.kind is \"tool_axis\" (only gripper orientation changed), call move_arm(false) to confirm the plan, then move_arm(true).",
     "- When advice.kind is \"tip\" (marker snapped to adjusted_pixel), check advice.distance_mm and adjusted_pixel (or call capture_view() to inspect the moved pin): if it still lands on the target object, call move_arm(false) then move_arm(true); if it shifted off the object, tell the user it is unreachable instead of executing a miss.",
-    "If a plan or a move fails without adjusted: true, read the error, change the marker or the height, and try once more.",
+    "If a plan or a move fails without adjusted: true, read the error, change the marker or the height, and try again if you have a concrete fix.",
+    "Use your own judgment on repeated failures and spin loops: if a plan, localization, or grasp fails 2-3 times in a row on the same target without clear progress, stop, explain what you saw in the frames, and ask the engineer instead of retrying blindly. Once an attempt succeeds, move on cleanly to the next step.",
     "Never say the arm moved unless a tool result says executed: true.",
     "Heights are metres above the worktop, clamped to the floor; the badge height is the default.",
     "Keep replies to a few sentences: the engineer is watching the arm, not reading an essay.",
@@ -1835,6 +1780,10 @@ function grabFrames() {
 // conversation does not turn into megabytes of base64 on every turn.
 function pruneFrames(limit) {
   const max = limit === undefined ? CHAT.maxFrames : limit;
+  if (window.RebotChatContext) {
+    window.RebotChatContext.pruneFrames(CHAT.history, max);
+    return;
+  }
   const frames = [];
   CHAT.history.forEach((message, index) => {
     if (!Array.isArray(message.content)) return;
@@ -2611,8 +2560,6 @@ function makeAgentError(message, meta) {
 async function postAgent(signal, onEvent, options) {
   const opts = options || {};
   prepareContext();
-  const dropped = trimHistory(CHAT.maxMessages);
-  if (dropped) pushChat("meta", "dropped " + dropped + " older messages to fit the context");
   const systemText = opts.retryNote
     ? systemPrompt() + "\n\n[Retry note: " + opts.retryNote + "]"
     : systemPrompt();
@@ -2750,16 +2697,23 @@ async function runAgent() {
   const signal = CHAT.abort.signal;
   setChatBusy(true);
   let thinkingLine = null;
-  let totalRetries = 0;
+  let consecutiveRetryTurns = 0;
+  let consecutiveToolErrors = 0;
   let lastReadSig = "";
+  let step = 0;
+  let trippedReason = "";
   const MAX_STEP_RETRIES = 2;
-  const MAX_TASK_RETRIES = 3;
+  const MAX_CONSECUTIVE_RETRY_TURNS = 4;
+  // Last-resort spin-loop backstop only: resets to 0 on every successful tool call
+  // so resolved failures never accumulate across a long multi-step conversation.
+  const MAX_CONSECUTIVE_TOOL_ERRORS = 8;
   try {
-    for (let step = 0; step < CHAT.maxTurns; step += 1) {
+    for (step = 0; ; step += 1) {
       if (signal.aborted) break;
       let turn = null;
       let draft = null;
       let retryOpts = {};
+      let turnHadRetry = false;
       for (let attempt = 0; attempt <= MAX_STEP_RETRIES; attempt += 1) {
         if (signal.aborted) break;
         draft = { reasoning: "", content: "", reasoningLine: null, contentLine: null };
@@ -2794,12 +2748,15 @@ async function runAgent() {
           }
           if (isAbort(error)) throw error;
           if (error && error.retryable && attempt < MAX_STEP_RETRIES
-              && totalRetries < MAX_TASK_RETRIES) {
+              && consecutiveRetryTurns < MAX_CONSECUTIVE_RETRY_TURNS) {
             // Drop orphaned reasoning / partial bubbles from the failed attempt
             // so the chat never shows a dangling reasoning-only block.
             if (draft.reasoningLine) draft.reasoningLine.remove();
             if (draft.contentLine) draft.contentLine.remove();
-            totalRetries += 1;
+            if (!turnHadRetry) {
+              consecutiveRetryTurns += 1;
+              turnHadRetry = true;
+            }
             const plan = retryPlanFor(error.reason);
             RebotTrace.trace("turn_retry", {
               step: step + 1, attempt: attempt + 1, reason: error.reason || "error",
@@ -2841,10 +2798,14 @@ async function runAgent() {
           : (!trimmedContent && !calls.length)
             ? (turn.finish_reason === "length" ? "length_in_reasoning" : "empty_turn")
             : "";
-        if (clientRetryReason && attempt < MAX_STEP_RETRIES && totalRetries < MAX_TASK_RETRIES) {
+        if (clientRetryReason && attempt < MAX_STEP_RETRIES
+            && consecutiveRetryTurns < MAX_CONSECUTIVE_RETRY_TURNS) {
           if (draft.reasoningLine) draft.reasoningLine.remove();
           if (draft.contentLine) draft.contentLine.remove();
-          totalRetries += 1;
+          if (!turnHadRetry) {
+            consecutiveRetryTurns += 1;
+            turnHadRetry = true;
+          }
           const plan = retryPlanFor(clientRetryReason);
           RebotTrace.trace("turn_retry", {
             step: step + 1, attempt: attempt + 1, reason: clientRetryReason,
@@ -2861,6 +2822,7 @@ async function runAgent() {
             + "); nothing was run. Retry, or raise REBOT_LLM_MAX_TOKENS.");
           return;
         }
+        if (!turnHadRetry) consecutiveRetryTurns = 0;
         break;
       }
       if (signal.aborted || !turn) break;
@@ -2961,8 +2923,28 @@ async function runAgent() {
         line.classList.toggle("bad", result.ok === false);
         CHAT.history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         if (toolName === "capture_view" && result.ok) wantsFrame = true;
+        // Track only unresolved consecutive tool errors; any successful tool
+        // resets both the error counter and any compacted unresolved failure streak.
+        const outcome = window.RebotChatContext
+          ? window.RebotChatContext.classifyToolOutcome(toolName, result)
+          : { ok: result.ok !== false };
+        if (outcome.ok) {
+          consecutiveToolErrors = 0;
+          if (CHAT.progressState && CHAT.progressState.unresolvedFailures.length) {
+            CHAT.progressState.unresolvedFailures = [];
+            CHAT.contextNote = window.RebotChatContext
+              ? window.RebotChatContext.formatProgressNote(CHAT.progressState, Boolean(CHAT.contextNote))
+              : CHAT.contextNote;
+          }
+        } else {
+          consecutiveToolErrors += 1;
+        }
       }
       if (signal.aborted) break;
+      if (consecutiveToolErrors >= MAX_CONSECUTIVE_TOOL_ERRORS) {
+        trippedReason = "stopped after " + consecutiveToolErrors + " consecutive tool errors";
+        break;
+      }
       if (wantsFrame) {
         const frames = grabFrames();
         if (frames.length) {
@@ -2984,13 +2966,13 @@ async function runAgent() {
       cancelUnansweredTools();
       RebotTrace.trace("abort", {});
       pushChat("meta", "stopped");
-    } else {
+    } else if (trippedReason) {
       const last = CHAT.history.slice().reverse().find((m) => m.role === "assistant");
       RebotTrace.trace("task_end", { final_text: (last && last.content) || "",
-                                     turns: CHAT.maxTurns, exhausted: true });
+                                     turns: step + 1, exhausted: true, reason: trippedReason });
       const agentLines = chatLog.querySelectorAll(".msg.agent");
       addFeedback(agentLines[agentLines.length - 1]);
-      pushChat("meta", "stopped after " + CHAT.maxTurns + " model turns");
+      pushChat("meta", trippedReason);
     }
   } catch (error) {
     if (thinkingLine) {

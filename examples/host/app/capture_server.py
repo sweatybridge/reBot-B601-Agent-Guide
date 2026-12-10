@@ -78,9 +78,9 @@ CAPTURE_ID = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{6}$")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PURPOSES = {"plan", "calib", "extrinsics", "debug"}
 RESERVED_META = {"id", "frame", "server"}
-# A chat turn carries the frames the model has been shown, and every frame is a
-# base64 JPEG. Past this many messages the page must drop old frames.
-AGENT_MAX_MESSAGES = 80
+# Structural sanity cap on /agent messages; real payload & context size are
+# governed by body_size_middleware and the page's 4-tier token-budget compactor.
+AGENT_MAX_MESSAGES = 256
 # One page flush of trace events: a frame is ~100 KiB of base64, so 8 MiB is
 # generous for 64 events and still refuses a runaway page in one request.
 TRACE_MAX_BODY = 8 * 1024 * 1024
@@ -342,8 +342,8 @@ async def handle_live(request: web.Request) -> web.StreamResponse:
 WEB_JS_ASSETS = frozenset({
     "viewer.js", "api.js", "video.js", "reach-config.js", "geometry.js",
     "arm-model.js", "reach.js", "aruco.js", "markers.js", "height.js",
-    "locate.js", "ekf.js", "stream.js", "trace.js", "fused-view.js",
-    "cad-renderer.js",
+    "locate.js", "ekf.js", "stream.js", "chat-context.js", "trace.js",
+    "fused-view.js", "cad-renderer.js",
 })
 
 CAD_DIR = HERE / "cad"
