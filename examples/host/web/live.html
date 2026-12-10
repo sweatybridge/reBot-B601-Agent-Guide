@@ -1615,10 +1615,12 @@ function newSessionId() {
   return stamp + "-" + hex;
 }
 
-const CHAT_STORAGE_KEY = "rebot.chat.v1";
+const CHAT_STORAGE_KEY = "rebot.chat.v1";            // legacy single-slot key (migrated on load)
+const CHAT_ACTIVE_SESSION_KEY = "rebot.active_session.v1";
 const CHAT_SESSIONS_INDEX_KEY = "rebot.sessions.index.v1";
 const CHAT_SESSION_PREFIX = "rebot.session.v1.";
 const HARNESS_PREFS_KEY = "rebot.harness.prefs.v1";
+const CHAT_CLEARED_SENTINEL = "__cleared__";
 
 const CHAT = {
   sessionId: newSessionId(),
@@ -1636,6 +1638,7 @@ const CHAT = {
   contextTokens: 0,   // /health agent.context_tokens; 0 means unknown
   maxTokens: 0,       // /health agent.max_tokens, reserved from the context
   promptTokens: 0,    // last reported usage.prompt_tokens
+  usageAnchor: null,  // { totalTokens, estimatedAtAnchor } anchored on server usage
   contextNote: "",    // appended to the system prompt after compaction
   progressState: window.RebotChatContext
     ? window.RebotChatContext.createProgressState()
@@ -1644,6 +1647,7 @@ const CHAT = {
 
 let chatSaveTimer = null;
 let chatRestoring = false;
+let chatInitialized = false;
 let activePhaseSetter = null;
 
 function loadHarnessPrefs() {
@@ -1716,16 +1720,37 @@ function renderSessionPicker() {
   chatSessionSelect.disabled = CHAT.busy;
 }
 
+function evictOldestArchivedSession(keepSessionId) {
+  const index = readSessionIndex();
+  for (let i = index.length - 1; i >= 0; i -= 1) {
+    const sid = index[i] && index[i].sessionId;
+    if (!sid || sid === keepSessionId) continue;
+    index.splice(i, 1);
+    writeSessionIndex(index);
+    try { localStorage.removeItem(CHAT_SESSION_PREFIX + sid); } catch (_e) {}
+    return true;
+  }
+  try {
+    if (localStorage.getItem(CHAT_STORAGE_KEY)) {
+      localStorage.removeItem(CHAT_STORAGE_KEY);
+      return true;
+    }
+  } catch (_e) {}
+  return false;
+}
+
 function saveChatNow() {
-  if (chatRestoring) return;
+  if (!chatInitialized || chatRestoring) return;
   if (chatSaveTimer) {
     clearTimeout(chatSaveTimer);
     chatSaveTimer = null;
   }
   const ctx = window.RebotChatContext;
   const draftText = chatText ? chatText.value : "";
+  // Never wipe an existing saved session from localStorage just because an
+  // empty tab is unloading or hasn't received messages yet; only explicit Clear
+  // (resetChatSession) marks the session cleared.
   if (!CHAT.history.length && !CHAT.uiLog.length && !draftText) {
-    try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch (_err) {}
     renderSessionPicker();
     return;
   }
@@ -1741,12 +1766,26 @@ function saveChatNow() {
         : CHAT.uiLog.slice(-maxEntries),
       contextNote: CHAT.contextNote || "",
       progressState: CHAT.progressState || { completed: [], unresolvedFailures: [] },
+      usageAnchor: CHAT.usageAnchor || null,
       draftText: draftText.slice(0, 4000),
     };
     const encoded = JSON.stringify(payload);
-    localStorage.setItem(CHAT_STORAGE_KEY, encoded);
-    localStorage.setItem(CHAT_SESSION_PREFIX + CHAT.sessionId, encoded);
-    if (ctx && CHAT.uiLog.length) {
+    const sessionKey = CHAT_SESSION_PREFIX + CHAT.sessionId;
+    // Write single copy under session key + tiny pointer under active_session
+    // (avoids doubling localStorage usage). On QuotaExceededError, evict the
+    // oldest archived sessions first so the active session always persists.
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      try {
+        localStorage.setItem(sessionKey, encoded);
+        localStorage.setItem(CHAT_ACTIVE_SESSION_KEY, CHAT.sessionId);
+        // Clean up legacy duplicate blob once migrated so quota stays free.
+        try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch (_e) {}
+        break;
+      } catch (err) {
+        if (!evictOldestArchivedSession(CHAT.sessionId)) throw err;
+      }
+    }
+    if (ctx && (CHAT.uiLog.length || CHAT.history.length)) {
       const turns = CHAT.uiLog.filter((e) => e && e.kind === "user").length;
       const upd = ctx.upsertSessionIndex(readSessionIndex(), {
         sessionId: CHAT.sessionId,
@@ -1756,6 +1795,7 @@ function saveChatNow() {
       }, 15);
       writeSessionIndex(upd.index);
       for (const oldId of upd.evicted) {
+        if (oldId === CHAT.sessionId) continue;
         try { localStorage.removeItem(CHAT_SESSION_PREFIX + oldId); } catch (_e) {}
       }
     }
@@ -1905,6 +1945,8 @@ function hydrateSessionPayload(parsed) {
   }
   CHAT.history = ctx ? ctx.restoreHistoryFromStorage(parsed.history) : [];
   CHAT.promptTokens = 0;
+  CHAT.usageAnchor = (parsed.usageAnchor && Number(parsed.usageAnchor.totalTokens) > 0)
+    ? parsed.usageAnchor : null;
   CHAT.contextNote = typeof parsed.contextNote === "string" ? parsed.contextNote : "";
   if (parsed.progressState && typeof parsed.progressState === "object") {
     CHAT.progressState = {
@@ -1929,12 +1971,40 @@ function hydrateSessionPayload(parsed) {
 function restoreChatState() {
   loadHarnessPrefs();
   renderHarnessControls();
-  let raw = "";
-  try { raw = localStorage.getItem(CHAT_STORAGE_KEY) || ""; } catch (_err) { renderSessionPicker(); return; }
-  if (!raw) { renderSessionPicker(); return; }
-  let parsed = null;
-  try { parsed = JSON.parse(raw); } catch (_err) { renderSessionPicker(); return; }
-  hydrateSessionPayload(parsed);
+  try {
+    let activeId = "";
+    try { activeId = localStorage.getItem(CHAT_ACTIVE_SESSION_KEY) || ""; } catch (_err) {}
+    if (activeId === CHAT_CLEARED_SENTINEL) {
+      renderContextMeter();
+      renderSessionPicker();
+      return;
+    }
+    const candidates = [];
+    if (activeId) candidates.push(CHAT_SESSION_PREFIX + activeId);
+    candidates.push(CHAT_STORAGE_KEY);
+    const index = readSessionIndex();
+    if (index.length && index[0].sessionId) {
+      candidates.push(CHAT_SESSION_PREFIX + index[0].sessionId);
+    }
+    for (const key of candidates) {
+      let raw = "";
+      try { raw = localStorage.getItem(key) || ""; } catch (_err) { continue; }
+      if (!raw) continue;
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch (_err) { continue; }
+      if (hydrateSessionPayload(parsed)) {
+        try { localStorage.setItem(CHAT_ACTIVE_SESSION_KEY, CHAT.sessionId); } catch (_e) {}
+        return;
+      }
+    }
+    renderContextMeter();
+    renderSessionPicker();
+  } catch (err) {
+    console.error("restoreChatState failed:", err);
+  } finally {
+    chatInitialized = true;
+    updateSendButton();
+  }
 }
 
 function switchChatSession(targetId) {
@@ -1946,7 +2016,7 @@ function switchChatSession(targetId) {
   let parsed = null;
   try { parsed = JSON.parse(raw); } catch (_err) { return; }
   if (!hydrateSessionPayload(parsed)) return;
-  try { localStorage.setItem(CHAT_STORAGE_KEY, raw); } catch (_err) {}
+  try { localStorage.setItem(CHAT_ACTIVE_SESSION_KEY, CHAT.sessionId); } catch (_err) {}
   RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
   RebotTrace.trace("session_start", { page: location.pathname, switched: true });
   updateSendButton();
@@ -1994,6 +2064,7 @@ function manualCompactChat() {
     const shrunk = window.RebotChatContext.shrinkOldToolResults(CHAT.history, 2, summariseResult);
     if (dropped || shrunk) {
       CHAT.promptTokens = 0;
+      CHAT.usageAnchor = null;
       pushChat("meta", "compacted context: stripped " + dropped + " frame(s), shrunk " + shrunk + " tool output(s)");
       saveChatNow();
       renderContextMeter();
@@ -2012,6 +2083,7 @@ async function retryLastTurn() {
   }
   CHAT.history = res.history;
   CHAT.promptTokens = 0;
+  CHAT.usageAnchor = null;
   rebuildChatLogFromUiLog(res.uiLog);
   renderContextMeter();
   saveChatNow();
@@ -2158,6 +2230,7 @@ function applyConversationRevert(entry, mode) {
   const res = window.RebotChatContext.revertConversation(CHAT.history, CHAT.uiLog, idx, mode);
   CHAT.history = res.history;
   CHAT.promptTokens = 0;
+  CHAT.usageAnchor = null;
   if (res.resetCompaction) {
     CHAT.contextNote = "";
     CHAT.progressState = window.RebotChatContext.createProgressState();
@@ -2172,7 +2245,15 @@ function applyConversationRevert(entry, mode) {
     remaining_messages: CHAT.history.length,
     remaining_ui: CHAT.uiLog.length,
   });
-  saveChatNow();
+  if (!CHAT.history.length && !CHAT.uiLog.length) {
+    try {
+      localStorage.setItem(CHAT_ACTIVE_SESSION_KEY, CHAT_CLEARED_SENTINEL);
+      localStorage.removeItem(CHAT_SESSION_PREFIX + CHAT.sessionId);
+      localStorage.removeItem(CHAT_STORAGE_KEY);
+    } catch (_e) {}
+  } else {
+    saveChatNow();
+  }
   updateSendButton();
   renderContextMeter();
 }
@@ -2184,6 +2265,7 @@ function resetChatSession() {
   CHAT.uiLog = [];
   CHAT.steerQueue = [];
   CHAT.promptTokens = 0;
+  CHAT.usageAnchor = null;
   CHAT.contextNote = "";
   CHAT.progressState = window.RebotChatContext
     ? window.RebotChatContext.createProgressState()
@@ -2191,7 +2273,10 @@ function resetChatSession() {
   chatLog.innerHTML = "";
   if (chatText) chatText.value = "";
   renderSteerQueue();
-  try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch (_err) {}
+  try {
+    localStorage.setItem(CHAT_ACTIVE_SESSION_KEY, CHAT_CLEARED_SENTINEL);
+    localStorage.removeItem(CHAT_STORAGE_KEY);
+  } catch (_err) {}
   RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
   RebotTrace.trace("session_start", { page: location.pathname, reset: true });
   updateSendButton();
@@ -2202,11 +2287,11 @@ function resetChatSession() {
 
 function formatTokenCount(n) {
   const num = Math.max(0, Math.round(Number(n) || 0));
-  if (num >= 1000) return (num / 1000).toFixed(num >= 10000 ? 1 : 1) + "k";
-  return String(num);
+  if (num >= 10000) return (num / 1000).toFixed(1) + "k";
+  return num.toLocaleString();
 }
 
-function renderContextMeter() {
+function renderContextMeter(streamingChars) {
   if (!chatCtxBar || !chatCtxLabel || !chatCtxFill || !window.RebotChatContext) return;
   const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
   const usage = window.RebotChatContext.computeContextUsage(CHAT.history, {
@@ -2215,19 +2300,24 @@ function renderContextMeter() {
     maxTokens: CHAT.maxTokens,
     fallbackContextTokens: CHAT.fallbackContextTokens,
     promptTokens: CHAT.promptTokens,
+    usageAnchor: CHAT.usageAnchor,
+    streamingChars: streamingChars || 0,
     hasCompaction: Boolean(CHAT.contextNote),
   });
   chatCtxBar.classList.toggle("warn", usage.level === "warn");
   chatCtxBar.classList.toggle("high", usage.level === "high");
-  chatCtxFill.style.width = usage.percent + "%";
+  chatCtxFill.style.width = usage.percentExact + "%";
   const prefix = usage.reportedTokens > 0 ? "" : "~";
   const frameNote = usage.frames > 0
     ? " · " + usage.frames + " frame" + (usage.frames === 1 ? "" : "s")
     : "";
+  const pctStr = (usage.percentExact > 0 && usage.percentExact < 10)
+    ? usage.percentExact.toFixed(1) + "%"
+    : usage.percent + "%";
   chatCtxLabel.innerHTML = "";
   const pctEl = document.createElement("span");
   pctEl.className = "chat-ctx-pct";
-  pctEl.textContent = "Context " + usage.percent + "%";
+  pctEl.textContent = "Context " + pctStr;
   const detail = document.createTextNode(
     " · " + (usage.usedTokens ? prefix : "") + formatTokenCount(usage.usedTokens)
     + " / " + formatTokenCount(usage.budgetTokens) + " tok" + frameNote
@@ -2236,8 +2326,9 @@ function renderContextMeter() {
   if (chatCtxPill) chatCtxPill.hidden = !usage.compacted;
   if (chatCompactBtn) chatCompactBtn.disabled = CHAT.busy || !CHAT.history.length;
   chatCtxBar.title = "Prompt usage: " + usage.usedTokens + " / " + usage.budgetTokens
-    + " tokens (" + usage.percent + "% of prompt budget; window " + usage.contextLimit
+    + " tokens (" + pctStr + " of prompt budget; window " + usage.contextLimit
     + (usage.isFallbackBudget ? " fallback" : "") + ", output reserve " + usage.reserveTokens
+    + (usage.reportedTokens ? (", last server usage " + usage.reportedTokens + " tok") : "")
     + "). Messages: " + usage.messages + ", frames: " + usage.frames
     + ". Auto-compacts at 85%.";
 }
@@ -2269,6 +2360,7 @@ function compactHistory(targetTokens, reason) {
   });
   if (res.changed) {
     CHAT.promptTokens = 0;
+    CHAT.usageAnchor = null;
     RebotTrace.trace("compaction", {
       dropped_messages: res.droppedMessages,
       dropped_frames: res.droppedFrames,
@@ -2295,7 +2387,17 @@ function prepareContext() {
   const ctxLimit = CHAT.contextTokens > 0 ? CHAT.contextTokens : CHAT.fallbackContextTokens;
   const reserve = CHAT.maxTokens > 0 ? CHAT.maxTokens : 2048;
   const promptBudget = Math.max(1024, ctxLimit - reserve - 256);
-  const current = Math.max(estimateTokens(CHAT.history), CHAT.promptTokens || 0);
+  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  const current = window.RebotChatContext
+    ? window.RebotChatContext.computeContextUsage(CHAT.history, {
+      overheadChars: overhead,
+      contextTokens: CHAT.contextTokens,
+      maxTokens: CHAT.maxTokens,
+      fallbackContextTokens: CHAT.fallbackContextTokens,
+      promptTokens: CHAT.promptTokens,
+      usageAnchor: CHAT.usageAnchor,
+    }).usedTokens
+    : Math.max(estimateTokens(CHAT.history), CHAT.promptTokens || 0);
   if (current > promptBudget * 0.85 || CHAT.history.length > CHAT.hardMessageCap) {
     compactHistory(promptBudget * 0.65, "context_budget");
   }
@@ -3849,6 +3951,7 @@ async function runAgent() {
         draft = { reasoning: "", content: "", reasoningLine: null, contentLine: null };
         const streamStarted = performance.now();
         let streamedChars = 0;
+        let lastMeterUpdate = 0;
         // Live phase & performance status indicator (elapsed time, reasoning/streaming tok/s).
         const tLine = pushChat("thinking",
           attempt > 0 ? "Retrying turn (concise mode)…" : "Waiting for model…");
@@ -3858,8 +3961,13 @@ async function runAgent() {
         try {
           turn = await postAgent(signal, (kind, text) => {
             streamedChars += String(text || "").length;
-            const dtSec = Math.max(0.1, (performance.now() - streamStarted) / 1000);
+            const nowMs = performance.now();
+            const dtSec = Math.max(0.1, (nowMs - streamStarted) / 1000);
             const approxTokSec = Math.round((streamedChars / 3.5) / dtSec);
+            if (nowMs - lastMeterUpdate >= 180) {
+              lastMeterUpdate = nowMs;
+              renderContextMeter(streamedChars);
+            }
             if (kind === "reasoning") {
               draft.reasoning += text;
               if (!draft.reasoningLine) draft.reasoningLine = pushReasoning("", step + 1);
@@ -4020,6 +4128,20 @@ async function runAgent() {
         });
       }
       CHAT.history.push(assistant);
+      if (turn.usage) {
+        const pTok = Number(turn.usage.prompt_tokens) || 0;
+        const cTok = Number(turn.usage.completion_tokens) || 0;
+        const tTok = Number(turn.usage.total_tokens) || (pTok + cTok);
+        if (pTok > 0) CHAT.promptTokens = pTok;
+        if (tTok > 0) {
+          CHAT.usageAnchor = {
+            totalTokens: tTok,
+            estimatedAtAnchor: estimateTokens(CHAT.history),
+          };
+        }
+      }
+      renderContextMeter();
+      saveChatNow();
       if (!rawCalls.length) {
         addFeedback(draft.contentLine, lastExecId, activePromptText);
         // If the operator queued a steering/follow-up note while streaming, inject it and keep going!
@@ -4134,6 +4256,7 @@ async function runAgent() {
           const content = [{ type: "text", text: "A fresh camera frame, taken just now." }];
           frames.forEach((f) => content.push({ type: "image_url", image_url: { url: f.url } }));
           CHAT.history.push({ role: "user", content: content });
+          renderContextMeter();
           frames.forEach((f) => {
             RebotTrace.traceFrame("frame_delivered",
               { camera: f.camera, width: f.width, height: f.height, reason: "capture_view" },
@@ -4417,9 +4540,14 @@ chatText.addEventListener("input", () => {
 chatText.addEventListener("blur", () => {
   setTimeout(closeSuggest, 120);
 });
-window.addEventListener("beforeunload", () => {
+const flushBeforeLeave = () => {
   saveChatNow();
   saveLibraryDraft();
+};
+window.addEventListener("beforeunload", flushBeforeLeave);
+window.addEventListener("pagehide", flushBeforeLeave);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") flushBeforeLeave();
 });
 chatText.addEventListener("keydown", (event) => {
   if (suggestItems.length && chatSuggest && !chatSuggest.hidden) {

@@ -831,22 +831,44 @@
     const reserveTokens = Number(opts.maxTokens) > 0 ? Number(opts.maxTokens) : 2048;
     const budgetTokens = Math.max(1024, contextLimit - reserveTokens - 256);
     const overheadChars = Math.max(0, Number(opts.overheadChars) || 0);
+    const streamTokens = Math.ceil(Math.max(0, Number(opts.streamingChars) || 0) / 3.5);
     const estimatedTokens = list.length ? estimateTokens(list, overheadChars) : 0;
     const reportedTokens = (list.length && Number(opts.promptTokens) > 0)
       ? Math.round(Number(opts.promptTokens)) : 0;
-    const usedTokens = Math.max(estimatedTokens, reportedTokens);
-    const percent = budgetTokens > 0
-      ? Math.min(100, Math.round((usedTokens / budgetTokens) * 100)) : 0;
-    const level = percent >= 85 ? "high" : (percent >= 65 ? "warn" : "ok");
+    const anchor = opts.usageAnchor && typeof opts.usageAnchor === "object" ? opts.usageAnchor : null;
+    const anchorTotal = (list.length && anchor && Number(anchor.totalTokens) > 0)
+      ? Math.round(Number(anchor.totalTokens)) : 0;
+    const anchorEst = (anchor && Number.isFinite(Number(anchor.estimatedAtAnchor)))
+      ? Math.round(Number(anchor.estimatedAtAnchor)) : -1;
+
+    let baseUsed = 0;
+    let isAnchored = false;
+    if (anchorTotal > 0 && anchorEst >= 0) {
+      const delta = estimatedTokens - anchorEst;
+      baseUsed = Math.max(estimatedTokens, Math.round(anchorTotal + delta));
+      isAnchored = true;
+    } else if (reportedTokens > 0) {
+      baseUsed = Math.max(estimatedTokens, reportedTokens);
+      isAnchored = true;
+    } else {
+      baseUsed = estimatedTokens;
+    }
+    const usedTokens = (list.length || streamTokens) ? (baseUsed + streamTokens) : 0;
+    const rawPct = budgetTokens > 0 ? Math.min(100, (usedTokens / budgetTokens) * 100) : 0;
+    const percent = Math.round(rawPct);
+    const percentExact = Math.round(rawPct * 10) / 10;
+    const level = rawPct >= 85 ? "high" : (rawPct >= 65 ? "warn" : "ok");
     return {
       usedTokens: usedTokens,
       estimatedTokens: estimatedTokens,
-      reportedTokens: reportedTokens,
+      reportedTokens: isAnchored ? (anchorTotal || reportedTokens) : 0,
+      streamingTokens: streamTokens,
       budgetTokens: budgetTokens,
       contextLimit: contextLimit,
       reserveTokens: reserveTokens,
       isFallbackBudget: !(ctxTokens > 0),
       percent: percent,
+      percentExact: percentExact,
       level: level,
       frames: countFrames(list),
       messages: list.length,

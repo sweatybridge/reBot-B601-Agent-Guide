@@ -2499,6 +2499,8 @@ async def handle_agent(request: web.Request) -> web.StreamResponse:
         "stream": stream,
         "temperature": app["llm_temperature"],
     }
+    if stream and not app.get("llm_stream_options_unsupported"):
+        payload["stream_options"] = {"include_usage": True}
     if effective_max_tokens > 0:
         payload["max_tokens"] = effective_max_tokens
     if tools:
@@ -2550,6 +2552,13 @@ async def handle_agent(request: web.Request) -> web.StreamResponse:
                             answer, max_bytes=vlm_boundary.DEFAULT_STRUCTURED_RESPONSE_CAP)
                     except vlm_boundary.VlmBoundaryError:
                         text = ""
+                    if (answer.status in (400, 422) and "stream_options" in payload
+                            and "stream_options" in text.lower()):
+                        app["llm_stream_options_unsupported"] = True
+                        payload.pop("stream_options", None)
+                        logging.info("agent %s rejected stream_options; retrying without it",
+                                     app["llm_url"])
+                        continue
                     logging.warning("agent %s answered %d: %s", app["llm_url"],
                                     answer.status, text[:200])
                     error = "the model refused (%d): %s" % (answer.status, text[:300])

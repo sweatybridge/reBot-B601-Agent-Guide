@@ -305,6 +305,26 @@ function makeToolPair(id, name, resultObj, argsObj = {}) {
   });
   assert.equal(high.level, "high");
   assert.ok(high.percent >= 85);
+
+  // Anchored server usage tracks subsequent deltas and live streaming tokens!
+  const estBase = ctx.estimateTokens(hist, 700);
+  const anchored1 = ctx.computeContextUsage(hist, {
+    overheadChars: 700,
+    contextTokens: 131072,
+    maxTokens: 4096,
+    usageAnchor: { totalTokens: 6500, estimatedAtAnchor: estBase },
+  });
+  assert.equal(anchored1.usedTokens, 6500);
+  const histPlus = hist.concat([{ role: "user", content: "x".repeat(700) }]);
+  const anchored2 = ctx.computeContextUsage(histPlus, {
+    overheadChars: 700,
+    contextTokens: 131072,
+    maxTokens: 4096,
+    usageAnchor: { totalTokens: 6500, estimatedAtAnchor: estBase },
+    streamingChars: 350,
+  });
+  assert.ok(anchored2.usedTokens > anchored1.usedTokens + 250);
+  assert.ok(anchored2.percentExact > anchored1.percentExact);
 }
 
 // 8. Revert specific messages (rewind_before, rewind_after, drop_turn, and compacted offset).
