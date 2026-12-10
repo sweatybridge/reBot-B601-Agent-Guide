@@ -266,4 +266,106 @@ function makeToolPair(id, name, resultObj, argsObj = {}) {
   assert.equal(ui[2].turn, 2);
 }
 
-console.log("chat-context tests OK (7/7)");
+// 7. Context usage indicator computation (empty, estimated, server-reported, thresholds).
+{
+  const empty = ctx.computeContextUsage([], {
+    overheadChars: 3500,
+    contextTokens: 32768,
+    maxTokens: 4096,
+  });
+  assert.equal(empty.usedTokens, 0);
+  assert.equal(empty.percent, 0);
+  assert.equal(empty.level, "ok");
+  assert.equal(empty.budgetTokens, 32768 - 4096 - 256);
+  assert.equal(empty.isFallbackBudget, false);
+
+  const hist = [
+    { role: "user", content: "Move the toy" },
+    makeFrameMsg("f1"),
+    { role: "assistant", content: "Done." },
+  ];
+  const warn = ctx.computeContextUsage(hist, {
+    overheadChars: 700,
+    contextTokens: 10000,
+    maxTokens: 2000,
+    promptTokens: 5600,
+    hasCompaction: true,
+  });
+  assert.equal(warn.budgetTokens, 7744);
+  assert.equal(warn.usedTokens, 5600);
+  assert.equal(warn.level, "warn");
+  assert.equal(warn.frames, 1);
+  assert.equal(warn.compacted, true);
+
+  const high = ctx.computeContextUsage(hist, {
+    overheadChars: 700,
+    contextTokens: 10000,
+    maxTokens: 2000,
+    promptTokens: 7000,
+  });
+  assert.equal(high.level, "high");
+  assert.ok(high.percent >= 85);
+}
+
+// 8. Revert specific messages (rewind_before, rewind_after, drop_turn, and compacted offset).
+{
+  const history = [
+    { role: "user", content: "First prompt" },
+    ...makeToolPair("c0", "pixel_to_arm", { ok: true }),
+    { role: "assistant", content: "First reply" },
+    { role: "user", content: "Second prompt" },
+    ...makeToolPair("c1", "move_arm", { ok: true, executed: true }, { execute: true }),
+    { role: "assistant", content: "Second reply" },
+    { role: "user", content: "Third prompt" },
+    { role: "assistant", content: "Third reply" },
+  ];
+  const uiLog = [
+    { kind: "user", text: "First prompt" },
+    { kind: "tool", text: "pixel_to_arm -> ok" },
+    { kind: "agent", text: "First reply" },
+    { kind: "user", text: "Second prompt" },
+    { kind: "tool", text: "move_arm -> executed" },
+    { kind: "agent", text: "Second reply" },
+    { kind: "error", text: "transient warning" },
+    { kind: "user", text: "Third prompt" },
+    { kind: "agent", text: "Third reply" },
+  ];
+
+  // Rewind before "Second prompt" -> keeps only First turn, restores prompt to input
+  const rwBefore = ctx.revertConversation(history, uiLog, 3, "rewind_before");
+  assert.equal(rwBefore.restoredPrompt, "Second prompt");
+  assert.equal(rwBefore.uiLog.length, 3);
+  assert.equal(rwBefore.history.length, 4);
+  assert.equal(rwBefore.history[rwBefore.history.length - 1].content, "First reply");
+
+  // Rewind after "First reply" -> keeps First turn, drops Second & Third
+  const rwAfter = ctx.revertConversation(history, uiLog, 2, "rewind_after");
+  assert.equal(rwAfter.uiLog.length, 3);
+  assert.equal(rwAfter.history.length, 4);
+  assert.equal(rwAfter.history[rwAfter.history.length - 1].content, "First reply");
+
+  // Drop middle turn ("Second prompt") -> keeps First and Third cleanly with valid tool pairs!
+  const dropped = ctx.revertConversation(history, uiLog, 3, "drop_turn");
+  assert.equal(dropped.uiLog.map((e) => e.text).includes("Second prompt"), false);
+  assert.equal(dropped.uiLog.map((e) => e.text).includes("Third prompt"), true);
+  assert.equal(dropped.history.filter((m) => m.role === "user").length, 2);
+  assert.equal(dropped.history[dropped.history.length - 1].content, "Third reply");
+
+  // Dismiss error notice -> removes only UI error, leaves history intact
+  const dismissed = ctx.revertConversation(history, uiLog, 6, "drop_turn");
+  assert.equal(dismissed.uiLog.length, uiLog.length - 1);
+  assert.equal(dismissed.history.length, history.length);
+
+  // Compacted history (First turn already dropped from history, still in uiLog)
+  const compactedHistory = history.slice(4); // starts at Second prompt
+  const dropCompacted = ctx.revertConversation(compactedHistory, uiLog, 0, "drop_turn");
+  assert.equal(dropCompacted.history.length, compactedHistory.length);
+  assert.equal(dropCompacted.uiLog[0].text, "Second prompt");
+
+  const rewindPastCompact = ctx.revertConversation(compactedHistory, uiLog, 3, "rewind_before");
+  assert.equal(rewindPastCompact.history.length, 0);
+  assert.equal(rewindPastCompact.resetCompaction, true);
+  assert.equal(rewindPastCompact.restoredPrompt, "Second prompt");
+}
+
+console.log("chat-context tests OK (9/9)");

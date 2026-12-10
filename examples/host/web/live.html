@@ -159,11 +159,34 @@
     display: flex; flex-direction: column; gap: 8px; font-size: 13px; line-height: 1.45; }
   #chatLog:empty::before { content: "Ask the agent to place markers or move the arm.";
     color: #626d7d; font-size: 12.5px; }
-  .msg { display: flex; gap: 6px; align-items: baseline; padding: 7px 10px;
+  .msg { position: relative; display: flex; gap: 6px; align-items: baseline; padding: 7px 10px;
     border-radius: 10px; word-break: break-word; }
   .msg .text { min-width: 0; white-space: pre-wrap; }
   .msg time { flex: 0 0 auto; color: #5f6a78; font-size: 10.5px;
     font-variant-numeric: tabular-nums; }
+  .msg-acts { flex: 0 0 auto; margin-left: auto; display: inline-flex; gap: 3px;
+    opacity: 0; transition: opacity .12s ease; }
+  .msg:hover .msg-acts, .msg:focus-within .msg-acts { opacity: 1; }
+  #chatLog.busy .msg-acts { opacity: 0; pointer-events: none; }
+  .msg-acts button { font: inherit; font-size: 10.5px; line-height: 1; padding: 2px 5px;
+    border-radius: 5px; border: 1px solid #2b3644; background: #10151c; color: #9aa4b2;
+    cursor: pointer; }
+  .msg-acts button:hover { border-color: #4ea1ff; color: #e8eaed; }
+  .msg-acts button.del:hover { border-color: #ff6b6b; color: #ff8c8c; }
+  .chat-ctx { display: flex; flex-direction: column; gap: 4px; padding: 6px 12px;
+    border-top: 1px solid #1e242c; background: #0e1218; font-size: 11px; color: #8c96a5; }
+  .chat-ctx[hidden] { display: none; }
+  .chat-ctx-row { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-variant-numeric: tabular-nums; }
+  .chat-ctx-pill { font-size: 10px; padding: 1px 6px; border-radius: 999px;
+    border: 1px solid #2b3644; color: #9aa4b2; }
+  .chat-ctx-track { height: 3px; border-radius: 999px; background: #1c232d; overflow: hidden; }
+  .chat-ctx-fill { height: 100%; width: 0%; background: #4ea1ff;
+    transition: width .18s ease, background-color .18s ease; }
+  .chat-ctx.warn .chat-ctx-fill { background: #f59e0b; }
+  .chat-ctx.warn .chat-ctx-pct { color: #f7c36a; }
+  .chat-ctx.high .chat-ctx-fill { background: #ef4444; }
+  .chat-ctx.high .chat-ctx-pct { color: #ff8c8c; }
   .msg.user { align-self: flex-end; max-width: 92%; background: #1b2b3f;
     border: 1px solid #2b4a6b; }
   .msg.agent { align-self: flex-start; max-width: 100%; background: #171c23;
@@ -216,7 +239,7 @@
   .side-tabs button.on { background: #1f2b3a; color: #e8eaed; }
   #libraryPanel { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px;
     display: flex; flex-direction: column; gap: 12px; font-size: 12.5px; }
-  #libraryPanel[hidden], #chatLog[hidden], .chat-input[hidden] { display: none; }
+  #libraryPanel[hidden], #chatLog[hidden], .chat-input[hidden], #chatCtxBar[hidden] { display: none; }
   .lib-sec-head { display: flex; align-items: center; justify-content: space-between;
     color: #9aa4b2; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
   .lib-list { display: flex; flex-direction: column; gap: 6px; }
@@ -366,7 +389,7 @@
       <button type="button" id="tabLibrary" role="tab" aria-selected="false">Library <small id="libCount"></small></button>
     </span>
     <span id="chatModel">checking the host…</span>
-    <button type="button" id="chatNewBtn" title="Start a new chat session" disabled>New</button>
+    <button type="button" id="chatNewBtn" title="Clear conversation and start fresh" disabled>Clear</button>
   </div>
   <div id="chatLog" role="log" aria-live="polite"></div>
   <div id="libraryPanel" hidden>
@@ -406,6 +429,13 @@
       <div class="lib-sec-head"><span>Saved Tasks</span></div>
       <div id="libTasksList" class="lib-list"></div>
     </div>
+  </div>
+  <div id="chatCtxBar" class="chat-ctx" aria-label="Context usage">
+    <div class="chat-ctx-row">
+      <span id="chatCtxLabel"><span class="chat-ctx-pct">Context 0%</span> · 0 / 22.3k tok</span>
+      <span id="chatCtxPill" class="chat-ctx-pill" hidden>compacted</span>
+    </div>
+    <div class="chat-ctx-track"><div id="chatCtxFill" class="chat-ctx-fill"></div></div>
   </div>
   <div class="chat-input" id="chatInputBar">
     <textarea id="chatText" rows="2" placeholder="Move the soft toy next to the water bottle"
@@ -485,6 +515,10 @@ const chatText = $("#chatText");
 const chatSend = $("#chatSend");
 const chatModel = $("#chatModel");
 const chatNewBtn = $("#chatNewBtn");
+const chatCtxBar = $("#chatCtxBar");
+const chatCtxLabel = $("#chatCtxLabel");
+const chatCtxFill = $("#chatCtxFill");
+const chatCtxPill = $("#chatCtxPill");
 
 // What the hint says when nothing is wrong. The health loop swaps it for the
 // disabled message and back, so a host restarted with --no-whip (or without it)
@@ -1526,36 +1560,12 @@ function scheduleSaveChat() {
   chatSaveTimer = setTimeout(saveChatNow, 150);
 }
 
-function restoreChatState() {
-  let raw = "";
-  try { raw = localStorage.getItem(CHAT_STORAGE_KEY) || ""; } catch (_err) { return; }
-  if (!raw) return;
-  let parsed = null;
-  try { parsed = JSON.parse(raw); } catch (_err) { return; }
-  if (!parsed || typeof parsed !== "object") return;
-  const ctx = window.RebotChatContext;
+function rebuildChatLogFromUiLog(entries) {
   chatRestoring = true;
   try {
-    if (typeof parsed.sessionId === "string" && parsed.sessionId.trim()) {
-      CHAT.sessionId = parsed.sessionId.trim().slice(0, 64);
-    }
-    CHAT.history = ctx ? ctx.restoreHistoryFromStorage(parsed.history) : [];
-    CHAT.contextNote = typeof parsed.contextNote === "string" ? parsed.contextNote : "";
-    if (parsed.progressState && typeof parsed.progressState === "object") {
-      CHAT.progressState = {
-        completed: Array.isArray(parsed.progressState.completed)
-          ? parsed.progressState.completed.map((x) => String(x)).slice(-8) : [],
-        unresolvedFailures: Array.isArray(parsed.progressState.unresolvedFailures)
-          ? parsed.progressState.unresolvedFailures.map((x) => String(x)).slice(-5) : [],
-      };
-    }
-    if (chatText && typeof parsed.draftText === "string" && parsed.draftText) {
-      chatText.value = parsed.draftText;
-    }
-    const entries = ctx ? ctx.sanitizeUiLog(parsed.uiLog, { maxEntries: 200 }) : [];
     CHAT.uiLog = [];
     chatLog.innerHTML = "";
-    for (const entry of entries) {
+    for (const entry of entries || []) {
       if (entry.kind === "reasoning") {
         pushReasoning(entry.text, entry.turn || 1, entry);
       } else {
@@ -1574,6 +1584,61 @@ function restoreChatState() {
   }
 }
 
+function restoreChatState() {
+  let raw = "";
+  try { raw = localStorage.getItem(CHAT_STORAGE_KEY) || ""; } catch (_err) { return; }
+  if (!raw) return;
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (_err) { return; }
+  if (!parsed || typeof parsed !== "object") return;
+  const ctx = window.RebotChatContext;
+  if (typeof parsed.sessionId === "string" && parsed.sessionId.trim()) {
+    CHAT.sessionId = parsed.sessionId.trim().slice(0, 64);
+  }
+  CHAT.history = ctx ? ctx.restoreHistoryFromStorage(parsed.history) : [];
+  CHAT.contextNote = typeof parsed.contextNote === "string" ? parsed.contextNote : "";
+  if (parsed.progressState && typeof parsed.progressState === "object") {
+    CHAT.progressState = {
+      completed: Array.isArray(parsed.progressState.completed)
+        ? parsed.progressState.completed.map((x) => String(x)).slice(-8) : [],
+      unresolvedFailures: Array.isArray(parsed.progressState.unresolvedFailures)
+        ? parsed.progressState.unresolvedFailures.map((x) => String(x)).slice(-5) : [],
+    };
+  }
+  if (chatText && typeof parsed.draftText === "string" && parsed.draftText) {
+    chatText.value = parsed.draftText;
+  }
+  const entries = ctx ? ctx.sanitizeUiLog(parsed.uiLog, { maxEntries: 200 }) : [];
+  rebuildChatLogFromUiLog(entries);
+  renderContextMeter();
+}
+
+function applyConversationRevert(entry, mode) {
+  if (CHAT.busy || !entry || !window.RebotChatContext) return;
+  const idx = CHAT.uiLog.indexOf(entry);
+  if (idx < 0) return;
+  const res = window.RebotChatContext.revertConversation(CHAT.history, CHAT.uiLog, idx, mode);
+  CHAT.history = res.history;
+  CHAT.promptTokens = 0;
+  if (res.resetCompaction) {
+    CHAT.contextNote = "";
+    CHAT.progressState = window.RebotChatContext.createProgressState();
+  }
+  rebuildChatLogFromUiLog(res.uiLog);
+  if (res.restoredPrompt && chatText) {
+    chatText.value = res.restoredPrompt;
+    chatText.focus();
+  }
+  RebotTrace.trace("chat_revert", {
+    mode: mode,
+    remaining_messages: CHAT.history.length,
+    remaining_ui: CHAT.uiLog.length,
+  });
+  saveChatNow();
+  updateSendButton();
+  renderContextMeter();
+}
+
 function resetChatSession() {
   if (CHAT.busy) return;
   CHAT.sessionId = newSessionId();
@@ -1590,7 +1655,49 @@ function resetChatSession() {
   RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
   RebotTrace.trace("session_start", { page: location.pathname, reset: true });
   updateSendButton();
+  renderContextMeter();
   if (chatText) chatText.focus();
+}
+
+function formatTokenCount(n) {
+  const num = Math.max(0, Math.round(Number(n) || 0));
+  if (num >= 1000) return (num / 1000).toFixed(num >= 10000 ? 1 : 1) + "k";
+  return String(num);
+}
+
+function renderContextMeter() {
+  if (!chatCtxBar || !chatCtxLabel || !chatCtxFill || !window.RebotChatContext) return;
+  const overhead = systemPrompt().length + JSON.stringify(AGENT_TOOLS).length;
+  const usage = window.RebotChatContext.computeContextUsage(CHAT.history, {
+    overheadChars: overhead,
+    contextTokens: CHAT.contextTokens,
+    maxTokens: CHAT.maxTokens,
+    fallbackContextTokens: CHAT.fallbackContextTokens,
+    promptTokens: CHAT.promptTokens,
+    hasCompaction: Boolean(CHAT.contextNote),
+  });
+  chatCtxBar.classList.toggle("warn", usage.level === "warn");
+  chatCtxBar.classList.toggle("high", usage.level === "high");
+  chatCtxFill.style.width = usage.percent + "%";
+  const prefix = usage.reportedTokens > 0 ? "" : "~";
+  const frameNote = usage.frames > 0
+    ? " · " + usage.frames + " frame" + (usage.frames === 1 ? "" : "s")
+    : "";
+  chatCtxLabel.innerHTML = "";
+  const pctEl = document.createElement("span");
+  pctEl.className = "chat-ctx-pct";
+  pctEl.textContent = "Context " + usage.percent + "%";
+  const detail = document.createTextNode(
+    " · " + (usage.usedTokens ? prefix : "") + formatTokenCount(usage.usedTokens)
+    + " / " + formatTokenCount(usage.budgetTokens) + " tok" + frameNote
+  );
+  chatCtxLabel.append(pctEl, detail);
+  if (chatCtxPill) chatCtxPill.hidden = !usage.compacted;
+  chatCtxBar.title = "Prompt usage: " + usage.usedTokens + " / " + usage.budgetTokens
+    + " tokens (" + usage.percent + "% of prompt budget; window " + usage.contextLimit
+    + (usage.isFallbackBudget ? " fallback" : "") + ", output reserve " + usage.reserveTokens
+    + "). Messages: " + usage.messages + ", frames: " + usage.frames
+    + ". Auto-compacts at 85%.";
 }
 
 function countFrames(messages) {
@@ -1635,7 +1742,10 @@ function compactHistory(targetTokens, reason) {
       + res.droppedMessages + " message(s)"
       + (res.shrunkTools ? ", shrunk " + res.shrunkTools + " tool result(s)" : ""));
   }
-  if (res.changed) scheduleSaveChat();
+  if (res.changed) {
+    scheduleSaveChat();
+    renderContextMeter();
+  }
   return res.changed;
 }
 
@@ -1658,6 +1768,48 @@ const ICON_SEND = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" '
 const ICON_STOP = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" '
   + 'aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
 
+function attachMessageActions(line, entry) {
+  if (!line || !entry) return;
+  const kind = entry.kind;
+  if (kind !== "user" && kind !== "agent" && kind !== "error" && kind !== "meta") return;
+  const acts = document.createElement("span");
+  acts.className = "msg-acts";
+  if (kind === "user") {
+    const rev = document.createElement("button");
+    rev.type = "button";
+    rev.textContent = "↺";
+    rev.title = "Revert to before this message (moves prompt back to input)";
+    rev.setAttribute("aria-label", "Revert to before this message");
+    rev.addEventListener("click", () => applyConversationRevert(entry, "rewind_before"));
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "del";
+    del.textContent = "×";
+    del.title = "Remove this turn from conversation";
+    del.setAttribute("aria-label", "Remove this turn");
+    del.addEventListener("click", () => applyConversationRevert(entry, "drop_turn"));
+    acts.append(rev, del);
+  } else if (kind === "agent") {
+    const rev = document.createElement("button");
+    rev.type = "button";
+    rev.textContent = "↺";
+    rev.title = "Revert conversation to after this reply";
+    rev.setAttribute("aria-label", "Revert conversation to after this reply");
+    rev.addEventListener("click", () => applyConversationRevert(entry, "rewind_after"));
+    acts.appendChild(rev);
+  } else {
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "del";
+    del.textContent = "×";
+    del.title = "Dismiss message";
+    del.setAttribute("aria-label", "Dismiss message");
+    del.addEventListener("click", () => applyConversationRevert(entry, "drop_turn"));
+    acts.appendChild(del);
+  }
+  line.appendChild(acts);
+}
+
 function pushChat(kind, text, restoredEntry) {
   const line = document.createElement("div");
   line.className = "msg " + kind;
@@ -1679,6 +1831,7 @@ function pushChat(kind, text, restoredEntry) {
     CHAT.uiLog.push(entry);
     if (CHAT.uiLog.length > 200) CHAT.uiLog.splice(0, CHAT.uiLog.length - 200);
     line._uiEntry = entry;
+    attachMessageActions(line, entry);
     scheduleSaveChat();
     updateSendButton();
   }
@@ -1874,6 +2027,7 @@ function updateSendButton() {
 
 function setChatBusy(busy) {
   CHAT.busy = Boolean(busy);
+  if (chatLog) chatLog.classList.toggle("busy", CHAT.busy);
   updateSendButton();
 }
 
@@ -1885,6 +2039,7 @@ function renderAgent() {
     ? String(agent.model || "model")
     : "no model: set REBOT_LLM_URL";
   setChatBusy(CHAT.busy);
+  renderContextMeter();
 }
 
 function systemPrompt() {
@@ -3192,6 +3347,7 @@ async function runAgent() {
       const message = turn.message || {};
       if (turn.usage && Number.isFinite(Number(turn.usage.prompt_tokens))) {
         CHAT.promptTokens = Number(turn.usage.prompt_tokens);
+        renderContextMeter();
       }
       const finalReasoning = message.reasoning || "";
       const finalContent = String(message.content || "").trim();
@@ -3362,6 +3518,7 @@ async function runAgent() {
     CHAT.abort = null;
     setChatBusy(false);
     pruneFrames();
+    renderContextMeter();
     saveChatNow();
     chatText.focus();
   }
@@ -3382,6 +3539,7 @@ async function sendChat() {
       width: primary ? primary.width : null, height: primary ? primary.height : null },
     primary ? primary.url : null);
   CHAT.history.push({ role: "user", content: content });
+  renderContextMeter();
   saveChatNow();
   await runAgent();
 }
@@ -4581,6 +4739,7 @@ function initLibraryUI() {
     if (tabAgent) { tabAgent.classList.toggle("on", !isLib); tabAgent.setAttribute("aria-selected", String(!isLib)); }
     if (tabLib) { tabLib.classList.toggle("on", isLib); tabLib.setAttribute("aria-selected", String(isLib)); }
     if (chatLog) chatLog.hidden = isLib;
+    if (chatCtxBar) chatCtxBar.hidden = isLib;
     if (chatInputBar) chatInputBar.hidden = isLib;
     if (libPanel) libPanel.hidden = !isLib;
     if (!skipSave) saveLibraryDraft();

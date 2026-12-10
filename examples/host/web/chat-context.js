@@ -605,6 +605,125 @@
     return out;
   }
 
+  function computeContextUsage(history, options) {
+    const opts = options || {};
+    const list = Array.isArray(history) ? history : [];
+    const ctxTokens = Number(opts.contextTokens) || 0;
+    const fallbackCtx = Number(opts.fallbackContextTokens) || 24576;
+    const contextLimit = ctxTokens > 0 ? ctxTokens : fallbackCtx;
+    const reserveTokens = Number(opts.maxTokens) > 0 ? Number(opts.maxTokens) : 2048;
+    const budgetTokens = Math.max(1024, contextLimit - reserveTokens - 256);
+    const overheadChars = Math.max(0, Number(opts.overheadChars) || 0);
+    const estimatedTokens = list.length ? estimateTokens(list, overheadChars) : 0;
+    const reportedTokens = (list.length && Number(opts.promptTokens) > 0)
+      ? Math.round(Number(opts.promptTokens)) : 0;
+    const usedTokens = Math.max(estimatedTokens, reportedTokens);
+    const percent = budgetTokens > 0
+      ? Math.min(100, Math.round((usedTokens / budgetTokens) * 100)) : 0;
+    const level = percent >= 85 ? "high" : (percent >= 65 ? "warn" : "ok");
+    return {
+      usedTokens: usedTokens,
+      estimatedTokens: estimatedTokens,
+      reportedTokens: reportedTokens,
+      budgetTokens: budgetTokens,
+      contextLimit: contextLimit,
+      reserveTokens: reserveTokens,
+      isFallbackBudget: !(ctxTokens > 0),
+      percent: percent,
+      level: level,
+      frames: countFrames(list),
+      messages: list.length,
+      compacted: Boolean(opts.hasCompaction),
+    };
+  }
+
+  function revertConversation(history, uiLog, uiIndex, mode) {
+    const srcHistory = Array.isArray(history) ? history.slice() : [];
+    const srcUi = Array.isArray(uiLog) ? uiLog.slice() : [];
+    const idx = Number(uiIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= srcUi.length) {
+      return {
+        history: srcHistory,
+        uiLog: srcUi,
+        restoredPrompt: "",
+        resetCompaction: false,
+      };
+    }
+    const target = srcUi[idx];
+    const uiUserIndices = [];
+    for (let i = 0; i < srcUi.length; i += 1) {
+      if (srcUi[i] && srcUi[i].kind === "user") uiUserIndices.push(i);
+    }
+    const histUserIndices = [];
+    for (let i = 0; i < srcHistory.length; i += 1) {
+      if (isRealUserTurn(srcHistory[i])) histUserIndices.push(i);
+    }
+    const compactedTurns = Math.max(0, uiUserIndices.length - histUserIndices.length);
+
+    let newHistory = srcHistory;
+    let newUi = srcUi;
+    let restoredPrompt = "";
+    let resetCompaction = false;
+
+    if (mode === "rewind_before") {
+      if (target && target.kind === "user") {
+        restoredPrompt = String(target.text || "");
+      }
+      const r = uiUserIndices.filter((uIdx) => uIdx < idx).length;
+      const hOrd = r - compactedTurns;
+      newUi = srcUi.slice(0, idx);
+      if (hOrd <= 0) {
+        newHistory = [];
+        resetCompaction = true;
+      } else if (hOrd < histUserIndices.length) {
+        newHistory = srcHistory.slice(0, histUserIndices[hOrd]);
+      }
+    } else if (mode === "rewind_after") {
+      newUi = srcUi.slice(0, idx + 1);
+      const nextUiUser = uiUserIndices.find((uIdx) => uIdx > idx);
+      if (nextUiUser !== undefined) {
+        const r = uiUserIndices.indexOf(nextUiUser);
+        const hOrd = r - compactedTurns;
+        if (hOrd <= 0) {
+          newHistory = [];
+          resetCompaction = true;
+        } else if (hOrd < histUserIndices.length) {
+          newHistory = srcHistory.slice(0, histUserIndices[hOrd]);
+        }
+      }
+    } else if (mode === "drop_turn") {
+      if (target && target.kind === "user") {
+        const r = uiUserIndices.indexOf(idx);
+        const nextUiUser = (r >= 0 && r + 1 < uiUserIndices.length)
+          ? uiUserIndices[r + 1]
+          : srcUi.length;
+        newUi = srcUi.slice(0, idx).concat(srcUi.slice(nextUiUser));
+        const hOrd = r - compactedTurns;
+        if (hOrd >= 0 && hOrd < histUserIndices.length) {
+          const hStart = histUserIndices[hOrd];
+          const hEnd = (hOrd + 1 < histUserIndices.length)
+            ? histUserIndices[hOrd + 1]
+            : srcHistory.length;
+          newHistory = srcHistory.slice(0, hStart).concat(srcHistory.slice(hEnd));
+          if (!newHistory.length) resetCompaction = true;
+        }
+      } else if (target && (target.kind === "error" || target.kind === "meta")) {
+        newUi = srcUi.slice(0, idx).concat(srcUi.slice(idx + 1));
+      }
+    }
+
+    newHistory = repairDanglingToolCalls(newHistory);
+    while (newHistory.length && !isRealUserTurn(newHistory[0])) {
+      newHistory.shift();
+    }
+    return {
+      history: newHistory,
+      uiLog: newUi,
+      restoredPrompt: restoredPrompt,
+      resetCompaction: resetCompaction,
+    };
+  }
+
   return {
     isRealUserTurn: isRealUserTurn,
     countFrames: countFrames,
@@ -619,5 +738,7 @@
     serializeHistoryForStorage: serializeHistoryForStorage,
     restoreHistoryFromStorage: restoreHistoryFromStorage,
     sanitizeUiLog: sanitizeUiLog,
+    computeContextUsage: computeContextUsage,
+    revertConversation: revertConversation,
   };
 });
