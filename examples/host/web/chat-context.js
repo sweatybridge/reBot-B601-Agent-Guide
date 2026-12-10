@@ -437,6 +437,174 @@
     };
   }
 
+  const VALID_ROLES = new Set(["user", "assistant", "tool"]);
+  const VALID_UI_KINDS = new Set(["user", "agent", "tool", "meta", "error", "reasoning"]);
+
+  function cloneMessageWithoutDataFrames(message) {
+    if (!message || typeof message !== "object" || !VALID_ROLES.has(message.role)) return null;
+    const out = { role: message.role };
+    if (typeof message.content === "string") {
+      out.content = message.content;
+    } else if (Array.isArray(message.content)) {
+      const parts = [];
+      for (const part of message.content) {
+        if (!part || typeof part !== "object") continue;
+        if (part.type === "text") {
+          parts.push({ type: "text", text: String(part.text || "") });
+        } else if (part.type === "image_url") {
+          const url = part.image_url && typeof part.image_url.url === "string" ? part.image_url.url : "";
+          if (!url || url.startsWith("data:")) {
+            parts.push({ type: "text", text: "(camera frame omitted across refresh)" });
+          } else {
+            parts.push({ type: "image_url", image_url: { url: url } });
+          }
+        }
+      }
+      out.content = parts;
+    } else {
+      out.content = "";
+    }
+    if (message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length) {
+      out.tool_calls = message.tool_calls
+        .filter((c) => c && c.id && c.function && c.function.name)
+        .map((c) => ({
+          id: String(c.id),
+          type: c.type || "function",
+          function: {
+            name: String(c.function.name),
+            arguments: typeof c.function.arguments === "string"
+              ? c.function.arguments
+              : JSON.stringify(c.function.arguments || {}),
+          },
+        }));
+      if (!out.tool_calls.length) delete out.tool_calls;
+    }
+    if (message.role === "tool") {
+      if (!message.tool_call_id) return null;
+      out.tool_call_id = String(message.tool_call_id);
+      if (typeof out.content !== "string") out.content = JSON.stringify(out.content || "");
+    }
+    return out;
+  }
+
+  function repairDanglingToolCalls(messages) {
+    const out = [];
+    const seenCalls = new Set();
+    let i = 0;
+    while (i < messages.length) {
+      const msg = messages[i];
+      if (!msg) { i += 1; continue; }
+      if (msg.role === "tool") {
+        // Drop orphaned tool results with no preceding matching assistant tool_call
+        if (seenCalls.has(msg.tool_call_id)) out.push(msg);
+        i += 1;
+        continue;
+      }
+      out.push(msg);
+      if (msg.role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+        const expected = msg.tool_calls.map((c) => c.id);
+        expected.forEach((id) => seenCalls.add(id));
+        const answered = new Set();
+        let j = i + 1;
+        while (j < messages.length && messages[j] && messages[j].role === "tool") {
+          const tid = messages[j].tool_call_id;
+          if (expected.includes(tid)) {
+            out.push(messages[j]);
+            answered.add(tid);
+          }
+          j += 1;
+        }
+        for (const id of expected) {
+          if (!answered.has(id)) {
+            out.push({
+              role: "tool",
+              tool_call_id: id,
+              content: JSON.stringify({ ok: false, error: "interrupted by page refresh" }),
+            });
+          }
+        }
+        i = j;
+        continue;
+      }
+      i += 1;
+    }
+    return out;
+  }
+
+  function serializeHistoryForStorage(history, options) {
+    const opts = options || {};
+    const maxBytes = Math.max(8192, Number(opts.maxBytes) || 350000);
+    const maxMessages = Math.max(16, Number(opts.maxMessages) || 200);
+    const cleaned = [];
+    for (const msg of history || []) {
+      const cloned = cloneMessageWithoutDataFrames(msg);
+      if (cloned) cleaned.push(cloned);
+    }
+    const repaired = repairDanglingToolCalls(cleaned);
+
+    // Trim oldest atomic units if over message cap or storage byte cap.
+    while (repaired.length > maxMessages || JSON.stringify(repaired).length > maxBytes) {
+      const nextUser = repaired.findIndex((msg, idx) => idx > 0 && isRealUserTurn(msg));
+      if (nextUser > 0) {
+        repaired.splice(0, nextUser);
+        continue;
+      }
+      const units = groupAtomicUnits(repaired, isRealUserTurn(repaired[0]) ? 1 : 0);
+      if (units.length <= 1) break;
+      const drop = units[0].end - units[0].start;
+      repaired.splice(units[0].start, Math.max(1, drop));
+    }
+    // Never leave an orphaned tool/assistant message at index 0 before the first user turn.
+    while (repaired.length && !isRealUserTurn(repaired[0])) {
+      repaired.shift();
+    }
+    return repaired;
+  }
+
+  function restoreHistoryFromStorage(rawHistory) {
+    if (!Array.isArray(rawHistory)) return [];
+    const cleaned = [];
+    for (const msg of rawHistory) {
+      const cloned = cloneMessageWithoutDataFrames(msg);
+      if (cloned) cleaned.push(cloned);
+    }
+    const repaired = repairDanglingToolCalls(cleaned);
+    while (repaired.length && !isRealUserTurn(repaired[0])) {
+      repaired.shift();
+    }
+    return repaired;
+  }
+
+  function sanitizeUiLog(rawEntries, options) {
+    const opts = options || {};
+    const maxEntries = Math.max(10, Number(opts.maxEntries) || 200);
+    const maxTextChars = Math.max(256, Number(opts.maxTextChars) || 12000);
+    if (!Array.isArray(rawEntries)) return [];
+    const out = [];
+    const slice = rawEntries.length > maxEntries
+      ? rawEntries.slice(rawEntries.length - maxEntries)
+      : rawEntries;
+    for (const item of slice) {
+      if (!item || typeof item !== "object" || !VALID_UI_KINDS.has(item.kind)) continue;
+      const entry = {
+        kind: item.kind,
+        text: String(item.text || "").slice(0, maxTextChars),
+      };
+      if (typeof item.timeIso === "string" && item.timeIso) entry.timeIso = item.timeIso;
+      if (Number.isFinite(Number(item.turn)) && Number(item.turn) > 0) entry.turn = Math.floor(Number(item.turn));
+      if (typeof item.execId === "string" && item.execId) entry.execId = item.execId;
+      if (typeof item.defaultSkillName === "string" && item.defaultSkillName) {
+        entry.defaultSkillName = item.defaultSkillName.slice(0, 80);
+      }
+      if (item.feedbackVerdict === "ok" || item.feedbackVerdict === "fail") {
+        entry.feedbackVerdict = item.feedbackVerdict;
+      }
+      if (item.skillSaved === true) entry.skillSaved = true;
+      out.push(entry);
+    }
+    return out;
+  }
+
   return {
     isRealUserTurn: isRealUserTurn,
     countFrames: countFrames,
@@ -448,5 +616,8 @@
     formatProgressNote: formatProgressNote,
     shrinkOldToolResults: shrinkOldToolResults,
     compactHistory: compactHistory,
+    serializeHistoryForStorage: serializeHistoryForStorage,
+    restoreHistoryFromStorage: restoreHistoryFromStorage,
+    sanitizeUiLog: sanitizeUiLog,
   };
 });

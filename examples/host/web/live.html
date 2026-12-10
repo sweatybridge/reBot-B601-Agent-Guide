@@ -150,6 +150,11 @@
   .chat-head strong { font-size: 13px; letter-spacing: .01em; }
   .chat-head span { color: #9aa4b2; font-size: 11.5px; margin-left: auto; min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #chatNewBtn { flex: 0 0 auto; font: inherit; font-size: 11px; padding: 3px 8px;
+    border-radius: 6px; border: 1px solid #2b3644; background: #141a22; color: #b7c2d0;
+    cursor: pointer; }
+  #chatNewBtn:hover:not(:disabled) { border-color: #3f6ca0; color: #e6edf3; }
+  #chatNewBtn:disabled { opacity: .45; cursor: default; }
   #chatLog { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px;
     display: flex; flex-direction: column; gap: 8px; font-size: 13px; line-height: 1.45; }
   #chatLog:empty::before { content: "Ask the agent to place markers or move the arm.";
@@ -361,6 +366,7 @@
       <button type="button" id="tabLibrary" role="tab" aria-selected="false">Library <small id="libCount"></small></button>
     </span>
     <span id="chatModel">checking the host…</span>
+    <button type="button" id="chatNewBtn" title="Start a new chat session" disabled>New</button>
   </div>
   <div id="chatLog" role="log" aria-live="polite"></div>
   <div id="libraryPanel" hidden>
@@ -478,6 +484,7 @@ const chatLog = $("#chatLog");
 const chatText = $("#chatText");
 const chatSend = $("#chatSend");
 const chatModel = $("#chatModel");
+const chatNewBtn = $("#chatNewBtn");
 
 // What the hint says when nothing is wrong. The health loop swaps it for the
 // disabled message and back, so a host restarted with --no-whip (or without it)
@@ -1452,9 +1459,12 @@ function newSessionId() {
   return stamp + "-" + hex;
 }
 
+const CHAT_STORAGE_KEY = "rebot.chat.v1";
+
 const CHAT = {
   sessionId: newSessionId(),
   history: [],        // OpenAI messages, frames included
+  uiLog: [],          // persisted visible chat lines (minus ephemeral thinking bubbles)
   busy: false,
   ready: false,       // the host has a model configured
   abort: null,        // the controller behind the stop square
@@ -1469,6 +1479,119 @@ const CHAT = {
     ? window.RebotChatContext.createProgressState()
     : { completed: [], unresolvedFailures: [] },
 };
+
+let chatSaveTimer = null;
+let chatRestoring = false;
+
+function saveChatNow() {
+  if (chatRestoring) return;
+  if (chatSaveTimer) {
+    clearTimeout(chatSaveTimer);
+    chatSaveTimer = null;
+  }
+  const ctx = window.RebotChatContext;
+  const draftText = chatText ? chatText.value : "";
+  if (!CHAT.history.length && !CHAT.uiLog.length && !draftText) {
+    try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch (_err) {}
+    return;
+  }
+  const writeSnapshot = (maxBytes, maxEntries) => {
+    const payload = {
+      version: 1,
+      sessionId: CHAT.sessionId,
+      history: ctx
+        ? ctx.serializeHistoryForStorage(CHAT.history, { maxBytes: maxBytes, maxMessages: CHAT.hardMessageCap })
+        : [],
+      uiLog: ctx
+        ? ctx.sanitizeUiLog(CHAT.uiLog, { maxEntries: maxEntries })
+        : CHAT.uiLog.slice(-maxEntries),
+      contextNote: CHAT.contextNote || "",
+      progressState: CHAT.progressState || { completed: [], unresolvedFailures: [] },
+      draftText: draftText.slice(0, 4000),
+    };
+    localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(payload));
+  };
+  try {
+    writeSnapshot(350000, 200);
+  } catch (_quotaErr) {
+    try {
+      writeSnapshot(80000, 60);
+    } catch (_err2) {}
+  }
+}
+
+function scheduleSaveChat() {
+  if (chatRestoring) return;
+  if (chatSaveTimer) clearTimeout(chatSaveTimer);
+  chatSaveTimer = setTimeout(saveChatNow, 150);
+}
+
+function restoreChatState() {
+  let raw = "";
+  try { raw = localStorage.getItem(CHAT_STORAGE_KEY) || ""; } catch (_err) { return; }
+  if (!raw) return;
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (_err) { return; }
+  if (!parsed || typeof parsed !== "object") return;
+  const ctx = window.RebotChatContext;
+  chatRestoring = true;
+  try {
+    if (typeof parsed.sessionId === "string" && parsed.sessionId.trim()) {
+      CHAT.sessionId = parsed.sessionId.trim().slice(0, 64);
+    }
+    CHAT.history = ctx ? ctx.restoreHistoryFromStorage(parsed.history) : [];
+    CHAT.contextNote = typeof parsed.contextNote === "string" ? parsed.contextNote : "";
+    if (parsed.progressState && typeof parsed.progressState === "object") {
+      CHAT.progressState = {
+        completed: Array.isArray(parsed.progressState.completed)
+          ? parsed.progressState.completed.map((x) => String(x)).slice(-8) : [],
+        unresolvedFailures: Array.isArray(parsed.progressState.unresolvedFailures)
+          ? parsed.progressState.unresolvedFailures.map((x) => String(x)).slice(-5) : [],
+      };
+    }
+    if (chatText && typeof parsed.draftText === "string" && parsed.draftText) {
+      chatText.value = parsed.draftText;
+    }
+    const entries = ctx ? ctx.sanitizeUiLog(parsed.uiLog, { maxEntries: 200 }) : [];
+    CHAT.uiLog = [];
+    chatLog.innerHTML = "";
+    for (const entry of entries) {
+      if (entry.kind === "reasoning") {
+        pushReasoning(entry.text, entry.turn || 1, entry);
+      } else {
+        const line = pushChat(entry.kind, entry.text, entry);
+        if (entry.kind === "agent" && (entry.execId || entry.feedbackVerdict || entry.defaultSkillName)) {
+          addFeedback(line, entry.execId || "", entry.defaultSkillName || "", {
+            verdict: entry.feedbackVerdict || "",
+            skillSaved: Boolean(entry.skillSaved),
+          });
+        }
+      }
+    }
+    chatLog.scrollTop = chatLog.scrollHeight;
+  } finally {
+    chatRestoring = false;
+  }
+}
+
+function resetChatSession() {
+  if (CHAT.busy) return;
+  CHAT.sessionId = newSessionId();
+  CHAT.history = [];
+  CHAT.uiLog = [];
+  CHAT.promptTokens = 0;
+  CHAT.contextNote = "";
+  CHAT.progressState = window.RebotChatContext
+    ? window.RebotChatContext.createProgressState()
+    : { completed: [], unresolvedFailures: [] };
+  chatLog.innerHTML = "";
+  if (chatText) chatText.value = "";
+  try { localStorage.removeItem(CHAT_STORAGE_KEY); } catch (_err) {}
+  RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
+  RebotTrace.trace("session_start", { page: location.pathname, reset: true });
+  updateSendButton();
+  if (chatText) chatText.focus();
+}
 
 function countFrames(messages) {
   return window.RebotChatContext
@@ -1512,6 +1635,7 @@ function compactHistory(targetTokens, reason) {
       + res.droppedMessages + " message(s)"
       + (res.shrunkTools ? ", shrunk " + res.shrunkTools + " tool result(s)" : ""));
   }
+  if (res.changed) scheduleSaveChat();
   return res.changed;
 }
 
@@ -1534,27 +1658,43 @@ const ICON_SEND = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" '
 const ICON_STOP = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" '
   + 'aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
 
-function pushChat(kind, text) {
+function pushChat(kind, text, restoredEntry) {
   const line = document.createElement("div");
   line.className = "msg " + kind;
   const when = document.createElement("time");
-  const now = new Date();
-  when.dateTime = now.toISOString();
-  when.textContent = now.toLocaleTimeString([], { hour12: false });
+  const stamp = (restoredEntry && restoredEntry.timeIso) ? new Date(restoredEntry.timeIso) : new Date();
+  const validDate = Number.isNaN(stamp.getTime()) ? new Date() : stamp;
+  when.dateTime = validDate.toISOString();
+  when.textContent = validDate.toLocaleTimeString([], { hour12: false });
   const body = document.createElement("span");
   body.className = "text";
   body.textContent = text;
   line.append(when, body);
   chatLog.appendChild(line);
   chatLog.scrollTop = chatLog.scrollHeight;
+  if (kind !== "thinking") {
+    const entry = restoredEntry
+      ? Object.assign({}, restoredEntry, { kind: kind, text: String(text || ""), timeIso: when.dateTime })
+      : { kind: kind, text: String(text || ""), timeIso: when.dateTime };
+    CHAT.uiLog.push(entry);
+    if (CHAT.uiLog.length > 200) CHAT.uiLog.splice(0, CHAT.uiLog.length - 200);
+    line._uiEntry = entry;
+    scheduleSaveChat();
+    updateSendButton();
+  }
   return line;
 }
 
 // Thumbs up/down beside a task's final agent reply. "Good" records the verdict
 // at once; "Bad" offers an optional note first, so a failure can say what went
 // wrong while the engineer still remembers. One feedback event per task.
-function addFeedback(line, execId, defaultSkillName) {
+function addFeedback(line, execId, defaultSkillName, restoredState) {
   if (!line || line.querySelector(".feedback")) return;
+  if (line._uiEntry) {
+    if (execId) line._uiEntry.execId = String(execId);
+    if (defaultSkillName) line._uiEntry.defaultSkillName = String(defaultSkillName).slice(0, 80);
+    scheduleSaveChat();
+  }
   const body = line.querySelector(".text") || line;
   const row = document.createElement("div");
   row.className = "feedback";
@@ -1571,7 +1711,13 @@ function addFeedback(line, execId, defaultSkillName) {
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
     saveBtn.className = "save-pill";
-    saveBtn.textContent = "Save skill";
+    if (restoredState && restoredState.skillSaved) {
+      saveBtn.textContent = "Saved ✓";
+      saveBtn.classList.add("saved");
+      saveBtn.disabled = true;
+    } else {
+      saveBtn.textContent = "Save skill";
+    }
     saveBtn.title = "Save execution " + execId + " to Library for replay & composition";
     saveBtn.addEventListener("click", () => {
       if (saveBtn.disabled || row.querySelector("input.save-name")) return;
@@ -1590,6 +1736,10 @@ function addFeedback(line, execId, defaultSkillName) {
           saveBtn.textContent = "Saved ✓";
           saveBtn.classList.add("saved");
           saveBtn.disabled = true;
+          if (line._uiEntry) {
+            line._uiEntry.skillSaved = true;
+            scheduleSaveChat();
+          }
           input.remove();
         } catch (err) {
           input.disabled = false;
@@ -1607,15 +1757,27 @@ function addFeedback(line, execId, defaultSkillName) {
   }
   body.appendChild(row);
   let settled = false;
-  function done(verdict, note, chosen) {
-    if (settled) return;
+  function applySettled(verdict, chosen) {
     settled = true;
     good.disabled = true;
     bad.disabled = true;
     chosen.classList.add("chosen");
     if (verdict === "fail") chosen.classList.add("bad");
+  }
+  if (restoredState && restoredState.verdict === "ok") {
+    applySettled("ok", good);
+  } else if (restoredState && restoredState.verdict === "fail") {
+    applySettled("fail", bad);
+  }
+  function done(verdict, note, chosen) {
+    if (settled) return;
+    applySettled(verdict, chosen);
     const input = row.querySelector("input");
     if (input) input.remove();
+    if (line._uiEntry) {
+      line._uiEntry.feedbackVerdict = verdict;
+      scheduleSaveChat();
+    }
     RebotTrace.trace("feedback", note ? { verdict: verdict, note: note } : { verdict: verdict });
   }
   good.addEventListener("click", () => done("ok", "", good));
@@ -1639,7 +1801,7 @@ function addFeedback(line, execId, defaultSkillName) {
 // by default: it is useful when a tool call looks wrong, but it is not what the
 // arm does. The endpoint has to return `reasoning_content`/`reasoning` for this
 // to have anything to show.
-function pushReasoning(text, turn) {
+function pushReasoning(text, turn, restoredEntry) {
   const line = document.createElement("div");
   line.className = "msg reasoning";
   const details = document.createElement("details");
@@ -1649,6 +1811,12 @@ function pushReasoning(text, turn) {
   details.append(summary, body);
   line.appendChild(details);
   chatLog.appendChild(line);
+  const entry = restoredEntry
+    ? Object.assign({}, restoredEntry, { kind: "reasoning", text: String(text || ""), turn: turn || 1 })
+    : { kind: "reasoning", text: String(text || ""), turn: turn || 1 };
+  CHAT.uiLog.push(entry);
+  if (CHAT.uiLog.length > 200) CHAT.uiLog.splice(0, CHAT.uiLog.length - 200);
+  line._uiEntry = entry;
   updateReasoning(line, text, turn);
   return line;
 }
@@ -1657,13 +1825,19 @@ function pushReasoning(text, turn) {
 // the transcript stays readable after it is collapsed.
 function updateReasoning(line, text, turn) {
   if (!line) return;
+  const str = String(text || "");
+  if (line._uiEntry) {
+    line._uiEntry.text = str;
+    if (turn) line._uiEntry.turn = turn;
+    scheduleSaveChat();
+  }
   const summary = line.querySelector("summary");
   const body = line.querySelector(".text");
   if (summary) {
-    summary.textContent = "Reasoning · turn " + turn + " · " + String(text || "").length
+    summary.textContent = "Reasoning · turn " + turn + " · " + str.length
       + " chars";
   }
-  if (body) body.textContent = String(text || "");
+  if (body) body.textContent = str;
   if (chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 40) {
     chatLog.scrollTop = chatLog.scrollHeight;
   }
@@ -1672,6 +1846,10 @@ function updateReasoning(line, text, turn) {
 // A tool line is rewritten in place when its result arrives, so the timestamp
 // has to survive: only the text changes.
 function setChatText(line, text) {
+  if (line && line._uiEntry) {
+    line._uiEntry.text = String(text || "");
+    scheduleSaveChat();
+  }
   const body = line && line.querySelector(".text");
   if (body) body.textContent = text;
   else if (line) line.textContent = text;
@@ -1688,6 +1866,10 @@ function updateSendButton() {
   chatSend.setAttribute("aria-label", chatSend.title);
   chatSend.disabled = busy ? !CHAT.ready : (!CHAT.ready || !chatText.value.trim());
   chatText.disabled = !CHAT.ready;
+  if (chatNewBtn) {
+    const hasChat = Boolean(CHAT.history.length || CHAT.uiLog.length || (chatText && chatText.value.trim()));
+    chatNewBtn.disabled = busy || !hasChat;
+  }
 }
 
 function setChatBusy(busy) {
@@ -3180,6 +3362,7 @@ async function runAgent() {
     CHAT.abort = null;
     setChatBusy(false);
     pruneFrames();
+    saveChatNow();
     chatText.focus();
   }
 }
@@ -3199,6 +3382,7 @@ async function sendChat() {
       width: primary ? primary.width : null, height: primary ? primary.height : null },
     primary ? primary.url : null);
   CHAT.history.push({ role: "user", content: content });
+  saveChatNow();
   await runAgent();
 }
 
@@ -3206,7 +3390,17 @@ chatSend.addEventListener("click", () => {
   if (CHAT.busy) stopAgent();
   else sendChat();
 });
-chatText.addEventListener("input", updateSendButton);
+if (chatNewBtn) {
+  chatNewBtn.addEventListener("click", resetChatSession);
+}
+chatText.addEventListener("input", () => {
+  updateSendButton();
+  scheduleSaveChat();
+});
+window.addEventListener("beforeunload", () => {
+  saveChatNow();
+  saveLibraryDraft();
+});
 chatText.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
@@ -4118,6 +4312,57 @@ async function toolRunLibraryItem(args) {
   return data;
 }
 
+const LIB_DRAFT_STORAGE_KEY = "rebot.library.draft.v1";
+
+function saveLibraryDraft() {
+  const tabLib = $("#tabLibrary");
+  const tab = (tabLib && tabLib.classList.contains("on")) ? "library" : "agent";
+  const nameEl = $("#taskNameInput");
+  const modeEl = $("#taskModeSelect");
+  const stopEl = $("#taskStopOnErr");
+  const payload = {
+    version: 1,
+    tab: tab,
+    name: nameEl ? String(nameEl.value || "").slice(0, 120) : "",
+    mode: modeEl && modeEl.value === "chained" ? "chained" : "sequential",
+    stopOnError: stopEl ? Boolean(stopEl.checked) : true,
+    draftSteps: (LIB.draftSteps || []).slice(0, 20).map((s) => ({
+      skill_id: String(s.skill_id || ""),
+      repeat: Math.max(1, Math.min(20, parseInt(s.repeat, 10) || 1)),
+      on_fail: s.on_fail || "stop",
+    })).filter((s) => s.skill_id),
+  };
+  try {
+    localStorage.setItem(LIB_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+  } catch (_err) {}
+}
+
+function restoreLibraryDraft() {
+  let raw = "";
+  try { raw = localStorage.getItem(LIB_DRAFT_STORAGE_KEY) || ""; } catch (_err) { return "agent"; }
+  if (!raw) return "agent";
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch (_err) { return "agent"; }
+  if (!parsed || typeof parsed !== "object") return "agent";
+  const nameEl = $("#taskNameInput");
+  const modeEl = $("#taskModeSelect");
+  const stopEl = $("#taskStopOnErr");
+  if (nameEl && typeof parsed.name === "string") nameEl.value = parsed.name;
+  if (modeEl && (parsed.mode === "sequential" || parsed.mode === "chained")) modeEl.value = parsed.mode;
+  if (stopEl && typeof parsed.stopOnError === "boolean") stopEl.checked = parsed.stopOnError;
+  if (Array.isArray(parsed.draftSteps)) {
+    LIB.draftSteps = parsed.draftSteps
+      .filter((s) => s && typeof s.skill_id === "string" && s.skill_id)
+      .slice(0, 20)
+      .map((s) => ({
+        skill_id: s.skill_id,
+        repeat: Math.max(1, Math.min(20, parseInt(s.repeat, 10) || 1)),
+        on_fail: s.on_fail || "stop",
+      }));
+  }
+  return parsed.tab === "library" ? "library" : "agent";
+}
+
 function renderTaskComposer() {
   const box = $("#taskStepsList");
   if (!box) return;
@@ -4144,6 +4389,7 @@ function renderTaskComposer() {
     rep.title = "Repeat count";
     rep.addEventListener("change", () => {
       step.repeat = Math.max(1, Math.min(20, parseInt(rep.value, 10) || 1));
+      saveLibraryDraft();
     });
     const up = document.createElement("button");
     up.type = "button";
@@ -4154,6 +4400,7 @@ function renderTaskComposer() {
       LIB.draftSteps[idx - 1] = step;
       LIB.draftSteps[idx] = tmp;
       renderTaskComposer();
+      saveLibraryDraft();
     });
     const dn = document.createElement("button");
     dn.type = "button";
@@ -4164,6 +4411,7 @@ function renderTaskComposer() {
       LIB.draftSteps[idx + 1] = step;
       LIB.draftSteps[idx] = tmp;
       renderTaskComposer();
+      saveLibraryDraft();
     });
     const rm = document.createElement("button");
     rm.type = "button";
@@ -4171,6 +4419,7 @@ function renderTaskComposer() {
     rm.addEventListener("click", () => {
       LIB.draftSteps.splice(idx, 1);
       renderTaskComposer();
+      saveLibraryDraft();
     });
     row.append(lbl, rep, up, dn, rm);
     box.appendChild(row);
@@ -4247,6 +4496,7 @@ function renderLibrary() {
         bAdd.addEventListener("click", () => {
           LIB.draftSteps.push({ skill_id: sk.skill_id, repeat: 1, on_fail: "stop" });
           renderTaskComposer();
+          saveLibraryDraft();
         });
         const bDel = document.createElement("button");
         bDel.type = "button";
@@ -4326,17 +4576,21 @@ function initLibraryUI() {
   const tabLib = $("#tabLibrary");
   const libPanel = $("#libraryPanel");
   const chatInputBar = $("#chatInputBar");
-  const selectTab = (which) => {
+  const selectTab = (which, skipSave) => {
     const isLib = which === "library";
     if (tabAgent) { tabAgent.classList.toggle("on", !isLib); tabAgent.setAttribute("aria-selected", String(!isLib)); }
     if (tabLib) { tabLib.classList.toggle("on", isLib); tabLib.setAttribute("aria-selected", String(isLib)); }
     if (chatLog) chatLog.hidden = isLib;
     if (chatInputBar) chatInputBar.hidden = isLib;
     if (libPanel) libPanel.hidden = !isLib;
+    if (!skipSave) saveLibraryDraft();
     if (isLib) fetchLibrary();
   };
   if (tabAgent) tabAgent.addEventListener("click", () => selectTab("agent"));
   if (tabLib) tabLib.addEventListener("click", () => selectTab("library"));
+  if ($("#taskNameInput")) $("#taskNameInput").addEventListener("input", saveLibraryDraft);
+  if ($("#taskModeSelect")) $("#taskModeSelect").addEventListener("change", saveLibraryDraft);
+  if ($("#taskStopOnErr")) $("#taskStopOnErr").addEventListener("change", saveLibraryDraft);
   if ($("#libRefreshBtn")) $("#libRefreshBtn").addEventListener("click", () => fetchLibrary());
   if ($("#libStopBtn")) {
     $("#libStopBtn").addEventListener("click", async () => {
@@ -4349,6 +4603,7 @@ function initLibraryUI() {
     $("#taskClearBtn").addEventListener("click", () => {
       LIB.draftSteps = [];
       renderTaskComposer();
+      saveLibraryDraft();
     });
   }
   if ($("#taskSaveBtn")) {
@@ -4370,6 +4625,7 @@ function initLibraryUI() {
       }
       $("#taskNameInput").value = "";
       LIB.draftSteps = [];
+      saveLibraryDraft();
       setLibRunStatus("Saved task '" + data.task.name + "'", "good", false);
       await fetchLibrary();
     });
@@ -4387,12 +4643,16 @@ function initLibraryUI() {
       }
     });
   }
-  fetchLibrary();
+  const initialTab = restoreLibraryDraft();
+  renderTaskComposer();
+  selectTab(initialTab, true);
+  if (initialTab !== "library") fetchLibrary();
 }
 
 initToken();
+restoreChatState();
 RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
-RebotTrace.trace("session_start", { page: location.pathname });
+RebotTrace.trace("session_start", { page: location.pathname, restored: CHAT.history.length > 0 });
 applyTapMode();
 applyFusedMode();
 renderAgent();

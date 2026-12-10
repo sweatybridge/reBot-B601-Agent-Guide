@@ -196,4 +196,74 @@ function makeToolPair(id, name, resultObj, argsObj = {}) {
   assert.ok(note.includes("executed (effect: supported)"));
 }
 
-console.log("chat-context tests OK (6/6)");
+// 6. Persistence serialization strips base64 data frames, repairs dangling tool calls
+//    from mid-turn page refresh, enforces byte caps, and preserves UI log metadata.
+{
+  const liveHistory = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Pick up the red fish" },
+        { type: "image_url", image_url: { url: "data:image/jpeg;base64," + "A".repeat(20000) } },
+      ],
+    },
+    ...makeToolPair("t1", "move_arm", { ok: true, executed: true }, { execute: true }),
+    // Simulate mid-turn refresh where assistant emitted a tool call with no tool reply yet
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "t2", type: "function", function: { name: "capture_view", arguments: "{}" } }],
+    },
+  ];
+  const saved = ctx.serializeHistoryForStorage(liveHistory, { maxBytes: 50000 });
+  // Original in-memory liveHistory frame must NOT be mutated
+  assert.ok(liveHistory[0].content[1].image_url.url.startsWith("data:image/jpeg"));
+  // Saved copy strips base64 data frame and repairs dangling tool call t2
+  assert.equal(saved[0].content[1].type, "text");
+  assert.equal(saved[saved.length - 1].role, "tool");
+  assert.equal(saved[saved.length - 1].tool_call_id, "t2");
+  assert.equal(JSON.parse(saved[saved.length - 1].content).ok, false);
+
+  // Restore drops orphaned leading tool results and malformed entries
+  const restored = ctx.restoreHistoryFromStorage([
+    { role: "tool", tool_call_id: "orphan", content: "{}" },
+    { role: "bogus", content: "nope" },
+    ...saved,
+  ]);
+  assert.equal(restored[0].role, "user");
+  assert.equal(restored[restored.length - 1].tool_call_id, "t2");
+
+  // Byte-cap trimming drops oldest atomic units cleanly without stranding tool replies
+  const bigHistory = [
+    { role: "user", content: "Old task " + "z".repeat(6000) },
+    ...makeToolPair("old1", "pixel_to_arm", { ok: true, pad: "p".repeat(6000) }),
+    { role: "user", content: "Recent task" },
+    { role: "assistant", content: "All done." },
+  ];
+  const trimmed = ctx.serializeHistoryForStorage(bigHistory, { maxBytes: 8192 });
+  assert.equal(trimmed[0].role, "user");
+  assert.equal(trimmed[trimmed.length - 1].content, "All done.");
+
+  // UI log sanitization drops ephemeral thinking/invalid kinds & preserves feedback/save state
+  const ui = ctx.sanitizeUiLog([
+    { kind: "thinking", text: "thinking..." },
+    { kind: "user", text: "Move duck", timeIso: "2026-12-10T05:00:00.000Z" },
+    {
+      kind: "agent",
+      text: "Done.",
+      timeIso: "2026-12-10T05:00:05.000Z",
+      execId: "20261210T050004Z-abcdef",
+      defaultSkillName: "Move duck",
+      feedbackVerdict: "ok",
+      skillSaved: true,
+    },
+    { kind: "reasoning", text: "step 1", turn: 2 },
+  ]);
+  assert.equal(ui.length, 3);
+  assert.equal(ui[1].execId, "20261210T050004Z-abcdef");
+  assert.equal(ui[1].feedbackVerdict, "ok");
+  assert.equal(ui[1].skillSaved, true);
+  assert.equal(ui[2].turn, 2);
+}
+
+console.log("chat-context tests OK (7/7)");
