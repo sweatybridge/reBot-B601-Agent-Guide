@@ -104,15 +104,16 @@
     const parsedArgs = typeof rawArgs === "string"
       ? safeParseJson(rawArgs)
       : (rawArgs && typeof rawArgs === "object" ? rawArgs : null);
+    const isPhysTool = name === "move_arm" || name === "run_library_item";
     if (!parsed || typeof parsed !== "object") {
-      const requestedExec = name === "move_arm" && Boolean(parsedArgs && parsedArgs.execute === true);
+      const requestedExec = isPhysTool && Boolean(parsedArgs && parsedArgs.execute === true);
       return { ok: true, isExecution: requestedExec, label: name || "tool", effectStatus: "" };
     }
     const effectStatus = parsed.effect && typeof parsed.effect === "object"
       ? String(parsed.effect.status || "") : "";
-    // A physical turn is strictly a move_arm(execute=true) execution (not planning,
-    // not read-only localization/capture, and not a pre-motion `adjusted: true` plan tweak).
-    const isExecution = name === "move_arm" && parsed.adjusted !== true && (
+    // A physical turn is strictly a move_arm(execute=true) or run_library_item(..., execute=true)
+    // execution (not planning, not read-only localization/capture, and not a pre-motion `adjusted: true`).
+    const isExecution = isPhysTool && parsed.adjusted !== true && (
       Boolean(parsedArgs && parsedArgs.execute === true)
       || Boolean(parsed.executed || parsed.grasp_missed || parsed.stopped || effectStatus)
     );

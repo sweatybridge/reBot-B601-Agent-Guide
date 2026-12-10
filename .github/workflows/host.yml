@@ -108,5 +108,7 @@ jobs:
         run: node tests/test_chat_context.mjs
       - name: Run P0/P1 hardening unit tests
         run: python tests/test_hflow_hardening.py
+      - name: Run saved library unit tests
+        run: python tests/test_library.py
       - name: Run the offline selftest
         run: python tests/selftest.py

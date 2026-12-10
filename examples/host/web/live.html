@@ -203,6 +203,60 @@
   #chatSend.stop { background: #1b2027; border-color: #7a3b3b; color: #ff6b6b; }
   #chatSend:disabled { opacity: .4; cursor: default; border-color: #262c34;
     background: #1b2027; color: #9aa4b2; }
+  /* Sidebar Agent | Library tabs & Library panel */
+  .side-tabs { display: inline-flex; background: #0d1116; border: 1px solid #262c34;
+    border-radius: 999px; padding: 2px; gap: 2px; }
+  .side-tabs button { font: inherit; font-size: 11.5px; font-weight: 600; padding: 3px 10px;
+    border: 0; border-radius: 999px; background: transparent; color: #9aa4b2; cursor: pointer; }
+  .side-tabs button.on { background: #1f2b3a; color: #e8eaed; }
+  #libraryPanel { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 12px; font-size: 12.5px; }
+  #libraryPanel[hidden], #chatLog[hidden], .chat-input[hidden] { display: none; }
+  .lib-sec-head { display: flex; align-items: center; justify-content: space-between;
+    color: #9aa4b2; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .lib-list { display: flex; flex-direction: column; gap: 6px; }
+  .lib-empty { color: #626d7d; font-size: 12px; padding: 6px 2px; }
+  .lib-card { background: #151a21; border: 1px solid #262c34; border-radius: 10px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+  .lib-card-top { display: flex; gap: 8px; align-items: flex-start; }
+  .lib-thumb { width: 48px; height: 36px; object-fit: cover; border-radius: 6px;
+    border: 1px solid #262c34; background: #0d1116; flex: 0 0 auto; }
+  .lib-info { flex: 1 1 auto; min-width: 0; }
+  .lib-name { font-weight: 600; color: #e8eaed; font-size: 12.5px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lib-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+  .lib-pill { font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
+    background: #0d1116; border: 1px solid #2b323c; color: #9aa4b2; }
+  .lib-pill.warn { border-color: #8c6222; color: #f6c465; }
+  .lib-pill.good { border-color: #246648; color: #45c98a; }
+  .lib-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+  .lib-actions button, .lib-composer button { font: inherit; font-size: 11px; font-weight: 600;
+    padding: 3px 8px; border-radius: 7px; border: 1px solid #2b3644; background: #12171e;
+    color: #c7d0dc; cursor: pointer; }
+  .lib-actions button:hover, .lib-composer button:hover { border-color: #4ea1ff; color: #4ea1ff; }
+  .lib-actions button.primary, .lib-composer button.primary {
+    background: #1b2f47; border-color: #4ea1ff; color: #bfe0ff; }
+  .lib-actions button.danger { border-color: #5c2a2a; color: #ff8a8a; }
+  .lib-composer { background: #12171e; border: 1px dashed #2b3644; border-radius: 10px;
+    padding: 9px 10px; display: flex; flex-direction: column; gap: 7px; }
+  .lib-composer input[type="text"], .lib-composer select { font: inherit; font-size: 12px;
+    padding: 5px 8px; border-radius: 7px; border: 1px solid #262c34; background: #0d1116;
+    color: #e8eaed; min-width: 0; }
+  .lib-composer-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .lib-step { display: flex; align-items: center; gap: 5px; background: #171c23;
+    border: 1px solid #262c34; border-radius: 7px; padding: 4px 7px; font-size: 11.5px; }
+  .lib-step span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; }
+  .lib-step input[type="number"] { width: 42px; font: inherit; font-size: 11px; padding: 2px 4px;
+    border-radius: 5px; border: 1px solid #262c34; background: #0d1116; color: #e8eaed; }
+  .lib-status { font-size: 11.5px; color: #9aa4b2; padding: 6px 8px; border-radius: 8px;
+    background: #141a22; border: 1px solid #262c34; display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; }
+  .lib-status[hidden] { display: none; }
+  .lib-status.good { border-color: #246648; color: #45c98a; }
+  .lib-status.bad { border-color: #6b2b2b; color: #ff9b9b; }
+  .feedback button.save-pill { border-color: #2c4a6b; color: #8fc5ff; }
+  .feedback button.save-pill.saved { border-color: #246648; color: #45c98a; }
   @media (max-width: 980px) {
     body { flex-direction: column; }
     #chat { flex: 0 0 45%; border-left: 0; border-top: 1px solid #262c34; }
@@ -295,17 +349,59 @@
   <button class="primary" id="connect" type="button">Connect</button>
   <button id="move" class="primary" type="button" hidden>Move arm</button>
   <button id="undo" type="button" hidden>Undo</button>
+  <button id="saveSkillFooter" type="button" hidden title="Save the last successful execution as a reusable skill">Save skill</button>
   <button id="viaMode" type="button" hidden>Via: off</button>
   <button id="clear" type="button" hidden disabled>Clear</button>
 </footer>
 </div>
-<aside id="chat" aria-label="Agent chat">
+<aside id="chat" aria-label="Agent chat and saved library">
   <div class="chat-head">
-    <strong>Agent</strong>
+    <span class="side-tabs" role="tablist" aria-label="Sidebar mode">
+      <button type="button" id="tabAgent" class="on" role="tab" aria-selected="true">Agent</button>
+      <button type="button" id="tabLibrary" role="tab" aria-selected="false">Library <small id="libCount"></small></button>
+    </span>
     <span id="chatModel">checking the host…</span>
   </div>
   <div id="chatLog" role="log" aria-live="polite"></div>
-  <div class="chat-input">
+  <div id="libraryPanel" hidden>
+    <div id="libRunStatus" class="lib-status" hidden>
+      <span id="libRunText"></span>
+      <button type="button" id="libStopBtn" class="danger">Stop</button>
+    </div>
+    <div>
+      <div class="lib-sec-head">
+        <span>Saved Skills</span>
+        <button type="button" id="libRefreshBtn" style="font-size:10.5px;padding:1px 6px;border-radius:6px;border:1px solid #2b3644;background:#12171e;color:#9aa4b2;cursor:pointer;">↻</button>
+      </div>
+      <div id="libSkillsList" class="lib-list"></div>
+    </div>
+    <div class="lib-composer">
+      <div class="lib-sec-head"><span>Compose Task</span></div>
+      <div class="lib-composer-row">
+        <input type="text" id="taskNameInput" placeholder="Task name (e.g. Clear table)" style="flex:1 1 130px;">
+        <select id="taskModeSelect" title="Sequential re-plans each skill cleanly; Chained fuses compatible skills into one trajectory">
+          <option value="sequential">Sequential</option>
+          <option value="chained">Chained</option>
+        </select>
+      </div>
+      <div id="taskStepsList" class="lib-list"></div>
+      <div class="lib-composer-row">
+        <label style="font-size:11px;color:#9aa4b2;display:inline-flex;align-items:center;gap:4px;">
+          <input type="checkbox" id="taskStopOnErr" checked> Stop on miss
+        </label>
+        <span style="margin-left:auto;display:inline-flex;gap:5px;">
+          <button type="button" id="taskPreviewBtn">Preview</button>
+          <button type="button" id="taskSaveBtn" class="primary">Save task</button>
+          <button type="button" id="taskClearBtn">Clear</button>
+        </span>
+      </div>
+    </div>
+    <div>
+      <div class="lib-sec-head"><span>Saved Tasks</span></div>
+      <div id="libTasksList" class="lib-list"></div>
+    </div>
+  </div>
+  <div class="chat-input" id="chatInputBar">
     <textarea id="chatText" rows="2" placeholder="Move the soft toy next to the water bottle"
               aria-label="Message the agent"></textarea>
     <button id="chatSend" type="button" aria-label="Send" title="Send"></button>
@@ -1132,6 +1228,11 @@ async function runSequence(execute, options) {
     result.executed = true;
     result.effect = effect;
     result.grasp_verification = body.grasp_verification || null;
+    if (plan.id) {
+      state.lastExecId = plan.id;
+      const saveBtn = $("#saveSkillFooter");
+      if (saveBtn) saveBtn.hidden = false;
+    }
     return result;
   } catch (error) {
     status((reverse ? "undo failed: " : "sequence failed: ") + error.message, "bad");
@@ -1316,6 +1417,30 @@ const AGENT_TOOLS = [
       parameters: { type: "object", properties: {}, additionalProperties: false },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "list_library",
+      description: "List saved execution skills and composed multi-step tasks in the library (their IDs, names, marker counts, tool_axis, rig_match, and pass rates).",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_library_item",
+      description: "Replay a saved skill or composed task by ID or name. execute=false re-plans without moving the arm; execute=true moves the arm through the live safety gates and returns execution results.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["skill", "task"], description: "'skill' or 'task'" },
+          id_or_name: { type: "string", description: "Saved skill/task ID or exact name" },
+          execute: { type: "boolean", description: "false to dry-run plan only; true to move the arm" },
+        },
+        required: ["kind", "id_or_name", "execute"],
+      },
+    },
+  },
 ];
 
 // One id per page load, in the capture format (UTCstamp-hex6): captures,
@@ -1428,7 +1553,7 @@ function pushChat(kind, text) {
 // Thumbs up/down beside a task's final agent reply. "Good" records the verdict
 // at once; "Bad" offers an optional note first, so a failure can say what went
 // wrong while the engineer still remembers. One feedback event per task.
-function addFeedback(line) {
+function addFeedback(line, execId, defaultSkillName) {
   if (!line || line.querySelector(".feedback")) return;
   const body = line.querySelector(".text") || line;
   const row = document.createElement("div");
@@ -1442,6 +1567,44 @@ function addFeedback(line) {
   bad.textContent = "Bad";
   bad.setAttribute("aria-label", "This reply was bad");
   row.append(good, bad);
+  if (execId) {
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "save-pill";
+    saveBtn.textContent = "Save skill";
+    saveBtn.title = "Save execution " + execId + " to Library for replay & composition";
+    saveBtn.addEventListener("click", () => {
+      if (saveBtn.disabled || row.querySelector("input.save-name")) return;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "save-name";
+      input.value = String(defaultSkillName || "").slice(0, 60);
+      input.placeholder = "skill name (Enter to save)";
+      row.appendChild(input);
+      const commit = async () => {
+        const nm = input.value.trim();
+        if (!nm) { input.remove(); return; }
+        input.disabled = true;
+        try {
+          await saveExecutionAsSkill(execId, nm);
+          saveBtn.textContent = "Saved ✓";
+          saveBtn.classList.add("saved");
+          saveBtn.disabled = true;
+          input.remove();
+        } catch (err) {
+          input.disabled = false;
+          pushChat("error", "save skill failed: " + err.message);
+        }
+      };
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") { event.preventDefault(); commit(); }
+        else if (event.key === "Escape") { input.remove(); }
+      });
+      input.focus();
+      input.select();
+    });
+    row.appendChild(saveBtn);
+  }
   body.appendChild(row);
   let settled = false;
   function done(verdict, note, chosen) {
@@ -1580,6 +1743,8 @@ function systemPrompt() {
     "- clear_markers(): drop the queued targets.",
     "- move_arm(execute): plan the markers; execute=false plans without moving. execute=true moves the arm and returns visual effect verification (effect.status: supported | contradicted | unknown). On a reachable-advice refusal, may return adjusted: true with advice and adjusted_pixel after updating the queued marker or gripper mode in place.",
     "- capture_view(): get fresh camera frame(s) (Cam 1 and Cam 2 when connected, with pixel grids and queued marker pins), delivered in the next user message.",
+    "- list_library(): inspect saved reusable skills and composed multi-step tasks (names, IDs, rig_match, pass rates).",
+    "- run_library_item(kind, id_or_name, execute): dry-run (execute=false) or execute (execute=true) a saved skill or composed task; combine with capture_view() between saved skills when visual checks are needed.",
     "",
     "Grasping, geometry & closed-loop rules:",
     ...(hasDual ? [
@@ -1838,6 +2003,8 @@ const TOOL_ALLOWED_ARGS = {
   clear_markers: [],
   move_arm: ["execute"],
   capture_view: [],
+  list_library: [],
+  run_library_item: ["kind", "id_or_name", "execute", "stop_on_contradicted"],
 };
 
 function checkAllowedArgs(name, args) {
@@ -2492,6 +2659,8 @@ async function runToolDispatch(name, args) {
     case "move_arm": return toolMoveArm(args);
     case "capture_view":
       return { ok: true, note: "fresh camera frame(s) arrive in the next user message" };
+    case "list_library": return toolListLibrary();
+    case "run_library_item": return toolRunLibraryItem(args);
     default:
       return { ok: false, error: "no such tool: " + name };
   }
@@ -2700,8 +2869,19 @@ async function runAgent() {
   let consecutiveRetryTurns = 0;
   let consecutiveExecFailures = 0;
   let lastReadSig = "";
+  let lastExecId = null;
   let step = 0;
   let trippedReason = "";
+  const activePromptMsg = CHAT.history.slice().reverse().find((m) =>
+    window.RebotChatContext ? window.RebotChatContext.isRealUserTurn(m) : (m && m.role === "user")
+  );
+  const activePromptText = activePromptMsg
+    ? (typeof activePromptMsg.content === "string"
+      ? activePromptMsg.content
+      : (Array.isArray(activePromptMsg.content)
+        ? ((activePromptMsg.content.find((p) => p && p.type === "text") || {}).text || "")
+        : ""))
+    : "";
   const MAX_STEP_RETRIES = 2;
   const MAX_CONSECUTIVE_RETRY_TURNS = 4;
   // Last-resort physical-execution backstop only: tracks consecutive failed
@@ -2882,7 +3062,7 @@ async function runAgent() {
       if (!rawCalls.length) {
         RebotTrace.trace("task_end", { final_text: contentText, turns: step + 1,
                                        exhausted: false });
-        addFeedback(draft.contentLine);
+        addFeedback(draft.contentLine, lastExecId, activePromptText);
         return;
       }
 
@@ -2935,6 +3115,7 @@ async function runAgent() {
           };
         if (outcome.isExecution) {
           if (outcome.ok) {
+            if (result && result.plan_id) lastExecId = result.plan_id;
             consecutiveExecFailures = 0;
             if (CHAT.progressState && CHAT.progressState.unresolvedFailures.length) {
               CHAT.progressState.unresolvedFailures = [];
@@ -2978,7 +3159,7 @@ async function runAgent() {
       RebotTrace.trace("task_end", { final_text: (last && last.content) || "",
                                      turns: step + 1, exhausted: true, reason: trippedReason });
       const agentLines = chatLog.querySelectorAll(".msg.agent");
-      addFeedback(agentLines[agentLines.length - 1]);
+      addFeedback(agentLines[agentLines.length - 1], lastExecId, activePromptText);
       pushChat("meta", trippedReason);
     }
   } catch (error) {
@@ -3694,12 +3875,528 @@ async function heightmapPollLoop() {
   setTimeout(heightmapPollLoop, 850);
 }
 
+/* -------------------------------------------------------------- library */
+const LIB = {
+  skills: [],
+  tasks: [],
+  draftSteps: [],
+  runningAbort: null,
+};
+
+async function fetchLibrary() {
+  try {
+    const [sResp, tResp] = await Promise.all([api("/library/skills"), api("/library/tasks")]);
+    const sData = sResp.ok ? await sResp.json() : { skills: [] };
+    const tData = tResp.ok ? await tResp.json() : { tasks: [] };
+    LIB.skills = Array.isArray(sData.skills) ? sData.skills : [];
+    LIB.tasks = Array.isArray(tData.tasks) ? tData.tasks : [];
+    renderLibrary();
+  } catch (_err) {
+    // Host offline or older server; keep empty state silently.
+  }
+}
+
+async function saveExecutionAsSkill(execId, name, description) {
+  const payload = { exec_id: execId, name: name, description: description || "" };
+  const frame = grabSmallRawFrame("cam1", 480) || grabSmallRawFrame("cam2", 480);
+  if (frame && frame.url) payload.thumbnail_b64 = frame.url;
+  const resp = await api("/library/skills", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || ("save failed: " + resp.status));
+  }
+  status("saved skill '" + data.skill.name + "'", "good");
+  await fetchLibrary();
+  return data.skill;
+}
+
+function setLibRunStatus(text, kind, showStop) {
+  const box = $("#libRunStatus");
+  const label = $("#libRunText");
+  const stopBtn = $("#libStopBtn");
+  if (!box || !label) return;
+  if (!text) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.className = "lib-status" + (kind ? " " + kind : "");
+  label.textContent = text;
+  if (stopBtn) stopBtn.hidden = !showStop;
+}
+
+function previewTargetsOnStage(targets, options) {
+  ensureMarkersMode();
+  markersOverlay.clear();
+  if (options && options.tool_axis) {
+    const wantTopDown = options.tool_axis === "x+";
+    if (Boolean(state.topDown) !== wantTopDown) {
+      state.topDown = wantTopDown;
+      if (typeof renderArmMenu === "function") renderArmMenu();
+    }
+  }
+  for (const tgt of targets || []) {
+    const tip = tgt.tip || tgt.point;
+    if (!Array.isArray(tip) || tip.length !== 3) continue;
+    const meta = {};
+    if (tgt.action) meta.action = tgt.action;
+    if (tgt.yaw_deg !== undefined) meta.yaw_deg = tgt.yaw_deg;
+    if (tgt.close_width_mm !== undefined) meta.close_width_mm = tgt.close_width_mm;
+    const placed = markersOverlay.addTip(tip, meta, Array.isArray(tgt.pixel) ? tgt.pixel : null);
+    if (placed && placed.ok && Array.isArray(tgt.via)) {
+      for (const vp of tgt.via) {
+        if (Array.isArray(vp) && vp.length === 3) markersOverlay.addViaTip(vp, null);
+      }
+    }
+  }
+  markersOverlay.redraw();
+  status("previewing " + markersOverlay.count + " saved target(s) on live view", "good");
+}
+
+function previewSkill(skill) {
+  const spec = skill && skill.spec ? skill.spec : {};
+  previewTargetsOnStage(spec.targets || [], spec.options || {});
+}
+
+function previewSteps(steps) {
+  const byId = new Map(LIB.skills.map((s) => [s.skill_id, s]));
+  const combined = [];
+  let firstOpts = {};
+  for (const step of steps || []) {
+    const sk = byId.get(step.skill_id);
+    if (!sk || !sk.spec) continue;
+    if (!firstOpts.tool_axis && sk.spec.options) firstOpts = sk.spec.options;
+    const rep = Math.max(1, Number(step.repeat) || 1);
+    for (let r = 0; r < rep; r += 1) {
+      for (const t of sk.spec.targets || []) combined.push(t);
+    }
+  }
+  previewTargetsOnStage(combined, firstOpts);
+}
+
+async function replaySkill(skill, execute) {
+  setLibRunStatus((execute ? "Running " : "Planning ") + skill.name + "…", "", Boolean(execute));
+  try {
+    const resp = await api("/library/skills/" + encodeURIComponent(skill.skill_id) + "/replay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ execute: Boolean(execute) }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || ("replay failed: " + resp.status));
+    }
+    const eff = data.effect && data.effect.status ? " · effect " + data.effect.status : "";
+    setLibRunStatus(
+      (data.executed ? "Finished " : "Planned ") + skill.name + eff,
+      data.effect && data.effect.status === "contradicted" ? "bad" : "good",
+      false
+    );
+    await fetchLibrary();
+    return data;
+  } catch (err) {
+    setLibRunStatus(skill.name + " failed: " + err.message, "bad", false);
+    throw err;
+  }
+}
+
+async function runSavedTask(task, execute) {
+  if (LIB.runningAbort) LIB.runningAbort.abort();
+  const ac = new AbortController();
+  LIB.runningAbort = ac;
+  const isSeqStream = task.mode === "sequential";
+  setLibRunStatus((execute ? "Starting " : "Dry-running ") + task.name + "…", "", true);
+  try {
+    const resp = await api("/library/tasks/" + encodeURIComponent(task.task_id) + "/run", {
+      method: "POST",
+      signal: ac.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ execute: Boolean(execute), stream: isSeqStream }),
+    });
+    const ctype = resp.headers.get("Content-Type") || "";
+    if (ctype.includes("text/event-stream") && resp.body && window.RebotStream) {
+      const parser = window.RebotStream.create();
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let finalPayload = null;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        for (const ev of parser.feed(dec.decode(value, { stream: true }))) {
+          if (ev.event === "step_start" && ev.data) {
+            setLibRunStatus("▶ Step " + ev.data.index + "/" + ev.data.total + ": " + ev.data.label, "", true);
+          } else if (ev.event === "step_done" && ev.data) {
+            setLibRunStatus(
+              (ev.data.ok ? "✓ " : "✗ ") + "Step " + ev.data.index + "/" + ev.data.total + ": " + ev.data.label,
+              ev.data.ok ? "good" : "bad",
+              true
+            );
+          } else if (ev.event === "done" && ev.data) {
+            finalPayload = ev.data;
+          }
+        }
+      }
+      if (finalPayload) {
+        setLibRunStatus(
+          (finalPayload.ok ? "✓ " : "✗ ") + task.name + " (" + finalPayload.completed_steps
+            + "/" + finalPayload.total_steps + " steps)",
+          finalPayload.ok ? "good" : "bad",
+          false
+        );
+      }
+      await fetchLibrary();
+      return finalPayload || { ok: true };
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || ("task run failed: " + resp.status));
+    }
+    setLibRunStatus("✓ " + task.name + " (" + task.mode + ")", "good", false);
+    await fetchLibrary();
+    return data;
+  } catch (err) {
+    if (isAbort(err)) {
+      setLibRunStatus("Stopped " + task.name, "bad", false);
+    } else {
+      setLibRunStatus(task.name + " failed: " + err.message, "bad", false);
+    }
+    throw err;
+  } finally {
+    if (LIB.runningAbort === ac) LIB.runningAbort = null;
+  }
+}
+
+async function toolListLibrary() {
+  await fetchLibrary();
+  return {
+    ok: true,
+    skills: LIB.skills.map((s) => ({
+      skill_id: s.skill_id,
+      name: s.name,
+      description: s.description,
+      target_count: s.target_count,
+      tool_axis: s.tool_axis,
+      entry: s.entry,
+      rig_match: s.rig_match,
+      run_count: s.run_count,
+      success_count: s.success_count,
+    })),
+    tasks: LIB.tasks.map((t) => ({
+      task_id: t.task_id,
+      name: t.name,
+      description: t.description,
+      mode: t.mode,
+      step_count: (t.steps || []).length,
+      run_count: t.run_count,
+      success_count: t.success_count,
+    })),
+  };
+}
+
+async function toolRunLibraryItem(args) {
+  if (!args || typeof args.execute !== "boolean") {
+    return { ok: false, error: "execute must be a boolean (true or false)" };
+  }
+  const kind = String(args.kind || "").toLowerCase();
+  const ref = String(args.id_or_name || "").trim();
+  if (!ref) return { ok: false, error: "id_or_name is required" };
+  const url = kind === "skill"
+    ? "/library/skills/" + encodeURIComponent(ref) + "/replay"
+    : (kind === "task" ? "/library/tasks/" + encodeURIComponent(ref) + "/run" : "");
+  if (!url) return { ok: false, error: "kind must be 'skill' or 'task'" };
+  const resp = await api(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ execute: args.execute === true, stream: false }),
+  });
+  const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
+  await fetchLibrary();
+  return data;
+}
+
+function renderTaskComposer() {
+  const box = $("#taskStepsList");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!LIB.draftSteps.length) {
+    const empty = document.createElement("div");
+    empty.className = "lib-empty";
+    empty.textContent = "Click '+ Task' on saved skills above to compose a multi-step task.";
+    box.appendChild(empty);
+    return;
+  }
+  const byId = new Map(LIB.skills.map((s) => [s.skill_id, s]));
+  LIB.draftSteps.forEach((step, idx) => {
+    const sk = byId.get(step.skill_id);
+    const row = document.createElement("div");
+    row.className = "lib-step";
+    const lbl = document.createElement("span");
+    lbl.textContent = (idx + 1) + ". " + (sk ? sk.name : step.skill_id);
+    const rep = document.createElement("input");
+    rep.type = "number";
+    rep.min = "1";
+    rep.max = "20";
+    rep.value = String(step.repeat || 1);
+    rep.title = "Repeat count";
+    rep.addEventListener("change", () => {
+      step.repeat = Math.max(1, Math.min(20, parseInt(rep.value, 10) || 1));
+    });
+    const up = document.createElement("button");
+    up.type = "button";
+    up.textContent = "↑";
+    up.disabled = idx === 0;
+    up.addEventListener("click", () => {
+      const tmp = LIB.draftSteps[idx - 1];
+      LIB.draftSteps[idx - 1] = step;
+      LIB.draftSteps[idx] = tmp;
+      renderTaskComposer();
+    });
+    const dn = document.createElement("button");
+    dn.type = "button";
+    dn.textContent = "↓";
+    dn.disabled = idx === LIB.draftSteps.length - 1;
+    dn.addEventListener("click", () => {
+      const tmp = LIB.draftSteps[idx + 1];
+      LIB.draftSteps[idx + 1] = step;
+      LIB.draftSteps[idx] = tmp;
+      renderTaskComposer();
+    });
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.addEventListener("click", () => {
+      LIB.draftSteps.splice(idx, 1);
+      renderTaskComposer();
+    });
+    row.append(lbl, rep, up, dn, rm);
+    box.appendChild(row);
+  });
+}
+
+function renderLibrary() {
+  const badge = $("#libCount");
+  const total = LIB.skills.length + LIB.tasks.length;
+  if (badge) badge.textContent = total ? "(" + total + ")" : "";
+
+  const sBox = $("#libSkillsList");
+  if (sBox) {
+    sBox.innerHTML = "";
+    if (!LIB.skills.length) {
+      const empty = document.createElement("div");
+      empty.className = "lib-empty";
+      empty.textContent = "No saved skills yet. Run a move and click 'Save skill'.";
+      sBox.appendChild(empty);
+    } else {
+      for (const sk of LIB.skills) {
+        const card = document.createElement("div");
+        card.className = "lib-card";
+        const top = document.createElement("div");
+        top.className = "lib-card-top";
+        if (sk.thumbnail_url) {
+          const img = document.createElement("img");
+          img.className = "lib-thumb";
+          img.src = sk.thumbnail_url;
+          img.alt = sk.name;
+          top.appendChild(img);
+        }
+        const info = document.createElement("div");
+        info.className = "lib-info";
+        const nm = document.createElement("div");
+        nm.className = "lib-name";
+        nm.textContent = sk.name;
+        const meta = document.createElement("div");
+        meta.className = "lib-meta";
+        const pAxis = document.createElement("span");
+        pAxis.className = "lib-pill";
+        pAxis.textContent = (sk.tool_axis === "x+" ? "vert" : "horiz") + " · " + sk.target_count + " pt";
+        meta.appendChild(pAxis);
+        if (sk.run_count > 0) {
+          const pRate = document.createElement("span");
+          pRate.className = "lib-pill " + (sk.success_count === sk.run_count ? "good" : "");
+          pRate.textContent = sk.success_count + "/" + sk.run_count;
+          meta.appendChild(pRate);
+        }
+        if (sk.rig_match === false) {
+          const pWarn = document.createElement("span");
+          pWarn.className = "lib-pill warn";
+          pWarn.textContent = "rig drifted";
+          pWarn.title = "Saved under a different rig calibration; preview before running";
+          meta.appendChild(pWarn);
+        }
+        info.append(nm, meta);
+        top.appendChild(info);
+
+        const acts = document.createElement("div");
+        acts.className = "lib-actions";
+        const bPrev = document.createElement("button");
+        bPrev.type = "button";
+        bPrev.textContent = "Preview";
+        bPrev.addEventListener("click", () => previewSkill(sk));
+        const bRun = document.createElement("button");
+        bRun.type = "button";
+        bRun.className = "primary";
+        bRun.textContent = "Run";
+        bRun.addEventListener("click", () => replaySkill(sk, true).catch(() => {}));
+        const bAdd = document.createElement("button");
+        bAdd.type = "button";
+        bAdd.textContent = "+ Task";
+        bAdd.addEventListener("click", () => {
+          LIB.draftSteps.push({ skill_id: sk.skill_id, repeat: 1, on_fail: "stop" });
+          renderTaskComposer();
+        });
+        const bDel = document.createElement("button");
+        bDel.type = "button";
+        bDel.className = "danger";
+        bDel.textContent = "×";
+        bDel.title = "Delete skill";
+        bDel.addEventListener("click", async () => {
+          const r = await api("/library/skills/" + encodeURIComponent(sk.skill_id), { method: "DELETE" });
+          if (r.ok) await fetchLibrary();
+        });
+        acts.append(bPrev, bRun, bAdd, bDel);
+        card.append(top, acts);
+        sBox.appendChild(card);
+      }
+    }
+  }
+
+  renderTaskComposer();
+
+  const tBox = $("#libTasksList");
+  if (tBox) {
+    tBox.innerHTML = "";
+    if (!LIB.tasks.length) {
+      const empty = document.createElement("div");
+      empty.className = "lib-empty";
+      empty.textContent = "No composed tasks yet.";
+      tBox.appendChild(empty);
+    } else {
+      for (const tk of LIB.tasks) {
+        const card = document.createElement("div");
+        card.className = "lib-card";
+        const nm = document.createElement("div");
+        nm.className = "lib-name";
+        nm.textContent = tk.name;
+        const meta = document.createElement("div");
+        meta.className = "lib-meta";
+        const pMode = document.createElement("span");
+        pMode.className = "lib-pill";
+        pMode.textContent = tk.mode + " · " + (tk.steps || []).length + " step(s)";
+        meta.appendChild(pMode);
+        if (tk.run_count > 0) {
+          const pRate = document.createElement("span");
+          pRate.className = "lib-pill " + (tk.success_count === tk.run_count ? "good" : "");
+          pRate.textContent = tk.success_count + "/" + tk.run_count;
+          meta.appendChild(pRate);
+        }
+        const acts = document.createElement("div");
+        acts.className = "lib-actions";
+        const bPrev = document.createElement("button");
+        bPrev.type = "button";
+        bPrev.textContent = "Preview";
+        bPrev.addEventListener("click", () => previewSteps(tk.steps || []));
+        const bRun = document.createElement("button");
+        bRun.type = "button";
+        bRun.className = "primary";
+        bRun.textContent = "Run task";
+        bRun.addEventListener("click", () => runSavedTask(tk, true).catch(() => {}));
+        const bDel = document.createElement("button");
+        bDel.type = "button";
+        bDel.className = "danger";
+        bDel.textContent = "×";
+        bDel.title = "Delete task";
+        bDel.addEventListener("click", async () => {
+          const r = await api("/library/tasks/" + encodeURIComponent(tk.task_id), { method: "DELETE" });
+          if (r.ok) await fetchLibrary();
+        });
+        acts.append(bPrev, bRun, bDel);
+        card.append(nm, meta, acts);
+        tBox.appendChild(card);
+      }
+    }
+  }
+}
+
+function initLibraryUI() {
+  const tabAgent = $("#tabAgent");
+  const tabLib = $("#tabLibrary");
+  const libPanel = $("#libraryPanel");
+  const chatInputBar = $("#chatInputBar");
+  const selectTab = (which) => {
+    const isLib = which === "library";
+    if (tabAgent) { tabAgent.classList.toggle("on", !isLib); tabAgent.setAttribute("aria-selected", String(!isLib)); }
+    if (tabLib) { tabLib.classList.toggle("on", isLib); tabLib.setAttribute("aria-selected", String(isLib)); }
+    if (chatLog) chatLog.hidden = isLib;
+    if (chatInputBar) chatInputBar.hidden = isLib;
+    if (libPanel) libPanel.hidden = !isLib;
+    if (isLib) fetchLibrary();
+  };
+  if (tabAgent) tabAgent.addEventListener("click", () => selectTab("agent"));
+  if (tabLib) tabLib.addEventListener("click", () => selectTab("library"));
+  if ($("#libRefreshBtn")) $("#libRefreshBtn").addEventListener("click", () => fetchLibrary());
+  if ($("#libStopBtn")) {
+    $("#libStopBtn").addEventListener("click", async () => {
+      if (LIB.runningAbort) LIB.runningAbort.abort();
+      await api("/stop", { method: "POST" }).catch(() => {});
+    });
+  }
+  if ($("#taskPreviewBtn")) $("#taskPreviewBtn").addEventListener("click", () => previewSteps(LIB.draftSteps));
+  if ($("#taskClearBtn")) {
+    $("#taskClearBtn").addEventListener("click", () => {
+      LIB.draftSteps = [];
+      renderTaskComposer();
+    });
+  }
+  if ($("#taskSaveBtn")) {
+    $("#taskSaveBtn").addEventListener("click", async () => {
+      const name = ($("#taskNameInput") && $("#taskNameInput").value || "").trim();
+      if (!name) { setLibRunStatus("Enter a task name first", "bad", false); return; }
+      if (!LIB.draftSteps.length) { setLibRunStatus("Add at least one skill step first", "bad", false); return; }
+      const mode = ($("#taskModeSelect") && $("#taskModeSelect").value) || "sequential";
+      const stopOnErr = Boolean($("#taskStopOnErr") && $("#taskStopOnErr").checked);
+      const resp = await api("/library/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name, mode: mode, stop_on_error: stopOnErr, steps: LIB.draftSteps }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        setLibRunStatus(data.error || ("save task failed: " + resp.status), "bad", false);
+        return;
+      }
+      $("#taskNameInput").value = "";
+      LIB.draftSteps = [];
+      setLibRunStatus("Saved task '" + data.task.name + "'", "good", false);
+      await fetchLibrary();
+    });
+  }
+  if ($("#saveSkillFooter")) {
+    $("#saveSkillFooter").addEventListener("click", async () => {
+      if (!state.lastExecId) return;
+      const name = window.prompt("Name for this saved skill:", "Skill " + state.lastExecId.slice(-6));
+      if (!name || !name.trim()) return;
+      try {
+        await saveExecutionAsSkill(state.lastExecId, name.trim());
+        selectTab("library");
+      } catch (err) {
+        status("save skill failed: " + err.message, "bad");
+      }
+    });
+  }
+  fetchLibrary();
+}
+
 initToken();
 RebotTrace.init({ session: CHAT.sessionId, token: () => state.token });
 RebotTrace.trace("session_start", { page: location.pathname });
 applyTapMode();
 applyFusedMode();
 renderAgent();
+initLibraryUI();
 healthLoop();
 if (window.RebotConfig) window.RebotConfig.load(() => state.token).catch(() => {});
 posePollLoop();

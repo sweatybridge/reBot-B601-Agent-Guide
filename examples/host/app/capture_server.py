@@ -54,6 +54,7 @@ import camera as camera_mod
 import calib as calib_mod
 import extrinsics
 import identify as identify_mod
+import library as library_mod
 import locate_target as locator
 import media_safety
 import mediamtx
@@ -1809,6 +1810,8 @@ async def handle_sequence(request: web.Request) -> web.Response:
     }
     if auto_oriented:
         resp["auto_orient"] = auto_oriented
+    if payload.get("id"):
+        _remember_plan(app, str(payload["id"]), planner_targets, plan_options)
     return web.json_response(resp)
 
 
@@ -2704,6 +2707,8 @@ async def handle_execute(request: web.Request) -> web.Response:
         }
         if gv is not None:
             resp_body["grasp_verification"] = gv
+        _remember_execution(app, plan_id, ok=executed, executed=bool(out.get("executed")),
+                            effect=effect, verdict=verdict)
         return web.json_response(resp_body, status=200 if executed else 502)
 
     # File mode / no activity service: the direct gateway path survives for
@@ -2728,6 +2733,22 @@ async def handle_execute(request: web.Request) -> web.Response:
                       ok=payload.get("ok"), executed=payload.get("executed"),
                       effect=payload.get("effect"),
                       error=payload.get("error"))
+    thumb_bytes = None
+    if prep is not None and prep.get("pre_frame_path"):
+        try:
+            p_pre = Path(prep["pre_frame_path"])
+            if p_pre.is_file():
+                thumb_bytes = p_pre.read_bytes()
+        except OSError:
+            pass
+    _remember_execution(
+        app, plan_id,
+        ok=bool(status == 200 and payload.get("ok")),
+        executed=bool(status == 200 and payload.get("ok") and payload.get("executed")),
+        effect=payload.get("effect"),
+        verdict=None,
+        thumbnail_bytes=thumb_bytes,
+    )
     if prep is not None:
         if status == 200 and payload.get("ok") and payload.get("executed"):
             task = asyncio.create_task(oracle_finish(app, prep, sid))
@@ -5020,6 +5041,743 @@ async def handle_favicon(request: web.Request) -> web.Response:
     return web.Response(status=204)
 
 
+# --------------------------------------------------------------------------- #
+# Saved Execution Library (Skills & Composed Tasks)
+# --------------------------------------------------------------------------- #
+
+def _current_rig_fingerprint(app) -> str | None:
+    rig = app.get("rig")
+    if rig is None:
+        return None
+    fp = getattr(rig, "fingerprint", None) or getattr(rig, "calib_fingerprint", None)
+    return str(fp) if fp else None
+
+
+def _remember_plan(app, plan_id: str, targets, options) -> None:
+    cache = app.get("recent_plans")
+    if cache is None:
+        return
+    cache[plan_id] = {
+        "targets": json.loads(json.dumps(targets)),
+        "options": json.loads(json.dumps(options)),
+        "rig_fingerprint": _current_rig_fingerprint(app),
+        "arm_id": app.get("arm_id", "b601"),
+    }
+    while len(cache) > 64:
+        cache.pop(next(iter(cache)))
+
+
+def _remember_execution(app, exec_id: str, *, ok: bool, executed: bool,
+                        effect=None, verdict=None, thumbnail_bytes=None) -> None:
+    cache = app.get("recent_executions")
+    if cache is None or not exec_id:
+        return
+    cache[exec_id] = {
+        "exec_id": exec_id,
+        "ok": bool(ok),
+        "executed": bool(executed),
+        "effect": effect,
+        "verdict": verdict,
+        "thumbnail_bytes": thumbnail_bytes,
+    }
+    while len(cache) > 64:
+        cache.pop(next(iter(cache)))
+
+
+def _load_execution_source(app, exec_id: str) -> dict | None:
+    """Resolve targets, options, status, and thumbnail for a past execution (RAM -> PG -> file)."""
+    rec_exec = (app.get("recent_executions") or {}).get(exec_id)
+    rec_plan = (app.get("recent_plans") or {}).get(exec_id)
+    if rec_plan is not None:
+        return {
+            "exec_id": exec_id,
+            "targets": rec_plan["targets"],
+            "options": rec_plan["options"],
+            "rig_fingerprint": rec_plan.get("rig_fingerprint"),
+            "arm_id": rec_plan.get("arm_id", app.get("arm_id", "b601")),
+            "executed": bool(rec_exec and rec_exec.get("executed")),
+            "ok": bool(rec_exec and rec_exec.get("ok")),
+            "effect": rec_exec.get("effect") if rec_exec else None,
+            "verdict": rec_exec.get("verdict") if rec_exec else None,
+            "thumbnail_bytes": rec_exec.get("thumbnail_bytes") if rec_exec else None,
+            "thumbnail_sha": None,
+        }
+
+    store = app.get("pg_store")
+    if store is not None:
+        try:
+            with store.conn() as c:
+                ex_row = c.execute(
+                    "SELECT * FROM evidence.execution WHERE exec_id=%s", (exec_id,)
+                ).fetchone()
+                plan_row = c.execute(
+                    "SELECT * FROM evidence.plan WHERE plan_id=%s", (exec_id,)
+                ).fetchone()
+                still_row = c.execute(
+                    "SELECT sha256 FROM evidence.still WHERE episode_id=%s "
+                    "ORDER BY CASE purpose WHEN 'post' THEN 0 WHEN 'pre' THEN 1 ELSE 2 END, id DESC LIMIT 1",
+                    ("exec-" + exec_id,),
+                ).fetchone()
+            if plan_row is not None:
+                plan_doc = json.loads(store.read_plan_blob(exec_id))
+                cap = plan_doc.get("capture") or {}
+                targets = cap.get("targets") or []
+                opts = {}
+                if plan_doc.get("tool_axis"):
+                    opts["tool_axis"] = plan_doc["tool_axis"]
+                if plan_doc.get("entry"):
+                    opts["entry"] = plan_doc["entry"]
+                status_str = str((ex_row or {}).get("status") or "").lower()
+                executed = ex_row is not None and status_str in ("completed", "done", "ok", "succeeded")
+                return {
+                    "exec_id": exec_id,
+                    "targets": targets,
+                    "options": opts,
+                    "rig_fingerprint": ((cap.get("rig") or {}).get("fingerprint")
+                                        or _current_rig_fingerprint(app)),
+                    "arm_id": str((ex_row or {}).get("arm_id") or plan_row.get("arm_id") or app.get("arm_id", "b601")),
+                    "executed": executed,
+                    "ok": executed,
+                    "effect": None,
+                    "verdict": None,
+                    "thumbnail_bytes": None,
+                    "thumbnail_sha": still_row["sha256"] if still_row else None,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("PG lookup for execution %s failed: %s", exec_id, exc)
+
+    # File-mode fallback: check out/<exec_id>.json + oracle/<exec_id>.json
+    out_file = Path(app["out_dir"]) / (exec_id + ".json")
+    if out_file.is_file():
+        try:
+            plan_doc = json.loads(out_file.read_text(encoding="utf-8"))
+            cap = plan_doc.get("capture") or {}
+            targets = cap.get("targets") or []
+            opts = {}
+            if plan_doc.get("tool_axis"):
+                opts["tool_axis"] = plan_doc["tool_axis"]
+            if plan_doc.get("entry"):
+                opts["entry"] = plan_doc["entry"]
+            oracle_file = Path(app["oracle_dir"]) / (exec_id + ".json")
+            oracle_doc = json.loads(oracle_file.read_text(encoding="utf-8")) if oracle_file.is_file() else None
+            executed = bool((rec_exec and rec_exec.get("executed")) or oracle_doc is not None)
+            return {
+                "exec_id": exec_id,
+                "targets": targets,
+                "options": opts,
+                "rig_fingerprint": _current_rig_fingerprint(app),
+                "arm_id": app.get("arm_id", "b601"),
+                "executed": executed,
+                "ok": executed,
+                "effect": rec_exec.get("effect") if rec_exec else None,
+                "verdict": (oracle_doc or {}).get("verdict"),
+                "thumbnail_bytes": rec_exec.get("thumbnail_bytes") if rec_exec else None,
+                "thumbnail_sha": None,
+            }
+        except (OSError, json.JSONDecodeError):
+            pass
+    return None
+
+
+async def _replay_sequence_spec(
+    app,
+    targets: list[dict],
+    options: dict,
+    *,
+    execute: bool,
+    sid: str = "",
+) -> tuple[int, dict]:
+    """Re-plan a base-frame target spec via `/plan` and optionally execute it."""
+    body = {"targets": targets, "options": dict(options or {})}
+    min_z = app["vertical_min_z"] if _is_vertical_request(app, body) else app["min_z"]
+    tips = [target_tip(t, idx) for idx, t in enumerate(targets, start=1)]
+    for idx, tip in enumerate(tips, start=1):
+        if tip[2] < min_z - 1e-9:
+            return 422, {
+                "ok": False, "stage": "target",
+                "error": "marker %d: tip z %.3f m is below minimum %.3f m" % (idx, tip[2], min_z),
+            }
+    plan_options = {
+        "tool_axis": app["tool_axis"],
+        "yaw": float(body.get("yaw", app["yaw"])),
+        "min_z": min_z,
+    }
+    plan_options.update(body.get("options") or {})
+    plan_options["min_z"] = min_z
+    planner_targets = [compact_target(tip, t) for tip, t in zip(tips, targets)]
+    lift_z = float(plan_options.pop("transit_lift_m", 0.16))
+    if (not _is_vertical_request(app, body) and lift_z > 0.0 and len(planner_targets) >= 2):
+        for idx in range(1, len(planner_targets)):
+            raw_tgt = targets[idx] if isinstance(targets[idx], dict) else {}
+            if "via" in raw_tgt:
+                continue
+            prev_act = _resolved_marker_action(targets[idx - 1], idx)
+            curr_act = _resolved_marker_action(targets[idx], idx + 1)
+            if prev_act != "grasp" or curr_act != "release":
+                continue
+            prev_tip = planner_targets[idx - 1]["tip"]
+            curr_tip = planner_targets[idx]["tip"]
+            top_z = max(float(prev_tip[2]), float(curr_tip[2]))
+            horiz = math.hypot(float(curr_tip[0]) - float(prev_tip[0]),
+                               float(curr_tip[1]) - float(prev_tip[1]))
+            if top_z < 0.14 and horiz > 0.03:
+                arch_z = round(min(0.22, max(lift_z, top_z + 0.10)), 4)
+                planner_targets[idx]["via"] = [
+                    [float(prev_tip[0]), float(prev_tip[1]), arch_z],
+                    [float(curr_tip[0]), float(curr_tip[1]), arch_z],
+                ]
+
+    p_status, plan_payload = await planner_call(app, "/plan", {
+        "targets": planner_targets,
+        "tip_offset_m": float(app["tip_m"]),
+        "gripper": "alternate",
+        "options": plan_options,
+    }, timeout=300, sid=sid)
+    if p_status != 200 or not plan_payload.get("id"):
+        return p_status, {
+            "ok": False, "stage": "plan",
+            "error": plan_payload.get("error", "replay plan failed"),
+            **({"advice": plan_payload["advice"]} if isinstance(plan_payload.get("advice"), dict) else {}),
+        }
+
+    plan_id = str(plan_payload["id"])
+    _remember_plan(app, plan_id, planner_targets, plan_options)
+    can_execute = bool(app["execute"] and plan_payload.get("execute", True))
+    if not execute:
+        return 200, {
+            "ok": True,
+            "plan": plan_payload,
+            "plan_id": plan_id,
+            "executed": False,
+            "can_execute": can_execute,
+        }
+    if not app["execute"]:
+        return 403, {
+            "ok": False, "stage": "execute", "plan_id": plan_id, "executed": False,
+            "error": "execution is disabled on this host (REBOT_EXECUTE=1 to allow it)",
+        }
+
+    workflow_url = app.get("workflow_url")
+    store = app.get("pg_store")
+    if store is not None and workflow_url and CAPTURE_ID.match(plan_id):
+        substrate_dir = str(ROOT / "substrate")
+        if substrate_dir not in sys.path:
+            sys.path.insert(0, substrate_dir)
+        import execute_workflow
+        episode = "exec-" + plan_id
+        play_timeout_s = int(float(os.environ.get("REBOT_PLAY_TIMEOUT", "900")))
+        receipt = await asyncio.to_thread(
+            execute_workflow.start_execute_workflow,
+            store, plan_id, plan_id, app.get("arm_id", "b601"), episode,
+            workflow_url, app.get("pg_workspace", "default"),
+            timeout_s=60, play_timeout_s=play_timeout_s,
+            poll_s=2, await_s=max(600, play_timeout_s + 120),
+            label="execute_oracle",
+        )
+        out = receipt.get("receipt") or {}
+        executed_ok = bool(out.get("ok")) and bool(out.get("executed"))
+        gv = (out.get("doc") or {}).get("grasp_verification")
+        effect = oracle_vision.summarize_effect(gv)
+        _remember_execution(app, plan_id, ok=executed_ok, executed=bool(out.get("executed")),
+                            effect=effect, verdict=out.get("verdict"))
+        return (200 if executed_ok else 502), {
+            "ok": executed_ok,
+            "plan": plan_payload,
+            "plan_id": plan_id,
+            "executed": bool(out.get("executed")),
+            "grasp_missed": bool(out.get("grasp_missed")),
+            "effect": effect,
+            "error": None if executed_ok else (out.get("error") or "execution failed"),
+        }
+
+    e_status, e_payload = await planner_call(app, "/execute", {"id": plan_id}, timeout=360, sid=sid)
+    executed_ok = bool(e_status == 200 and e_payload.get("ok") and e_payload.get("executed"))
+    effect = e_payload.get("effect") or oracle_vision.summarize_effect(None)
+    _remember_execution(app, plan_id, ok=executed_ok, executed=executed_ok, effect=effect)
+    return (200 if executed_ok else (e_status if e_status >= 400 else 502)), {
+        "ok": executed_ok,
+        "plan": plan_payload,
+        "plan_id": plan_id,
+        "executed": executed_ok,
+        "grasp_missed": bool(e_payload.get("grasp_missed")),
+        "effect": effect,
+        "error": None if executed_ok else (e_payload.get("error") or "execution failed"),
+    }
+
+
+async def handle_stop(request: web.Request) -> web.Response:
+    """Abort any active library task runner AND forward `/stop` to planner/edge."""
+    app = request.app
+    stop_ev = app.get("task_stop_event")
+    if stop_ev is not None:
+        stop_ev.set()
+    sid = request.headers.get("X-Rebot-Session", "")
+    status, payload = await planner_call(app, "/stop", {}, timeout=15, sid=sid)
+    return web.json_response({"ok": True, "planner_status": status, "planner": payload})
+
+
+async def handle_library_skills_list(request: web.Request) -> web.Response:
+    app = request.app
+    fp = _current_rig_fingerprint(app)
+    skills = await asyncio.to_thread(app["library"].list_skills, current_rig_fingerprint=fp)
+    return web.json_response({"ok": True, "skills": skills, "current_rig_fingerprint": fp})
+
+
+async def handle_library_skill_create(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+
+    name = str(body.get("name") or "").strip()
+    description = str(body.get("description") or "").strip()
+    tags = body.get("tags") or []
+    exec_id = str(body.get("exec_id") or "").strip() or None
+    force = bool(body.get("force", False))
+    fp = _current_rig_fingerprint(app)
+    warnings: list[str] = []
+    thumb_bytes = None
+    thumb_sha = None
+    arm_id = app.get("arm_id", "b601")
+
+    if body.get("spec") is not None:
+        spec = body["spec"]
+        if exec_id:
+            src = await asyncio.to_thread(_load_execution_source, app, exec_id)
+            if src is not None:
+                thumb_bytes = src.get("thumbnail_bytes")
+                thumb_sha = src.get("thumbnail_sha")
+                if isinstance(src.get("effect"), dict) and src["effect"].get("status") == "contradicted":
+                    warnings.append("source execution visual check was contradicted")
+    elif exec_id:
+        src = await asyncio.to_thread(_load_execution_source, app, exec_id)
+        if src is None:
+            return web.json_response(
+                {"ok": False, "error": "execution %r not found; execute a plan first" % exec_id},
+                status=404,
+            )
+        if not src.get("executed") and not force:
+            return web.json_response(
+                {"ok": False, "error": "execution %r did not complete successfully (pass force=true to override)" % exec_id},
+                status=422,
+            )
+        if not src.get("targets"):
+            return web.json_response(
+                {"ok": False, "error": "execution %r has no base-frame targets to save" % exec_id},
+                status=422,
+            )
+        if isinstance(src.get("effect"), dict) and src["effect"].get("status") == "contradicted":
+            warnings.append("source execution visual check was contradicted")
+        arm_id = src.get("arm_id", arm_id)
+        thumb_bytes = src.get("thumbnail_bytes")
+        thumb_sha = src.get("thumbnail_sha")
+        spec = library_mod.extract_skill_spec_from_record(
+            exec_id=exec_id,
+            targets=src["targets"],
+            options=src.get("options"),
+            rig_fingerprint=src.get("rig_fingerprint") or fp,
+            arm_id=arm_id,
+            effect=src.get("effect"),
+            oracle_verdict=src.get("verdict"),
+        )
+    else:
+        return web.json_response(
+            {"ok": False, "error": "provide 'exec_id' of a completed execution or explicit 'spec'"},
+            status=400,
+        )
+
+    if body.get("thumbnail_b64") and not thumb_bytes:
+        try:
+            raw_b64 = str(body["thumbnail_b64"])
+            if "," in raw_b64 and raw_b64.startswith("data:image/"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            decoded = base64.b64decode(raw_b64, validate=True)
+            vlm_boundary.sniff_image_mime(decoded)
+            thumb_bytes = decoded
+        except (ValueError, vlm_boundary.VlmBoundaryError) as exc:
+            return web.json_response({"ok": False, "error": "invalid thumbnail: %s" % exc}, status=400)
+
+    try:
+        skill = await asyncio.to_thread(
+            app["library"].create_skill,
+            name=name or (f"Skill {exec_id}" if exec_id else ""),
+            spec=spec,
+            description=description,
+            tags=tags if isinstance(tags, list) else [],
+            source_exec_id=exec_id,
+            arm_id=arm_id,
+            thumbnail_bytes=thumb_bytes,
+            thumbnail_sha=thumb_sha,
+            current_rig_fingerprint=fp,
+        )
+    except (library_mod.LibraryError, ValueError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "skill": skill, "warnings": warnings}, status=201)
+
+
+async def handle_library_skill_get(request: web.Request) -> web.Response:
+    app = request.app
+    fp = _current_rig_fingerprint(app)
+    try:
+        skill = await asyncio.to_thread(
+            app["library"].get_skill, request.match_info["id"], current_rig_fingerprint=fp
+        )
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except library_mod.LibraryError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "skill": skill})
+
+
+async def handle_library_skill_update(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    fp = _current_rig_fingerprint(app)
+    try:
+        skill = await asyncio.to_thread(
+            app["library"].update_skill, request.match_info["id"], body, current_rig_fingerprint=fp
+        )
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except (library_mod.LibraryError, ValueError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "skill": skill})
+
+
+async def handle_library_skill_delete(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        await asyncio.to_thread(app["library"].delete_skill, request.match_info["id"])
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except library_mod.LibraryError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "deleted": request.match_info["id"]})
+
+
+async def handle_library_skill_thumb(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        data = await asyncio.to_thread(app["library"].read_skill_thumbnail, request.match_info["id"])
+    except (library_mod.LibraryNotFound, library_mod.LibraryError):
+        raise web.HTTPNotFound()
+    if not data:
+        raise web.HTTPNotFound()
+    ctype, headers, _forced = safe_media_response_meta("thumb.jpg", content_type="image/jpeg")
+    return web.Response(body=data, content_type=ctype, headers=headers)
+
+
+async def handle_library_skill_replay(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        body = {}
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    execute = bool(body.get("execute", False))
+    override = body.get("override_options") if isinstance(body.get("override_options"), dict) else {}
+    sid = request.headers.get("X-Rebot-Session", "")
+    fp = _current_rig_fingerprint(app)
+    try:
+        skill = await asyncio.to_thread(
+            app["library"].resolve_by_id_or_name, "skill", request.match_info["id"],
+            current_rig_fingerprint=fp,
+        )
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except library_mod.LibraryError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    spec = skill.get("spec") or {}
+    opts = dict(spec.get("options") or {})
+    opts.update(override)
+    status, res = await _replay_sequence_spec(
+        app, list(spec.get("targets") or []), opts, execute=execute, sid=sid
+    )
+    if execute:
+        eff = res.get("effect") or {}
+        run_ok = bool(res.get("ok") and res.get("executed")
+                      and not res.get("grasp_missed")
+                      and eff.get("status") != "contradicted")
+        await asyncio.to_thread(app["library"].record_skill_run, skill["skill_id"], ok=run_ok)
+    res["skill_id"] = skill["skill_id"]
+    res["skill_name"] = skill["name"]
+    res["rig_match"] = skill["rig_match"]
+    return web.json_response(res, status=status)
+
+
+async def handle_library_tasks_list(request: web.Request) -> web.Response:
+    app = request.app
+    tasks = await asyncio.to_thread(app["library"].list_tasks)
+    return web.json_response({"ok": True, "tasks": tasks})
+
+
+async def handle_library_task_create(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    try:
+        task = await asyncio.to_thread(
+            app["library"].create_task,
+            name=str(body.get("name") or ""),
+            steps=body.get("steps") or [],
+            description=str(body.get("description") or ""),
+            mode=str(body.get("mode") or "sequential"),
+            stop_on_error=bool(body.get("stop_on_error", True)),
+        )
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except (library_mod.LibraryError, ValueError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "task": task}, status=201)
+
+
+async def handle_library_task_get(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        task = await asyncio.to_thread(app["library"].get_task, request.match_info["id"])
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except library_mod.LibraryError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "task": task})
+
+
+async def handle_library_task_update(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        raise web.HTTPBadRequest(text="body is not JSON: %s" % exc) from exc
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+    try:
+        task = await asyncio.to_thread(app["library"].update_task, request.match_info["id"], body)
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except (library_mod.LibraryError, ValueError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "task": task})
+
+
+async def handle_library_task_delete(request: web.Request) -> web.Response:
+    app = request.app
+    try:
+        await asyncio.to_thread(app["library"].delete_task, request.match_info["id"])
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except library_mod.LibraryError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "deleted": request.match_info["id"]})
+
+
+async def handle_library_task_run(request: web.Request) -> web.StreamResponse:
+    """Execute or dry-run a composed task in either `sequential` or `chained` mode."""
+    app = request.app
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        body = {}
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="body must be a JSON object")
+
+    execute = bool(body.get("execute", False))
+    stream = bool(body.get("stream", False))
+    sid = request.headers.get("X-Rebot-Session", "")
+    fp = _current_rig_fingerprint(app)
+
+    try:
+        task = await asyncio.to_thread(
+            app["library"].resolve_by_id_or_name, "task", request.match_info["id"]
+        )
+        skills_map = {}
+        for st in task["steps"]:
+            sk_id = str(st["skill_id"])
+            if sk_id not in skills_map:
+                skills_map[sk_id] = await asyncio.to_thread(
+                    app["library"].get_skill, sk_id, current_rig_fingerprint=fp
+                )
+    except library_mod.LibraryNotFound as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except library_mod.LibraryError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    stop_ev = app["task_stop_event"]
+    stop_ev.clear()
+
+    # Chained mode: fuse all step targets into one continuous /sequence plan.
+    if task["mode"] == "chained":
+        try:
+            fused = library_mod.fuse_task_skills(skills_map, task["steps"])
+        except (library_mod.LibraryError, library_mod.LibraryNotFound) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
+        status, res = await _replay_sequence_spec(
+            app, fused["targets"], fused["options"], execute=execute, sid=sid
+        )
+        overall_ok = bool(res.get("ok"))
+        if execute:
+            eff = res.get("effect") or {}
+            overall_ok = bool(overall_ok and res.get("executed")
+                              and not res.get("grasp_missed")
+                              and eff.get("status") != "contradicted")
+            await asyncio.to_thread(app["library"].record_task_run, task["task_id"], ok=overall_ok)
+        payload = {
+            "ok": overall_ok,
+            "task_id": task["task_id"],
+            "task_name": task["name"],
+            "mode": "chained",
+            "executed": bool(res.get("executed")),
+            "plan": res.get("plan"),
+            "plan_id": res.get("plan_id"),
+            "effect": res.get("effect"),
+            "fused_target_count": len(fused["targets"]),
+            "error": res.get("error"),
+        }
+        return web.json_response(payload, status=status)
+
+    # Sequential mode: expand steps (with per-step repeat) and run one by one.
+    expanded = []
+    for s_idx, step in enumerate(task["steps"], start=1):
+        rep = int(step.get("repeat") or 1)
+        for r_idx in range(1, rep + 1):
+            expanded.append((s_idx, r_idx, rep, step))
+
+    sse_resp = None
+    if stream:
+        sse_resp = web.StreamResponse(status=200, headers={
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        })
+        await sse_resp.prepare(request)
+
+    async def emit(ev_name: str, data: dict) -> None:
+        if sse_resp is not None:
+            await sse_resp.write(_sse(ev_name, data))
+
+    step_results: list[dict] = []
+    overall_ok = True
+    any_executed = False
+    stopped = False
+    total = len(expanded)
+
+    for run_idx, (s_idx, r_idx, rep, step) in enumerate(expanded, start=1):
+        if stop_ev.is_set():
+            stopped = True
+            overall_ok = False
+            await emit("stopped", {"at_step": run_idx, "total": total})
+            break
+        skill = skills_map[str(step["skill_id"])]
+        spec = skill.get("spec") or {}
+        opts = dict(spec.get("options") or {})
+        if isinstance(step.get("override_options"), dict):
+            opts.update(step["override_options"])
+        label = step.get("label") or skill["name"]
+        if rep > 1:
+            label = f"{label} ({r_idx}/{rep})"
+        await emit("step_start", {
+            "index": run_idx, "total": total, "skill_id": skill["skill_id"],
+            "label": label, "execute": execute,
+        })
+
+        on_fail = str(step.get("on_fail") or ("stop" if task.get("stop_on_error", True) else "skip"))
+        attempts = 2 if on_fail == "retry_once" else 1
+        last_status = 500
+        last_res: dict = {}
+        step_ok = False
+        for _attempt in range(attempts):
+            if stop_ev.is_set():
+                stopped = True
+                break
+            last_status, last_res = await _replay_sequence_spec(
+                app, list(spec.get("targets") or []), opts, execute=execute, sid=sid
+            )
+            eff = last_res.get("effect") or {}
+            step_ok = bool(
+                last_status == 200 and last_res.get("ok")
+                and (not execute or (
+                    last_res.get("executed")
+                    and not last_res.get("grasp_missed")
+                    and eff.get("status") != "contradicted"
+                ))
+            )
+            if last_res.get("executed"):
+                any_executed = True
+            if step_ok:
+                break
+
+        if execute:
+            await asyncio.to_thread(app["library"].record_skill_run, skill["skill_id"], ok=step_ok)
+
+        entry = {
+            "index": run_idx,
+            "total": total,
+            "skill_id": skill["skill_id"],
+            "label": label,
+            "ok": step_ok,
+            "executed": bool(last_res.get("executed")),
+            "plan_id": last_res.get("plan_id"),
+            "effect": last_res.get("effect"),
+            "error": last_res.get("error"),
+        }
+        step_results.append(entry)
+        await emit("step_done", entry)
+
+        if stopped:
+            overall_ok = False
+            break
+        if not step_ok:
+            if on_fail == "skip":
+                continue
+            overall_ok = False
+            if task.get("stop_on_error", True) or on_fail == "stop":
+                break
+
+        delay_s = float(step.get("delay_s") or 0.0)
+        if delay_s > 0.0 and run_idx < total and not stop_ev.is_set():
+            try:
+                await asyncio.wait_for(stop_ev.wait(), timeout=delay_s)
+                stopped = True
+                overall_ok = False
+                break
+            except asyncio.TimeoutError:
+                pass
+
+    if execute:
+        await asyncio.to_thread(app["library"].record_task_run, task["task_id"], ok=overall_ok)
+
+    summary_payload = {
+        "ok": overall_ok,
+        "task_id": task["task_id"],
+        "task_name": task["name"],
+        "mode": "sequential",
+        "executed": any_executed,
+        "stopped": stopped,
+        "completed_steps": sum(1 for r in step_results if r["ok"]),
+        "total_steps": total,
+        "steps": step_results,
+    }
+    if sse_resp is not None:
+        await emit("done", summary_payload)
+        await sse_resp.write_eof()
+        return sse_resp
+    return web.json_response(summary_payload, status=200 if overall_ok else 502)
+
+
 def build_app(args) -> web.Application:
     max_bytes = args.max_mb * 1024 * 1024
     app = web.Application(client_max_size=max_bytes,
@@ -5292,6 +6050,14 @@ def build_app(args) -> web.Application:
     app["oracle_tasks"] = set()
     app["identify_last"] = None
     app["accuracy_map_path"] = app["calib"] / "accuracy-map.json"
+    app["recent_plans"] = {}
+    app["recent_executions"] = {}
+    app["task_stop_event"] = asyncio.Event()
+    app["library"] = library_mod.LibraryStore(
+        app["captures"].parent / "library",
+        pg_store=app.get("pg_store"),
+        workspace_id=app.get("pg_workspace", "default"),
+    )
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/live", handle_live)
@@ -5303,6 +6069,20 @@ def build_app(args) -> web.Application:
     app.router.add_post("/plan", handle_plan)
     app.router.add_post("/sequence", handle_sequence)
     app.router.add_post("/execute", handle_execute)
+    app.router.add_post("/stop", handle_stop)
+    app.router.add_get("/library/skills", handle_library_skills_list)
+    app.router.add_post("/library/skills", handle_library_skill_create)
+    app.router.add_get("/library/skills/{id}", handle_library_skill_get)
+    app.router.add_patch("/library/skills/{id}", handle_library_skill_update)
+    app.router.add_delete("/library/skills/{id}", handle_library_skill_delete)
+    app.router.add_get("/library/skills/{id}/thumb.jpg", handle_library_skill_thumb)
+    app.router.add_post("/library/skills/{id}/replay", handle_library_skill_replay)
+    app.router.add_get("/library/tasks", handle_library_tasks_list)
+    app.router.add_post("/library/tasks", handle_library_task_create)
+    app.router.add_get("/library/tasks/{id}", handle_library_task_get)
+    app.router.add_patch("/library/tasks/{id}", handle_library_task_update)
+    app.router.add_delete("/library/tasks/{id}", handle_library_task_delete)
+    app.router.add_post("/library/tasks/{id}/run", handle_library_task_run)
     app.router.add_post("/measure_object", handle_measure_object)
     app.router.add_post("/heightmap", handle_heightmap)
     app.router.add_post("/agent", handle_agent)

@@ -161,6 +161,8 @@ function makeToolPair(id, name, resultObj, argsObj = {}) {
   assert.equal(ctx.classifyToolOutcome("pixel_to_arm", { ok: false, error: "out of reach" }).isExecution, false);
   assert.equal(ctx.classifyToolOutcome("move_arm", { ok: false, error: "IK refused" }, { execute: false }).isExecution, false);
   assert.equal(ctx.classifyToolOutcome("move_arm", { ok: false, adjusted: true }, { execute: true }).isExecution, false);
+  assert.equal(ctx.classifyToolOutcome("run_library_item", { ok: false }, { kind: "skill", execute: false }).isExecution, false);
+  assert.equal(ctx.classifyToolOutcome("run_library_item", { ok: false }, { kind: "skill", execute: true }).isExecution, true);
   const physFail = ctx.classifyToolOutcome("move_arm", { ok: false, error: "planner busy" }, { execute: true });
   assert.equal(physFail.isExecution, true);
   assert.equal(physFail.ok, false);
