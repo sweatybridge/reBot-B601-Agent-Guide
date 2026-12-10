@@ -142,8 +142,13 @@
   #viewer { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex;
     flex-direction: column; }
   body .rp-open { right: calc(var(--chat-width) + 14px); }
+  #chatResizer { flex: 0 0 5px; cursor: col-resize; background: #1a2028;
+    border-left: 1px solid #262c34; transition: background-color .12s ease;
+    touch-action: none; }
+  #chatResizer:hover, #chatResizer.dragging { background: #4ea1ff; }
+  body.resizing-sidebar { cursor: col-resize; user-select: none; }
   #chat { flex: 0 0 var(--chat-width); min-height: 0; display: flex;
-    flex-direction: column; background: #10141a; border-left: 1px solid #262c34; }
+    flex-direction: column; background: #10141a; }
   .chat-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px;
     min-height: var(--head-height); box-sizing: border-box;
     border-bottom: 1px solid #262c34; }
@@ -362,6 +367,7 @@
   .feedback button.save-pill.saved { border-color: #246648; color: #45c98a; }
   @media (max-width: 980px) {
     body { flex-direction: column; }
+    #chatResizer { display: none; }
     #chat { flex: 0 0 45%; border-left: 0; border-top: 1px solid #262c34; }
     /* The sidebar is under the video here, so Rig moves above it. */
     body .rp-open { right: 14px; bottom: calc(45% + 14px); }
@@ -407,9 +413,11 @@
                   title="Click to toggle Cam 1 between fixed rig and live handheld base-tag tracking">
             <span class="cam-dot" id="cam1Dot"></span><span id="cam1Label">Cam 1 · fixed</span>
           </button>
+          <button class="cam-badge-act" id="fitCam1" type="button" title="Fit Cam 1 fixed rig from the base tag visible in Cam 1">Fit rig</button>
+          <button class="cam-badge-act" id="connect1" type="button" title="Connect or reconnect Cam 1 (/whep)">↻</button>
           <button class="cam-badge-act" id="connect2Inline" type="button" hidden title="Also connect Cam 2 (/whep2)">+ Cam 2</button>
         </div>
-        <div id="hint" class="stage-hint"><span><b>Cam 1</b> — Start streaming on phone 1 (Cam 1), then press <b>Connect</b>. Click the corner badge to switch fixed/handheld.</span></div>
+        <div id="hint" class="stage-hint"><span><b>Cam 1</b> — Start streaming on phone 1 (Cam 1), then press <b>Connect</b> or tap <b>Fit rig</b> on the corner badge for fixed mode.</span></div>
       </main>
       <section id="stage2" class="cam-stage" aria-label="Camera 2 preview">
         <video id="video2" autoplay muted playsinline></video>
@@ -457,6 +465,8 @@
   <button id="clear" type="button" hidden disabled>Clear</button>
 </footer>
 </div>
+<div id="chatResizer" role="separator" aria-orientation="vertical"
+     aria-label="Resize sidebar" title="Drag to resize sidebar (double-click to reset)"></div>
 <aside id="chat" aria-label="Agent chat and saved library">
   <div class="chat-head">
     <span class="side-tabs" role="tablist" aria-label="Sidebar mode">
@@ -570,10 +580,13 @@ const dot = $("#dot");
 const stateText = $("#state");
 const tapStatus = $("#tapStatus");
 const connectButton = $("#connect");
+const connect1Button = $("#connect1");
 const connect2Button = $("#connect2");
 const connect1InlineButton = $("#connect1Inline");
 const connect2InlineButton = $("#connect2Inline");
+const fitCam1Button = $("#fitCam1");
 const fitCam2Button = $("#fitCam2");
+const chatResizer = $("#chatResizer");
 const moveButton = $("#move");
 const undoButton = $("#undo");
 const layoutSeg = $("#layoutSeg");
@@ -4551,8 +4564,12 @@ function renderStreamHeader() {
 }
 
 async function connectCam1(silent) {
-  if (pc) return;
+  if (pc) await disconnectCam1();
   connectButton.disabled = true;
+  if (connect1Button) {
+    connect1Button.disabled = true;
+    connect1Button.textContent = "…";
+  }
   if (!pc2) setState("connecting", "wait");
   const connection = new RTCPeerConnection({ iceServers: [] });
   pc = connection;
@@ -4564,6 +4581,7 @@ async function connectCam1(silent) {
   connection.onconnectionstatechange = () => {
     renderStreamHeader();
     renderCamBadges();
+    renderConnectButton();
     if (connection.connectionState === "failed" || connection.connectionState === "disconnected") {
       hint.hidden = false;
       hint.textContent = "media did not arrive - check UDP 8189 between the phone and this host";
@@ -4595,6 +4613,10 @@ async function connectCam1(silent) {
     await disconnectCam1();
     if (!pc2 && !silent) setState("failed", "");
   } finally {
+    if (connect1Button) {
+      connect1Button.disabled = false;
+      connect1Button.textContent = "↻";
+    }
     renderHost();
     renderStreamHeader();
     renderCamBadges();
@@ -4721,15 +4743,20 @@ async function disconnect() {
   renderCamBadges();
 }
 
-async function fitCam2Rig() {
-  fitCam2Button.disabled = true;
-  fitCam2Button.textContent = "Fitting…";
+async function fitCamRig(camKey) {
+  const key = camKey === "cam2" ? "cam2" : "cam1";
+  const label = key === "cam2" ? "Cam 2" : "Cam 1";
+  const btn = key === "cam2" ? fitCam2Button : fitCam1Button;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Fitting…";
+  }
   try {
-    const payload = { camera: "cam2" };
-    const raw = grabRawFrame("cam2");
+    const payload = { camera: key };
+    const raw = grabRawFrame(key);
     if (raw && raw.url) {
       payload.frame_b64 = raw.url;
-      const t = streamTurnFor("cam2");
+      const t = streamTurnFor(key);
       if (Number.isFinite(Number(t))) payload.turn = t;
     }
     const resp = await api("/capture/pose", {
@@ -4740,21 +4767,94 @@ async function fitCam2Rig() {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data.ok || !data.written) {
       throw new Error(data.error
-        || ((data.marker && data.marker.error) || "could not solve Cam 2 rig from base tag"));
+        || ((data.marker && data.marker.error) || ("could not solve " + label + " rig from base tag")));
     }
     if (window.RebotConfig) RebotConfig.invalidate();
-    window.dispatchEvent(new CustomEvent("rebot:rig", { detail: { camera: "cam2" } }));
-    setCamMode("cam2", "fixed", false);
+    window.dispatchEvent(new CustomEvent("rebot:rig", { detail: { camera: key } }));
+    setCamMode(key, "fixed", false);
     const rms = data.marker && Number.isFinite(Number(data.marker.rms_px))
       ? (" · rms " + Number(data.marker.rms_px).toFixed(2) + " px") : "";
-    status("Cam 2 fixed rig fitted from base tag" + rms, "good");
+    status(label + " fixed rig fitted from base tag" + rms, "good");
   } catch (err) {
-    status("Fit Cam 2 rig failed: " + err.message, "bad");
+    status("Fit " + label + " rig failed: " + err.message, "bad");
   } finally {
-    fitCam2Button.disabled = false;
-    fitCam2Button.textContent = "Fit rig";
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Fit rig";
+    }
     renderCamBadges();
   }
+}
+
+const SIDEBAR_WIDTH_KEY = "rebot.sidebar.width.v1";
+const SIDEBAR_DEFAULT_W = 340;
+const SIDEBAR_MIN_W = 280;
+
+function clampSidebarWidth(w) {
+  const maxW = Math.max(SIDEBAR_MIN_W, Math.min(760, window.innerWidth - 320));
+  return Math.max(SIDEBAR_MIN_W, Math.min(maxW, Math.round(Number(w) || SIDEBAR_DEFAULT_W)));
+}
+
+function applySidebarWidth(w, persist) {
+  const clamped = clampSidebarWidth(w);
+  document.documentElement.style.setProperty("--chat-width", clamped + "px");
+  if (persist) {
+    try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(clamped)); } catch (_e) {}
+  }
+  window.dispatchEvent(new Event("resize"));
+  if (typeof markersOverlay !== "undefined" && markersOverlay && markersOverlay.redraw) {
+    markersOverlay.redraw();
+  }
+}
+
+function initSidebarResizer() {
+  try {
+    const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(saved) && saved >= SIDEBAR_MIN_W) {
+      document.documentElement.style.setProperty("--chat-width", clampSidebarWidth(saved) + "px");
+    }
+  } catch (_e) {}
+  if (!chatResizer) return;
+  let dragging = false;
+  chatResizer.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    dragging = true;
+    chatResizer.classList.add("dragging");
+    document.body.classList.add("resizing-sidebar");
+    if (chatResizer.setPointerCapture) chatResizer.setPointerCapture(ev.pointerId);
+  });
+  chatResizer.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    const width = window.innerWidth - ev.clientX;
+    applySidebarWidth(width, false);
+  });
+  const finishDrag = (ev) => {
+    if (!dragging) return;
+    dragging = false;
+    chatResizer.classList.remove("dragging");
+    document.body.classList.remove("resizing-sidebar");
+    if (chatResizer.releasePointerCapture && ev && ev.pointerId !== undefined) {
+      try { chatResizer.releasePointerCapture(ev.pointerId); } catch (_e) {}
+    }
+    const cur = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--chat-width"));
+    applySidebarWidth(Number.isFinite(cur) ? cur : SIDEBAR_DEFAULT_W, true);
+  };
+  chatResizer.addEventListener("pointerup", finishDrag);
+  chatResizer.addEventListener("pointercancel", finishDrag);
+  chatResizer.addEventListener("dblclick", () => {
+    try { localStorage.removeItem(SIDEBAR_WIDTH_KEY); } catch (_e) {}
+    applySidebarWidth(SIDEBAR_DEFAULT_W, false);
+  });
+  window.addEventListener("resize", () => {
+    const cur = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--chat-width"));
+    if (Number.isFinite(cur)) {
+      const clamped = clampSidebarWidth(cur);
+      if (clamped !== cur) {
+        document.documentElement.style.setProperty("--chat-width", clamped + "px");
+      }
+    }
+  });
 }
 
 // Keep corner badge clicks from bubbling into the stage tap/height gesture.
@@ -4798,6 +4898,7 @@ connectButton.addEventListener("click", () => {
   if (pc || pc2) disconnect();
   else connect();
 });
+if (connect1Button) connect1Button.addEventListener("click", () => connectCam1(false));
 connect2Button.addEventListener("click", () => connectCam2(false));
 if (connect1InlineButton) {
   connect1InlineButton.addEventListener("click", () => connectCam1(false));
@@ -4805,7 +4906,9 @@ if (connect1InlineButton) {
 if (connect2InlineButton) {
   connect2InlineButton.addEventListener("click", () => connectCam2(false));
 }
-fitCam2Button.addEventListener("click", fitCam2Rig);
+if (fitCam1Button) fitCam1Button.addEventListener("click", () => fitCamRig("cam1"));
+fitCam2Button.addEventListener("click", () => fitCamRig("cam2"));
+initSidebarResizer();
 moveButton.addEventListener("click", () => { runSequence(true); });
 undoButton.addEventListener("click", () => { runSequence(true, { reverse: true }); });
 layoutSeg.addEventListener("click", (e) => {

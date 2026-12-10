@@ -151,10 +151,8 @@
     let armedUntil = 0;
     let startedAt = 0;
     let poll = null;
-    let shot = null;          // the still waiting for a tap
-    let note = null;          // why the base tag did not become a rig
+    let note = null;          // message from the last sweep
     let armState = null;      // {ok, q} or {ok: false, error}: can the gateway see the arm?
-    let pending = false;      // a short request is in flight
 
     function elapsed() {
       if (!startedAt) return "";
@@ -191,51 +189,6 @@
         armState = { ok: true, q: (data.pose || {}).q || [] };
       }
       return armState;
-    }
-
-    async function capturePose() {
-      if (pending) return;
-      pending = true;
-      result = null;
-      render();
-      const answer = await postJson("/capture/pose", {});
-      pending = false;
-      if (!answer.ok) {
-        status = Object.assign({}, status, { error: answer.data.error || "capture failed" });
-        render();
-        return;
-      }
-      const data = answer.data;
-      shot = { id: data.id, url: data.image_url,
-               width: data.image_size[0], height: data.image_size[1],
-               point: null };
-      note = null;
-      status = Object.assign({}, status, { error: null });
-
-      if (data.written) {
-        // One still, one tag, no arm motion: the rig is already fitted and the
-        // next tap uses it. There is no step 2 to show.
-        result = data;
-        shot = null;
-        const next = await load();
-        if (next && next.ok) status = next;
-        try {
-          window.dispatchEvent(new CustomEvent("rebot:rig"));
-        } catch (error) {
-          /* older browsers without CustomEvent still get the rest */
-        }
-      } else if (data.marker && data.marker.detected) {
-        // The tag was there but did not verify: keep the still for the tap path.
-        const reasons = ((data.verification || {}).reasons || []).join("; ");
-        note = "the base tag was read but not trusted" + (reasons ? ": " + reasons : "")
-          + " -- tap the tool tip to run the sweep";
-      } else if (data.marker && data.marker.detected === false) {
-        note = "the base tag is not in this still (" + (data.marker.error || "not found")
-          + ") -- tap the tool tip to run the sweep";
-      } else if (data.marker && data.marker.error) {
-        note = "the base tag was not solved (" + data.marker.error + ")";
-      }
-      render();
     }
 
     function progressText() {
@@ -327,11 +280,11 @@
       const info = status || {};
       const rig = info.rig;
       const rows = ['<h2>Camera rig &middot; fixed camera</h2>',
-        '<div class="rp-sub">One capture fits where a bolted-down camera looks. If the base tag '
-        + "is in view, <b>Capture one pose</b> solves the rig from that single still and the arm "
-        + "never moves. Without the tag, tap the tool tip in the still and the arm drives eight "
-        + "poses for the fit. <b>Handheld mode does not use this card</b> &mdash; there the base "
-        + "tag sets the camera on every tap.</div>",
+        '<div class="rp-sub">For single-frame fitting from the base tag (without moving the arm), '
+        + "use <b>Fit rig</b> directly on the Cam 1 or Cam 2 corner badge. Use this card to run "
+        + "an 8-pose arm sweep when you want a full multi-pose extrinsics fit. "
+        + "<b>Handheld mode does not use this card</b> &mdash; there the base tag sets the camera "
+        + "on every tap.</div>",
         '<div class="rp-kv">'];
 
       rows.push("<span>Arm</span><span>" + (info.execute
@@ -358,29 +311,9 @@
       if (info.error) rows.push('<div class="rp-bad">' + escapeHtml(info.error) + "</div>");
       if (note) rows.push('<div class="rp-sub rp-warn">' + escapeHtml(note) + "</div>");
 
-      if (!running) {
-        if (cameraMode !== "fixed") {
-          rows.push('<div class="rp-sub">The page is set to <b>handheld + base tag</b>: switch '
-            + "it in the <b>Camera</b> chip before fitting a rig for a bolted-down camera.</div>");
-        }
-        rows.push('<div class="rp-row"><button data-action="capture"'
-          + (pending ? " disabled" : "") + ">"
-          + (shot ? "Retake the still" : "Capture one pose") + "</button>"
-          + '<span class="rp-sub">' + (info.marker
-            ? "step 1 &middot; reads the base tag first" : "step 1") + "</span></div>");
-      }
-
-      if (shot) {
-        const point = shot.point;
-        rows.push('<div class="rp-shot-wrap"><img class="rp-shot" src="' + escapeHtml(shot.url)
-          + '" alt="captured pose">'
-          + (point ? '<i class="rp-pin" style="left:' + (100 * point.u / shot.width).toFixed(2)
-            + "%;top:" + (100 * point.v / shot.height).toFixed(2) + '%"></i>' : "")
-          + "</div>");
-        rows.push('<div class="rp-sub">' + (point
-          ? "tip at (" + point.u.toFixed(0) + ", " + point.v.toFixed(0)
-            + ") px &mdash; run the sweep, or tap again"
-          : "step 2 &middot; tap the tool tip in the picture") + "</div>");
+      if (!running && cameraMode !== "fixed") {
+        rows.push('<div class="rp-sub">The page is set to <b>handheld + base tag</b>: switch '
+          + "it on the camera corner badge before fitting a rig for a bolted-down camera.</div>");
       }
 
       if (running) {
@@ -389,29 +322,18 @@
         rows.push('<div class="rp-sub">' + progressText() + "</div>");
         rows.push('<div class="rp-sub">The arm is moving on its own; keep clear of the cell.</div>');
       } else {
-        // A tapped point is the stronger seed; the tag is the fallback when the
-        // still has no tap in it (or the tag was the only thing worth using).
         const hasMarker = Boolean(info.marker);
-        const hasTap = Boolean(shot && shot.point);
-        const ready = info.execute && info.camera && (hasTap || hasMarker);
-        let hint = "step 3";
+        const ready = info.execute && info.camera && hasMarker;
+        let hint = "drives the 8-pose sweep seeded from the base marker";
         if (!info.camera) {
           hint = "no camera: set REBOT_CAMERA and restart capture";
         } else if (!info.execute) {
           hint = "execution is off: REBOT_EXECUTE=1 on the host, --allow-execute on the edge";
-        } else if (hasTap) {
-          hint = "the tap fixes the pixel; the arm drives the sweep";
-        } else if (hasMarker) {
-          hint = "the base tag sets the camera; Capture one pose solves it without moving the arm";
-        } else if (!shot) {
-          hint = "capture a pose first";
-        } else {
-          hint = "tap the tool tip in the picture";
+        } else if (!hasMarker) {
+          hint = "no base marker configured; fit from the camera corner badge or configure a marker";
         }
         rows.push('<div class="rp-row"><button class="primary" data-action="run"'
-          + (ready ? "" : " disabled") + ">"
-          + (hasTap ? "Run the sweep from this tap"
-            : (hasMarker ? "Run the sweep from the base marker" : "Run the sweep")) + "</button>"
+          + (ready ? "" : " disabled") + ">Run the sweep from the base marker</button>"
           + '<span class="rp-sub rp-run-hint' + (ready ? "" : " rp-warn") + '">'
           + escapeHtml(hint) + "</span></div>");
       }
@@ -423,24 +345,7 @@
       overlay.innerHTML = '<div class="rp-card">' + rows.join("") + "</div>";
       const runButton = overlay.querySelector('[data-action="run"]');
       if (runButton) runButton.addEventListener("click", onRun);
-      const captureButton = overlay.querySelector('[data-action="capture"]');
-      if (captureButton) captureButton.addEventListener("click", capturePose);
-      const picture = overlay.querySelector(".rp-shot");
-      if (picture) picture.addEventListener("click", onPicture);
       overlay.querySelector('[data-action="close"]').addEventListener("click", hide);
-    }
-
-    function onPicture(event) {
-      if (!shot) return;
-      const picture = event.currentTarget;
-      const rect = picture.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const scale = rect.width / shot.width;
-      const u = (event.clientX - rect.left) / scale;
-      const v = (event.clientY - rect.top) / scale;
-      if (u < 0 || v < 0 || u > shot.width || v > shot.height) return;
-      shot.point = { u: Math.round(u * 100) / 100, v: Math.round(v * 100) / 100 };
-      render();
     }
 
     async function refresh() {
@@ -461,8 +366,7 @@
 
     async function onRun() {
       const hasMarker = Boolean(status && status.marker);
-      const hasTap = Boolean(shot && shot.point);
-      if (!hasMarker && !hasTap) return;
+      if (!hasMarker) return;
       const now = Date.now();
       if (now > armedUntil) {
         // Check the arm *before* arming: a gateway that cannot see the edge is
@@ -504,15 +408,12 @@
       render();
       poll = setInterval(refresh, 1000);
 
-      const body = hasTap
-        ? { confirm: true, capture: shot.id, u: shot.point.u, v: shot.point.v }
-        : { confirm: true };
+      const body = { confirm: true };
 
       try {
         const answer = await postJson("/calibrate/extrinsics", body);
         result = answer.data;
         if (answer.ok) {
-          shot = null;
           // A new rig is live without a restart; the reach overlay can drop
           // its "tap once" state and use the fixed camera immediately.
           try {
