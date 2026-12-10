@@ -40,7 +40,7 @@
   #stages.cam2-only #stage { display: none; }
   #stages.cam1-only { grid-template-columns: 1fr; }
   #stages.cam1-only #stage2 { display: none; }
-  #stages:not(.dual) #stage2 { display: none; }
+  #stages:not(.dual):not(.cam2-only) #stage2 { display: none; }
   #stages:not(.with-fused):not(.fused-only) #fusedStage { display: none; }
   #fusedStage { grid-column: 1 / -1; position: relative; min-width: 0; min-height: 0;
     background: #0b0e13; overflow: hidden; touch-action: none; user-select: none; }
@@ -4576,6 +4576,7 @@ async function connectCam1(silent) {
   connection.addTransceiver("video", { direction: "recvonly" });
   connection.ontrack = (event) => {
     video.srcObject = event.streams[0];
+    video.play().catch(() => {});
     hint.hidden = true;
   };
   connection.onconnectionstatechange = () => {
@@ -4632,6 +4633,7 @@ async function connectCam2(silent) {
   connection.addTransceiver("video", { direction: "recvonly" });
   connection.ontrack = (event) => {
     video2.srcObject = event.streams[0];
+    video2.play().catch(() => {});
     hint2.hidden = true;
   };
   connection.onconnectionstatechange = () => {
