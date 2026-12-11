@@ -197,6 +197,14 @@ class TestWitnessAlignmentGuide(unittest.TestCase):
         rendered = witness.render_alignment_overlay(shifted, g_shift)
         self.assertEqual(rendered.shape, (240, 320, 3))
 
+        # Scene rotated +3 deg CW in image coords (+x right, +y down) -> camera rolled CCW -> nudge CW
+        R_cw = cv2.getRotationMatrix2D((160.0, 120.0), -3.0, 1.0)
+        rotated = cv2.warpAffine(ref_img, R_cw, (320, 240), borderValue=40)
+        g_rot = witness.alignment_guide(ref, rotated)
+        self.assertFalse(g_rot["aligned"])
+        self.assertAlmostEqual(g_rot["roll_deg"], 3.0, delta=0.5)
+        self.assertTrue(any("rotate clockwise" in s for s in g_rot["instructions"]), g_rot["instructions"])
+
 
 class TestSysidAndReplay(unittest.TestCase):
     def test_step_trajectory_and_replay_sim2real(self):

@@ -163,19 +163,8 @@ def load(image_path, points, image_size=None):
                      path=image_path)
 
 
-def check(reference: Reference, image, max_drift_px=2.0):
-    """How far the background moved since the reference, in pixels.
-
-    Returns a dict rather than raising for a normal drift: the caller decides
-    whether 1.2 px is a warning or a refusal. A *failed* comparison (nothing
-    tracked, an aspect change) is an exception, because that is a setup error
-    and not a measurement.
-
-    A uniform rescale of the capture (WebRTC saving bandwidth) is not a setup
-    error: the reference is regridded to the capture's size, the drift limit
-    follows the grid, and the report carries `grid_scale`. The homography
-    `scale` still measures a real field-of-view change (focus or zoom).
-    """
+def _track_homography(reference: Reference, image, max_drift_px=2.0):
+    """Track reference patches into `image` and fit a RANSAC homography once."""
     if image is None:
         raise WitnessError("no frame to check the mount against")
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -225,13 +214,15 @@ def check(reference: Reference, image, max_drift_px=2.0):
                            "moved a long way, or it is pointed somewhere else")
 
     inlier_mask = inliers.reshape(-1).astype(bool)
+    src_in = source[inlier_mask]
+    dst_in = target[inlier_mask]
     predicted = cv2.perspectiveTransform(
-        source[inlier_mask].reshape(-1, 1, 2), homography).reshape(-1, 2)
+        src_in.reshape(-1, 1, 2), homography).reshape(-1, 2)
     # The homography's own residual is small for *any* consistent motion, so it
     # says nothing about drift. What matters is where the background went:
     # |H p - p|, the displacement of each patch from where it used to be.
-    fit_error = np.linalg.norm(predicted - target[inlier_mask], axis=1)
-    displacement = np.linalg.norm(predicted - source[inlier_mask], axis=1)
+    fit_error = np.linalg.norm(predicted - dst_in, axis=1)
+    displacement = np.linalg.norm(predicted - src_in, axis=1)
     drift = float(np.median(displacement))
     scale = float(np.sqrt(abs(np.linalg.det(homography[:2, :2]))))
 
@@ -241,7 +232,7 @@ def check(reference: Reference, image, max_drift_px=2.0):
     if abs(scale - 1.0) > 0.05:
         reasons.append("the field of view changed by %.0f%% (focus or zoom)"
                        % (100.0 * (scale - 1.0)))
-    return {
+    report = {
         "ok": not reasons,
         "drift_px": round(drift, 2),
         "max_px": round(float(np.max(displacement)), 2),
@@ -253,6 +244,26 @@ def check(reference: Reference, image, max_drift_px=2.0):
         "reference": str(reference.path) if reference.path else None,
         "reason": "; ".join(reasons) or None,
     }
+    return report, ref_gray, grid_scale, src_in, dst_in, homography
+
+
+def check(reference: Reference, image, max_drift_px=2.0):
+    """How far the background moved since the reference, in pixels.
+
+    Returns a dict rather than raising for a normal drift: the caller decides
+    whether 1.2 px is a warning or a refusal. A *failed* comparison (nothing
+    tracked, an aspect change) is an exception, because that is a setup error
+    and not a measurement.
+
+    A uniform rescale of the capture (WebRTC saving bandwidth) is not a setup
+    error: the reference is regridded to the capture's size, the drift limit
+    follows the grid, and the report carries `grid_scale`. The homography
+    `scale` still measures a real field-of-view change (focus or zoom).
+    """
+    report, _ref_gray, _grid_scale, _src_in, _dst_in, _H = _track_homography(
+        reference, image, max_drift_px=max_drift_px
+    )
+    return report
 
 
 def millimetres_per_pixel(rig, K, point=(0.30, 0.0, 0.0)):
@@ -343,26 +354,10 @@ def alignment_guide(
     When `witness.check` reports a bumped camera, this tells the operator which way to
     nudge the bracket back until error drops below `aligned_mm` (default 3 mm).
     """
-    report = check(reference, image, max_drift_px=max_drift_px)
-    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    ref_gray, ref_points = reference.gray, reference.points
-    grid_scale = float(report.get("grid_scale", 1.0))
-    if gray.shape != ref_gray.shape:
-        new_size = (int(gray.shape[1]), int(gray.shape[0]))
-        ref_gray = cv2.resize(ref_gray, new_size,
-                              interpolation=(cv2.INTER_AREA if grid_scale < 1.0 else cv2.INTER_LINEAR))
-        ref_points = reference.points * grid_scale
-
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
-    fwd, st_f, _ = cv2.calcOpticalFlowPyrLK(ref_gray, gray, ref_points, None, winSize=(21, 21), maxLevel=3, criteria=criteria)
-    bwd, st_b, _ = cv2.calcOpticalFlowPyrLK(gray, ref_gray, fwd, None, winSize=(21, 21), maxLevel=3, criteria=criteria)
-    fwd = fwd.reshape(-1, 2)
-    bwd = bwd.reshape(-1, 2)
-    keep = (st_f.reshape(-1) == 1) & (st_b.reshape(-1) == 1) & (np.linalg.norm(bwd - ref_points, axis=1) < 0.6 * grid_scale)
-    src, dst = ref_points[keep], fwd[keep]
-    H, inliers = cv2.findHomography(src.reshape(-1, 1, 2), dst.reshape(-1, 1, 2), cv2.RANSAC, 2.0)
-    inlier_mask = inliers.reshape(-1).astype(bool)
-    delta = dst[inlier_mask] - src[inlier_mask]
+    report, ref_gray, grid_scale, src_in, dst_in, H = _track_homography(
+        reference, image, max_drift_px=max_drift_px
+    )
+    delta = dst_in - src_in
     dx_px = float(np.median(delta[:, 0]))
     dy_px = float(np.median(delta[:, 1]))
     roll_deg = float(np.degrees(np.arctan2(H[1, 0], H[0, 0])))
@@ -384,8 +379,10 @@ def alignment_guide(
         if abs(dy_px) >= 1.0:
             direction = "down" if dy_px > 0 else "up"
             instructions.append(f"tilt camera {direction} ({abs(dy_px):.1f} px)")
+        # In image coords (+x right, +y down), roll_deg > 0 means scene rotated CW
+        # (camera rolled CCW) -> rotate camera clockwise to restore alignment.
         if abs(roll_deg) >= 0.3:
-            direction = "counter-clockwise" if roll_deg > 0 else "clockwise"
+            direction = "clockwise" if roll_deg > 0 else "counter-clockwise"
             instructions.append(f"rotate {direction} ({abs(roll_deg):.1f} deg)")
         if not instructions:
             instructions.append(f"adjust mount ({report['drift_px']:.1f} px drift)")

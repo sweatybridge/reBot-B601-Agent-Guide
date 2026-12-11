@@ -1423,11 +1423,13 @@ struct Reader {
     telemetry: Arc<Telemetry>,
 }
 
-/// Single-tick encoder jump threshold (rad) within `MAX_ENCODER_GLITCH_WINDOW_MS`:
-/// a jump > 0.25 rad in < 50 ms on a 50-200 Hz loop is a corrupted CAN status
-/// reading, not physical motion (adapted from Yakamoz-27/rebot-b601-pingpong).
+/// Single-tick encoder jump floor (rad) within `MAX_ENCODER_GLITCH_WINDOW_MS`:
+/// a jump exceeding `max(0.25, max_vel * dt)` in <= 50 ms is a corrupted CAN
+/// status reading, not physical motion (adapted from Yakamoz-27/rebot-b601-pingpong).
 const MAX_ENCODER_STEP_RAD: f64 = 0.25;
 const MAX_ENCODER_GLITCH_WINDOW_MS: u64 = 50;
+const MAX_ARM_ENCODER_VEL_RAD_S: f64 = 20.0;
+const MAX_GRIPPER_ENCODER_VEL_RAD_S: f64 = 50.0;
 
 #[derive(Clone, Debug)]
 struct TelemetrySnapshot {
@@ -1494,11 +1496,17 @@ impl Telemetry {
                 }
                 if let Ok(mut snap) = self.snapshot.lock() {
                     let now = Instant::now();
+                    let max_vel = if device == GRIPPER_ID {
+                        MAX_GRIPPER_ENCODER_VEL_RAD_S
+                    } else {
+                        MAX_ARM_ENCODER_VEL_RAD_S
+                    };
                     let is_glitch = match (snap.states[index], snap.rx_at[index]) {
                         (Some(prev), Some(prev_at)) => {
-                            now.saturating_duration_since(prev_at)
-                                <= Duration::from_millis(MAX_ENCODER_GLITCH_WINDOW_MS)
-                                && (state.position - prev.position).abs() > MAX_ENCODER_STEP_RAD
+                            let elapsed = now.saturating_duration_since(prev_at);
+                            let step_limit = MAX_ENCODER_STEP_RAD.max(max_vel * elapsed.as_secs_f64());
+                            elapsed <= Duration::from_millis(MAX_ENCODER_GLITCH_WINDOW_MS)
+                                && (state.position - prev.position).abs() > step_limit
                         }
                         _ => false,
                     };
@@ -3791,6 +3799,11 @@ fn play_with_stop<T: Transport>(
         let mut grasp_missed = false;
         let mut stamps: Vec<Instant> = Vec::with_capacity(trajectory.raw.waypoints.len());
         let mut coalesced_ticks: usize = 0;
+        let start_glitches: u64 = arm
+            .bus
+            .latest_telemetry()
+            .map(|snap| snap.glitches.iter().sum())
+            .unwrap_or(0);
         let mut held = arm.start.clone();
         let mut held_velocity = vec![0.0_f64; arm.ids.len()];
         let mut held_torque = vec![0.0_f64; arm.ids.len()];
@@ -4236,6 +4249,14 @@ fn play_with_stop<T: Transport>(
         drop(_wd_guard);
         if coalesced_ticks > 0 {
             notes.coalesced_ticks = Some(coalesced_ticks);
+        }
+        let total_glitches = arm
+            .bus
+            .latest_telemetry()
+            .map(|snap| snap.glitches.iter().sum::<u64>().saturating_sub(start_glitches))
+            .unwrap_or(0);
+        if total_glitches > 0 {
+            notes.encoder_glitches = Some(total_glitches);
         }
 
         if let (Some(gripper), Some(latched_q)) = (gripper, latched_gripper) {

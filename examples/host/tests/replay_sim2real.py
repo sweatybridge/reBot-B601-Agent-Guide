@@ -52,11 +52,17 @@ def trajectory_from_log(real_log: dict, include_gravity_tau: bool = True) -> dic
             tau = np.append(g, np.zeros(q.size - 6))
         waypoints.append(traj.waypoint(float(s["t"]) - t0, q, tau))
 
+    n_joints = len(samples[0]["cmd"])
+    extra = None
+    if n_joints != len(traj.IDS):
+        extra = {"ids": list(real_log.get("ids") or range(1, n_joints + 1))[:n_joints]}
+
     return traj.build(
         waypoints,
         control_hz=hz,
-        limits=limits[: len(samples[0]["cmd"])],
+        limits=limits[:n_joints],
         steps="replayed from real telemetry log",
+        extra=extra,
     )
 
 
