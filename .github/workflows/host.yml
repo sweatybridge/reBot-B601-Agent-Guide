@@ -112,3 +112,31 @@ jobs:
         run: python tests/test_library.py
       - name: Run the offline selftest
         run: python tests/selftest.py
+
+  xharness-benchmarks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install pure-CPU benchmark dependency
+        run: python -m pip install "numpy>=1.24"
+      - name: List suites and check CPU readiness
+        run: |
+          python benchmarks/runner.py list
+          python benchmarks/runner.py doctor mock
+          python benchmarks/runner.py doctor rebot_b601
+      - name: Run X-Harness benchmark unit tests
+        run: python -m unittest tests/test_xharness_benchmarks.py -v
+      - name: Run Stage 1 CPU mock suite
+        run: python benchmarks/runner.py run --suite mock --task all --program benchmarks/programs/reference_mock.py
+      - name: Run Stage 3 CPU rebot_b601 kitchen suite
+        run: python benchmarks/runner.py run --suite rebot_b601 --task all --max-seeds 1 --program benchmarks/programs/reference_kitchen.py
+      - name: Run Stage 3 offline .npz replay and memory-removed control
+        run: |
+          python benchmarks/runner.py record-sample --out "$RUNNER_TEMP/b601_sample.npz"
+          python benchmarks/runner.py run --replay "$RUNNER_TEMP/b601_sample.npz" --program benchmarks/programs/reference_replay.py
+          python benchmarks/runner.py run --replay "$RUNNER_TEMP/b601_sample.npz" --memory-removed --program benchmarks/programs/reference_replay.py
