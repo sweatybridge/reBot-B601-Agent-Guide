@@ -20,6 +20,7 @@ joint moves, sequences, Cartesian plans -- carries it, with no per-caller opt-in
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 
@@ -38,6 +39,28 @@ MIN_HZ, MAX_HZ = 5.0, 200.0
 # 14 Nm / 40 rad/s; motor 7 gripper RS-00: 17 Nm / 50 rad/s).
 EFFORT_LIMITS = {1: 36.0, 2: 36.0, 3: 36.0, 4: 14.0, 5: 14.0, 6: 14.0, 7: 17.0}
 VELOCITY_LIMITS = {1: 20.0, 2: 20.0, 3: 20.0, 4: 40.0, 5: 40.0, 6: 40.0, 7: 50.0}
+
+# Identified B601-RS joint friction beyond MIT kp/kd tracking
+# (source: Yakamoz-27/rebot-b601-pingpong spec.py / drivers.py):
+#   tau_fric = scale * (Fc * tanh(v / 0.03) + Fv * v), clipped to +-1.0 Nm.
+# Motor 7 (gripper) is left at 0.0 so grasp torque checks stay unaffected.
+FRICTION_C = np.array([0.18, 0.11, 0.49, 0.13, 0.10, 0.10, 0.0], dtype=float)
+FRICTION_V = np.array([0.10, 2.0, 0.0, 1.0, 0.65, 0.68, 0.0], dtype=float)
+FRICTION_V_EPS = 0.03   # rad/s: smooth sign transition at direction reversals
+FRICTION_MAX_NM = 1.0   # Nm per joint: safety cap on friction feedforward
+
+
+def friction_ff(v, scale=0.0):
+    """Coulomb + viscous friction feedforward torque (Nm) for desired velocity `v`."""
+    scale = float(scale or 0.0)
+    vel = np.asarray(v, dtype=float).reshape(-1)
+    if scale <= 0.0 or vel.size == 0:
+        return np.zeros_like(vel)
+    n = vel.size
+    fc = FRICTION_C[:n] if n <= len(FRICTION_C) else np.pad(FRICTION_C, (0, n - len(FRICTION_C)))
+    fv = FRICTION_V[:n] if n <= len(FRICTION_V) else np.pad(FRICTION_V, (0, n - len(FRICTION_V)))
+    tau = scale * (fc * np.tanh(vel / FRICTION_V_EPS) + fv * vel)
+    return np.clip(tau, -FRICTION_MAX_NM, FRICTION_MAX_NM)
 # The default stream rate every producer inherits. 50 Hz is measured on the
 # reference board: 0 of 1100 ticks late, 20.0/20.0/21.8 ms, peak follow error
 # 0.0048 rad (edge-rust README's rate table) -- finer ticks than 30 Hz at no
@@ -110,7 +133,7 @@ def waypoint(t, q, tau=None):
             "tau": [float(v) for v in tau] if tau is not None else None}
 
 
-def build(waypoints, control_hz, limits, steps, extra=None, hold_start=None, hold_end=None):
+def build(waypoints, control_hz, limits, steps, extra=None, hold_start=None, hold_end=None, friction_scale=None):
     """Assemble the JSON the edge player reads, with no NaNs and no None tau."""
     cleaned = []
     for point in waypoints:
@@ -149,13 +172,30 @@ def build(waypoints, control_hz, limits, steps, extra=None, hold_start=None, hol
                 entry["v"] = [round((a - b) / dt, 6)
                               for a, b in zip(ahead["q"], behind["q"])]
 
+    if friction_scale is None:
+        friction_scale = float(os.environ.get("REBOT_FRICTION_SCALE", "0") or 0.0)
+    else:
+        friction_scale = float(friction_scale)
+    if friction_scale < 0.0 or not math.isfinite(friction_scale):
+        raise ValueError("friction_scale must be finite and >= 0, got %r" % (friction_scale,))
+    if friction_scale > 0.0 and cleaned and "tau" in cleaned[0] and "v" in cleaned[0]:
+        for entry in cleaned:
+            ff = friction_ff(entry["v"], scale=friction_scale)
+            updated = []
+            for j, (base_tau, add_tau) in enumerate(zip(entry["tau"], ff)):
+                motor_id = IDS[j] if j < len(IDS) else (j + 1)
+                ceil = EFFORT_LIMITS.get(motor_id, 14.0)
+                val = max(-ceil, min(ceil, float(base_tau) + float(add_tau)))
+                updated.append(round(val, 6))
+            entry["tau"] = updated
+
     payload = {
         "format": FORMAT,
         "version": VERSION,
         "created": _now(),
         "control_hz": float(control_hz),
         "ids": list(IDS),
-        "limits": [[float(lo), float(hi)] for lo, hi in limits] if limits else None,
+        "limits": [[float(lo), float(hi)] for lo, hi in limits] if (limits is not None and len(limits) > 0) else None,
         "steps": steps,
         "duration_s": float(cleaned[-1]["t"]) if cleaned else 0.0,
         "waypoints": cleaned,
@@ -164,6 +204,8 @@ def build(waypoints, control_hz, limits, steps, extra=None, hold_start=None, hol
         # Same 1e-6 as the waypoint times: these are seconds, not a checksum.
         payload["hold_start_s"] = round(float(hold_start), 6)
         payload["hold_end_s"] = round(float(hold_end), 6)
+    if friction_scale > 0.0:
+        payload["friction_scale"] = round(friction_scale, 4)
     if extra:
         payload.update(extra)
     payload = {key: value for key, value in payload.items() if value is not None}

@@ -136,6 +136,7 @@ EDGE_URL = os.environ.get("REBOT_EDGE_URL", "http://raspberrypi:8081").rstrip("/
 EDGE_TOKEN = os.environ.get("REBOT_EDGE_TOKEN", "")
 TOKEN = os.environ.get("REBOT_PLANNER_TOKEN", "")
 EXECUTE = os.environ.get("REBOT_EXECUTE", "0") == "1"
+SHADOW = os.environ.get("REBOT_SHADOW", "0") == "1"
 KP = os.environ.get("REBOT_KP", "50,2:150,3:150")
 KD = os.environ.get("REBOT_KD", "3,2:10,3:10,4:5,5:4,6:4,7:4")
 MAX_AGE_S = float(os.environ.get("REBOT_PLAN_MAX_AGE", "600"))
@@ -1008,13 +1009,37 @@ def stop_playback(body=None):
     return {"ok": True, **payload}
 
 
+def _audit_plan_for_shadow(trajectory):
+    """Run the trajectory saturation audit without touching hardware."""
+    tests_dir = str(ROOT / "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import check_trajectory_log
+    return check_trajectory_log.audit_trajectory(trajectory)
+
+
 def execute_one(body):
-    if not EXECUTE:
+    shadow = bool(body.get("shadow")) or SHADOW
+    if not shadow and not EXECUTE:
         raise GatewayError("execution is disabled on this host (REBOT_EXECUTE=1 to allow it)", 403)
     plan_id = str(body.get("id") or "")
     if not PLAN_ID.match(plan_id):
         raise GatewayError("'id' must be a plan id")
     trajectory = _load_plan_payload(plan_id)
+    if shadow:
+        audit = _audit_plan_for_shadow(trajectory)
+        logging.info("shadow mode plan %s: audit_ok=%s warnings=%d",
+                     plan_id, audit.get("ok"), len(audit.get("warnings") or []))
+        return {
+            "ok": True,
+            "id": plan_id,
+            "executed": False,
+            "shadow": True,
+            "stopped": False,
+            "grasp_missed": False,
+            "audit": audit,
+            "log": "shadow mode: trajectory audited without commanding the arm",
+        }
     arm_id = str(
         body.get("arm")
         or trajectory.get("arm_id")

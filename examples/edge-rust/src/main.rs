@@ -1423,11 +1423,18 @@ struct Reader {
     telemetry: Arc<Telemetry>,
 }
 
+/// Single-tick encoder jump threshold (rad) within `MAX_ENCODER_GLITCH_WINDOW_MS`:
+/// a jump > 0.25 rad in < 50 ms on a 50-200 Hz loop is a corrupted CAN status
+/// reading, not physical motion (adapted from Yakamoz-27/rebot-b601-pingpong).
+const MAX_ENCODER_STEP_RAD: f64 = 0.25;
+const MAX_ENCODER_GLITCH_WINDOW_MS: u64 = 50;
+
 #[derive(Clone, Debug)]
 struct TelemetrySnapshot {
     states: Vec<Option<State>>,
     rx_seq: Vec<u64>,
     rx_at: Vec<Option<Instant>>,
+    glitches: Vec<u64>,
 }
 
 /// Latest status frames plus per-motor RX packet counter and receive timestamp,
@@ -1452,6 +1459,7 @@ impl Telemetry {
                 states: vec![None; count],
                 rx_seq: vec![0; count],
                 rx_at: vec![None; count],
+                glitches: vec![0; count],
             }),
             fault_flag: AtomicBool::new(false),
             fault: Mutex::new(None),
@@ -1485,9 +1493,22 @@ impl Telemetry {
                     return;
                 }
                 if let Ok(mut snap) = self.snapshot.lock() {
-                    snap.states[index] = Some(state);
-                    snap.rx_seq[index] = snap.rx_seq[index].saturating_add(1);
-                    snap.rx_at[index] = Some(Instant::now());
+                    let now = Instant::now();
+                    let is_glitch = match (snap.states[index], snap.rx_at[index]) {
+                        (Some(prev), Some(prev_at)) => {
+                            now.saturating_duration_since(prev_at)
+                                <= Duration::from_millis(MAX_ENCODER_GLITCH_WINDOW_MS)
+                                && (state.position - prev.position).abs() > MAX_ENCODER_STEP_RAD
+                        }
+                        _ => false,
+                    };
+                    if is_glitch {
+                        snap.glitches[index] = snap.glitches[index].saturating_add(1);
+                    } else {
+                        snap.states[index] = Some(state);
+                        snap.rx_seq[index] = snap.rx_seq[index].saturating_add(1);
+                        snap.rx_at[index] = Some(now);
+                    }
                 }
             }
             Err(error) => self.set_fault(error.to_string()),
@@ -3268,6 +3289,8 @@ struct LogNotes {
     follow_error_max: Option<LogFollowError>,
     #[serde(skip_serializing_if = "Option::is_none")]
     started_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoder_glitches: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -5731,6 +5754,7 @@ mod tests {
             coalesced_ticks: None,
             follow_error_max: Some(LogFollowError { motor: 1, rad: 0.42 }),
             started_at_ms: None,
+            encoder_glitches: None,
         };
         let path = std::env::temp_dir().join(format!("rebot-log-test-{}.json", std::process::id()));
         write_log(&path, &trajectory, &args, &BTreeMap::new(), &BTreeMap::new(),
@@ -5904,6 +5928,31 @@ mod tests {
 
         let (_, disabled) = active_report_frame(1, false);
         assert_eq!(disabled, [1, 2, 3, 4, 5, 6, 0, 0]);
+    }
+
+    #[test]
+    fn telemetry_filters_single_tick_encoder_glitch() {
+        let telemetry = Telemetry::new(vec![1], vec![model("rs-00")]);
+        // First valid status frame near 0 rad (0x8000 = mid-scale = 0.0 rad).
+        let frame_ok = Frame {
+            id: (COMM_OPERATION_STATUS << 24) | (1 << 8) | (HOST_ID as u32),
+            data: [0x80, 0x00, 0x7f, 0xff, 0x7f, 0xff, 0x00, 0xfa],
+            len: 8,
+        };
+        telemetry.handle(frame_ok);
+        let first_pos = telemetry.latest().unwrap()[0].unwrap().position;
+
+        // Immediate corrupted frame jumping by ~6.28 rad (> 0.25 rad within 50 ms).
+        let frame_glitch = Frame {
+            id: (COMM_OPERATION_STATUS << 24) | (1 << 8) | (HOST_ID as u32),
+            data: [0x40, 0x00, 0x7f, 0xff, 0x7f, 0xff, 0x00, 0xfa],
+            len: 8,
+        };
+        telemetry.handle(frame_glitch);
+
+        let snap = telemetry.latest_snapshot().unwrap();
+        assert_eq!(snap.glitches[0], 1);
+        assert!((snap.states[0].unwrap().position - first_pos).abs() < 1e-12);
     }
 
     #[test]

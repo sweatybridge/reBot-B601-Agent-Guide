@@ -155,6 +155,31 @@ Practical consequence: ROS 2 on this arm means an Ubuntu x86_64 (or 64-bit ARM U
 
 ---
 
+## Real-Arm Safety Contract (For Coding Agents)
+
+These rules apply to every live hardware command (`--execute`, `REBOT_EXECUTE=1`, or direct `can0` access):
+
+- **Never move the arm unprompted**: before any `--execute` command, state what will move and wait until the human confirms the workspace is clear and a hand is on the emergency stop.
+- **Never bypass confirmation gates**: do not pipe `yes` into interactive prompts, and do not enable `REBOT_EXECUTE=1` without explicit user approval.
+- **Keep live arm processes in the foreground**: never background a live `rebot-edge --execute` run; the operator must be able to see output and hit Ctrl+C immediately.
+- **Keep safety limits intact**: never widen joint limits, step limits, torque ceilings, or follow-error thresholds in code just to force a failing plan to pass.
+- **Lock out motor 7 when a rigid tool is mounted**: if the gripper fingers are replaced by a rigid end-effector, never send open/close/zero commands to motor 7.
+- **Human runs `sudo` CAN bring-up**: print the `sudo ip link set can0 ...` command for the user rather than running privileged network changes silently.
+- **Stop on anomalies**: if CAN errors, unexpected lag, or tracking divergence appear, stop and report—do not retry on the real arm with ad-hoc parameter tweaks. Prefer `mujoco_edge.py` → `--mode shadow` → real execution.
+
+## Known Dead Ends & B601-RS Hardware Pitfalls
+
+| Pitfall | Root Cause | What to Do Instead |
+|---------|------------|--------------------|
+| Menagerie `rebot_devarm` MJCF | Joint signs are flipped relative to the official RS SDK | Use `ReBot_Arm_DigitalTwin_RS/rs_arm.xml` (verified with `check_mujoco_fk`) |
+| MuJoCo `base_link`–`link1` lock | Welded `base_link` collides with `link1` and locks J1 | Disable contacts (`mjDSBL_CONTACT`) for free-space MIT dry runs |
+| 500 Hz CAN bus saturation | 7 motors on 1 Mbps CAN approach bus saturation at 500 Hz | Run playback at 50–200 Hz (`rebot-edge` defaults to 50 Hz; 200 Hz is the reliable ceiling) |
+| J3 thermal drift | J3 carries ~7.7 Nm continuous gravity load in extended poses | Monitor cached MIT rotor temperature (`t_rotor`) and keep sessions bounded |
+| Power-cut zero drift | Zero offsets can shift ~1–2° after power loss or base swaps | Return arm to folded zero before enabling and re-verify level/zero offset |
+| Flexible camera stands | Tall thin stands deflect ~1.75° from desk vibration (~1 cm/deg) | Use a rigid clamp/bracket and verify with `witness.py` / guided realignment |
+
+---
+
 ## Reference Documents Status
 
 | Reference | File | Status |

@@ -286,3 +286,150 @@ def load_for(rig, base_dir):
     if not path.is_absolute():
         path = Path(base_dir) / path
     return load(path, record.get("points") or [], record.get("image_size"))
+
+
+def _extract_reference_edges(gray, mask=None, max_lines=24):
+    """Extract strongest long straight edges from the reference frame (cyan dashed guides)."""
+    blurred = cv2.GaussianBlur(gray, (5, 5), 1.0)
+    edges = cv2.Canny(blurred, 50, 150)
+    if mask is not None:
+        edges = cv2.bitwise_and(edges, mask)
+    min_len = max(30, int(0.08 * min(gray.shape[:2])))
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, threshold=40,
+                            minLineLength=min_len, maxLineGap=12)
+    if lines is None:
+        return []
+    segs = []
+    for x1, y1, x2, y2 in lines.reshape(-1, 4):
+        length = float(np.hypot(x2 - x1, y2 - y1))
+        segs.append((length, [int(x1), int(y1), int(x2), int(y2)]))
+    segs.sort(key=lambda item: item[0], reverse=True)
+    return [seg for _len, seg in segs[:max_lines]]
+
+
+def _project_arm_outline(rig, K, dist, q=None):
+    """Project the arm link chain into pixels (orange dashed guide, default folded zero)."""
+    if rig is None or K is None:
+        return []
+    import extrinsics as ex
+
+    q_vec = np.zeros(6, dtype=float) if q is None else np.asarray(q, dtype=float).reshape(-1)[:6]
+    _tool_pose, frames, links = rebot_ik.forward(q_vec, with_frames=True, with_links=True)
+    T_cam_base = ex.invert(np.asarray(rig.T_base_cam, dtype=float))
+    pts_3d = [np.asarray(p, dtype=float) for p, _z in frames]
+    pts_3d.append(links[-1][:3, 3])
+    dist_vec = np.zeros(5, dtype=float) if dist is None else np.asarray(dist, dtype=float)
+    outline = []
+    for pt in pts_3d:
+        uv = ex.pixel(pt, K, dist_vec, T_cam_base)
+        if uv is not None:
+            outline.append([round(float(uv[0]), 1), round(float(uv[1]), 1)])
+    return outline
+
+
+def alignment_guide(
+    reference: Reference,
+    image,
+    rig=None,
+    K=None,
+    dist=None,
+    q=None,
+    max_drift_px: float = 2.0,
+    aligned_mm: float = 3.0,
+):
+    """Compute guided camera realignment deltas, nudge instructions, and dashed overlays.
+
+    Adapted from Yakamoz-27/rebot-b601-pingpong (`tools/cam_align.py` + `cam_arm_reference.py`).
+    When `witness.check` reports a bumped camera, this tells the operator which way to
+    nudge the bracket back until error drops below `aligned_mm` (default 3 mm).
+    """
+    report = check(reference, image, max_drift_px=max_drift_px)
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    ref_gray, ref_points = reference.gray, reference.points
+    grid_scale = float(report.get("grid_scale", 1.0))
+    if gray.shape != ref_gray.shape:
+        new_size = (int(gray.shape[1]), int(gray.shape[0]))
+        ref_gray = cv2.resize(ref_gray, new_size,
+                              interpolation=(cv2.INTER_AREA if grid_scale < 1.0 else cv2.INTER_LINEAR))
+        ref_points = reference.points * grid_scale
+
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
+    fwd, st_f, _ = cv2.calcOpticalFlowPyrLK(ref_gray, gray, ref_points, None, winSize=(21, 21), maxLevel=3, criteria=criteria)
+    bwd, st_b, _ = cv2.calcOpticalFlowPyrLK(gray, ref_gray, fwd, None, winSize=(21, 21), maxLevel=3, criteria=criteria)
+    fwd = fwd.reshape(-1, 2)
+    bwd = bwd.reshape(-1, 2)
+    keep = (st_f.reshape(-1) == 1) & (st_b.reshape(-1) == 1) & (np.linalg.norm(bwd - ref_points, axis=1) < 0.6 * grid_scale)
+    src, dst = ref_points[keep], fwd[keep]
+    H, inliers = cv2.findHomography(src.reshape(-1, 1, 2), dst.reshape(-1, 1, 2), cv2.RANSAC, 2.0)
+    inlier_mask = inliers.reshape(-1).astype(bool)
+    delta = dst[inlier_mask] - src[inlier_mask]
+    dx_px = float(np.median(delta[:, 0]))
+    dy_px = float(np.median(delta[:, 1]))
+    roll_deg = float(np.degrees(np.arctan2(H[1, 0], H[0, 0])))
+
+    mm_per_px = millimetres_per_pixel(rig, K) if (rig is not None and K is not None) else None
+    error_mm = round(float(report["drift_px"]) * mm_per_px / max(grid_scale, 1e-6), 2) if mm_per_px else None
+    aligned = bool(report["ok"] and (error_mm is None or error_mm < aligned_mm))
+
+    instructions = []
+    if aligned:
+        instructions.append(
+            f"aligned ({error_mm:.1f} mm < {aligned_mm:.1f} mm)" if error_mm is not None else "aligned"
+        )
+    else:
+        # If background moved right (+dx_px), camera turned left -> turn camera right.
+        if abs(dx_px) >= 1.0:
+            direction = "right" if dx_px > 0 else "left"
+            instructions.append(f"turn camera {direction} ({abs(dx_px):.1f} px)")
+        if abs(dy_px) >= 1.0:
+            direction = "down" if dy_px > 0 else "up"
+            instructions.append(f"tilt camera {direction} ({abs(dy_px):.1f} px)")
+        if abs(roll_deg) >= 0.3:
+            direction = "counter-clockwise" if roll_deg > 0 else "clockwise"
+            instructions.append(f"rotate {direction} ({abs(roll_deg):.1f} deg)")
+        if not instructions:
+            instructions.append(f"adjust mount ({report['drift_px']:.1f} px drift)")
+
+    mask = arm_mask(ref_gray.shape[::-1], rig, q, K, dist) if (rig is not None and K is not None and q is not None) else None
+    return {
+        **report,
+        "aligned": aligned,
+        "dx_px": round(dx_px, 2),
+        "dy_px": round(dy_px, 2),
+        "roll_deg": round(roll_deg, 2),
+        "error_mm": error_mm,
+        "instructions": instructions,
+        "reference_edges": _extract_reference_edges(ref_gray, mask=mask),
+        "arm_outline": _project_arm_outline(rig, K, dist, q=q),
+    }
+
+
+def _draw_dashed_line(img, p1, p2, color, thickness=1, dash=8, gap=6):
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    length = float(np.hypot(x2 - x1, y2 - y1))
+    if length < 1.0:
+        return
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+    pos = 0.0
+    while pos < length:
+        end = min(pos + dash, length)
+        a = (int(round(x1 + ux * pos)), int(round(y1 + uy * pos)))
+        b = (int(round(x1 + ux * end)), int(round(y1 + uy * end)))
+        cv2.line(img, a, b, color, thickness, cv2.LINE_AA)
+        pos += dash + gap
+
+
+def render_alignment_overlay(image, guide: dict):
+    """Render cyan dashed reference edges, orange dashed arm outline, and status bar."""
+    canvas = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
+    for x1, y1, x2, y2 in guide.get("reference_edges") or []:
+        _draw_dashed_line(canvas, (x1, y1), (x2, y2), (255, 255, 0), thickness=1)
+    outline = guide.get("arm_outline") or []
+    for a, b in zip(outline, outline[1:]):
+        _draw_dashed_line(canvas, a, b, (0, 165, 255), thickness=2)
+    color = (0, 200, 0) if guide.get("aligned") else (0, 140, 255)
+    label = " | ".join(guide.get("instructions") or [])
+    cv2.putText(canvas, label, (12, max(24, canvas.shape[0] - 14)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
+    return canvas

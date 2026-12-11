@@ -110,6 +110,8 @@ jobs:
         run: python tests/test_hflow_hardening.py
       - name: Run saved library unit tests
         run: python tests/test_library.py
+      - name: Run pingpong P0/P1 adaptation unit tests
+        run: python tests/test_pingpong_p0_p1.py
       - name: Run the offline selftest
         run: python tests/selftest.py
 
